@@ -1,0 +1,215 @@
+import {
+  DeckSpecSchema,
+  type DeckSlide,
+  type DeckSpec,
+  type GenerateRequest,
+} from "./ai-schema";
+
+type OutlineInput = Pick<
+  GenerateRequest,
+  "topic" | "audience" | "pageCount" | "language" | "theme"
+>;
+
+const zhContent = [
+  {
+    title: "为什么现在值得关注",
+    points: ["明确变化背景与真实需求", "识别最关键的机会窗口", "建立全篇共同判断基线"],
+    visual: "趋势时间轴，突出当前转折点",
+  },
+  {
+    title: "目标与成功标准",
+    points: ["把主题转化为清晰、可衡量的目标", "兼顾用户价值、执行效率与长期影响", "以少而关键的指标校准进展"],
+    visual: "三层目标金字塔或同心圆",
+  },
+  {
+    title: "现状洞察",
+    points: ["梳理受众最常见的痛点与阻力", "区分表面症状和根本原因", "找到可以优先撬动的关键环节"],
+    visual: "现状诊断矩阵，标注痛点强弱",
+  },
+  {
+    title: "核心策略",
+    points: ["聚焦一个清晰主张，避免资源分散", "用标准化流程降低理解与执行成本", "持续通过反馈迭代内容和体验"],
+    visual: "三支柱策略图，中心突出主题",
+  },
+  {
+    title: "方案全景",
+    points: ["从输入、设计到交付形成完整闭环", "关键节点设置质量检查与责任人", "让成果可复用、可扩展、可追踪"],
+    visual: "端到端流程图，展示闭环关系",
+  },
+  {
+    title: "重点行动",
+    points: ["先完成最小可用版本并快速验证", "围绕高价值场景集中投入", "将有效做法沉淀为模板和规范"],
+    visual: "优先级路线图，标记三个行动波次",
+  },
+  {
+    title: "衡量与反馈",
+    points: ["结果指标衡量最终价值", "过程指标及时暴露风险", "定期复盘并根据证据调整路径"],
+    visual: "指标仪表盘，结果与过程指标并列",
+  },
+  {
+    title: "风险与应对",
+    points: ["用小步试点控制不确定性", "提前明确资源、边界与依赖", "设置回退方案和升级机制"],
+    visual: "风险矩阵，按概率与影响分区",
+  },
+  {
+    title: "实施路线图",
+    points: ["近期：对齐目标并完成验证", "中期：规模化复制有效方案", "长期：形成持续优化的能力体系"],
+    visual: "三阶段横向路线图",
+  },
+  {
+    title: "预期价值",
+    points: ["让决策更聚焦、沟通更高效", "缩短从想法到成果的周期", "积累可持续复用的组织资产"],
+    visual: "价值阶梯，从效率延伸至长期能力",
+  },
+];
+
+const enContent = [
+  {
+    title: "Why this matters now",
+    points: ["Frame the shift and the underlying need", "Identify the most valuable window of opportunity", "Create a shared baseline for the discussion"],
+    visual: "A clean trend timeline highlighting the inflection point",
+  },
+  {
+    title: "Goals and success criteria",
+    points: ["Translate the topic into measurable outcomes", "Balance user value, execution speed, and lasting impact", "Use a small set of decisive indicators"],
+    visual: "A three-level goal pyramid or concentric rings",
+  },
+  {
+    title: "Current-state insights",
+    points: ["Map the audience's most common friction points", "Separate visible symptoms from root causes", "Find the leverage point worth addressing first"],
+    visual: "A diagnostic matrix with pain-point intensity",
+  },
+  {
+    title: "Core strategy",
+    points: ["Anchor the work around one clear proposition", "Standardize the path to reduce cognitive load", "Improve continuously through measurable feedback"],
+    visual: "A three-pillar strategy diagram",
+  },
+  {
+    title: "Solution blueprint",
+    points: ["Connect inputs, design, delivery, and learning", "Add ownership and quality gates at key moments", "Make every output reusable, scalable, and traceable"],
+    visual: "An end-to-end loop with clear handoffs",
+  },
+  {
+    title: "Priority actions",
+    points: ["Ship a useful first version and validate quickly", "Concentrate investment on high-value scenarios", "Turn proven practices into reusable standards"],
+    visual: "A prioritized roadmap with three action waves",
+  },
+  {
+    title: "Measurement and feedback",
+    points: ["Use outcome metrics to prove value", "Use leading indicators to surface risk early", "Review evidence regularly and adjust the path"],
+    visual: "A dashboard separating outcome and leading metrics",
+  },
+  {
+    title: "Risks and responses",
+    points: ["Use small pilots to contain uncertainty", "Clarify resources, boundaries, and dependencies", "Prepare fallback paths and escalation triggers"],
+    visual: "A probability-impact risk matrix",
+  },
+  {
+    title: "Implementation roadmap",
+    points: ["Near term: align and validate", "Mid term: scale what works", "Long term: build a continuous improvement system"],
+    visual: "A three-phase horizontal roadmap",
+  },
+  {
+    title: "Expected value",
+    points: ["Sharper decisions and clearer communication", "A shorter path from idea to outcome", "A reusable foundation for durable advantage"],
+    visual: "A value staircase from efficiency to capability",
+  },
+];
+
+function stableHash(text: string): number {
+  let hash = 2166136261;
+  for (const char of text) {
+    hash ^= char.codePointAt(0) ?? 0;
+    hash = Math.imul(hash, 16777619);
+  }
+  return hash >>> 0;
+}
+
+function buildMiddleSlide(
+  index: number,
+  input: OutlineInput,
+  isEnglish: boolean,
+): DeckSlide {
+  const library = isEnglish ? enContent : zhContent;
+  const offset = stableHash(`${input.topic}|${input.audience}`) % library.length;
+  const item = library[(offset + index) % library.length];
+  const number = index + 2;
+  const type = index === 0 ? "section" : index % 4 === 2 ? "data" : "content";
+  const context = isEnglish
+    ? `Apply this lens directly to ${input.topic} for ${input.audience}.`
+    : `将这一视角直接应用于“${input.topic}”，并围绕${input.audience}展开。`;
+
+  return {
+    id: `slide-${String(number).padStart(2, "0")}`,
+    type,
+    title: item.title,
+    subtitle: index === 0 ? (isEnglish ? "From context to action" : "从背景判断走向具体行动") : undefined,
+    content: [...item.points, context],
+    notes: isEnglish
+      ? `Connect this page to the central narrative: ${input.topic}. Use a concrete example familiar to ${input.audience}.`
+      : `讲解时紧扣“${input.topic}”的主线，并使用${input.audience}熟悉的具体例子。`,
+    visualHint: item.visual,
+    ...(type === "data"
+      ? {
+          metric: {
+            value: isEnglish ? `${number - 1} priorities` : `${number - 1} 项重点`,
+            label: isEnglish ? "A focused decision set" : "聚焦后的关键决策集",
+          },
+        }
+      : {}),
+  };
+}
+
+export function createLocalDeckSpec(input: OutlineInput): DeckSpec {
+  const language = input.language.startsWith("en") ? "en" : "zh";
+  const isEnglish = language === "en";
+  const pageCount = Math.max(3, Math.min(40, input.pageCount));
+  const middleCount = pageCount - 2;
+
+  const slides: DeckSlide[] = [
+    {
+      id: "slide-01",
+      type: "cover",
+      title: input.topic,
+      subtitle: isEnglish
+        ? `A practical briefing for ${input.audience}`
+        : `面向${input.audience}的清晰洞察与行动方案`,
+      content: [],
+      notes: isEnglish
+        ? "Open with the desired outcome and one sentence on why the topic matters now."
+        : "开场先说明希望达成的结果，再用一句话解释为什么此刻值得讨论。",
+      visualHint: isEnglish
+        ? "Editorial hero composition with one symbolic focal image and generous whitespace"
+        : "编辑感主视觉，使用一个象征性焦点画面与充足留白",
+    },
+  ];
+
+  for (let index = 0; index < middleCount; index += 1) {
+    slides.push(buildMiddleSlide(index, input, isEnglish));
+  }
+
+  slides.push({
+    id: `slide-${String(pageCount).padStart(2, "0")}`,
+    type: "closing",
+    title: isEnglish ? "Turn the idea into the next move" : "让共识变成下一步行动",
+    subtitle: input.topic,
+    content: isEnglish
+      ? ["Agree on the first decision", "Assign one accountable owner", "Set a near-term review point"]
+      : ["确认第一个关键决策", "明确唯一责任人", "设定近期复盘节点"],
+    notes: isEnglish
+      ? "Close by asking for one concrete commitment, not a general expression of support."
+      : "结尾推动一个具体承诺，而不是停留在原则性认可。",
+    visualHint: isEnglish
+      ? "Minimal closing page with a bold call to action"
+      : "极简收束页，以醒目的行动号召作为视觉中心",
+  });
+
+  return DeckSpecSchema.parse({
+    title: input.topic,
+    subtitle: isEnglish ? "Insight, strategy, and action" : "洞察、策略与行动",
+    audience: input.audience,
+    language,
+    theme: input.theme ?? (isEnglish ? "Editorial clarity" : "现代编辑感"),
+    slides,
+  });
+}

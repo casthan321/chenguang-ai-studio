@@ -1,0 +1,20 @@
+{
+  "schemaVersion": "1.0.0",
+  "templates": [
+    {
+      "id": "example",
+      "name": "清晰起点",
+      "description": "面向产品介绍、项目汇报与课程分享的明亮通用模板。",
+      "latestVersion": "1.0.0",
+      "license": "CC-BY-4.0",
+      "tags": ["示例", "通用", "明亮"],
+      "manifest": "templates/example/1.0.0/manifest.json",
+      "versions": [
+        {
+          "version": "1.0.0",
+          "manifest": "templates/example/1.0.0/manifest.json"
+        }
+      ]
+    }
+  ]
+}

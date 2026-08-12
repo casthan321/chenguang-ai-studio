@@ -1,0 +1,91 @@
+{
+  "schemaVersion": "1.0.0",
+  "id": "example",
+  "version": "1.0.0",
+  "name": "清晰起点",
+  "description": "面向产品介绍、项目汇报与课程分享的明亮通用模板。",
+  "category": "通用",
+  "style": "custom",
+  "colors": {
+    "background": "F7F8FC",
+    "text": "151723",
+    "primary": "655CEB",
+    "accent": "19B8AA"
+  },
+  "palette": {
+    "primary": "655CEB",
+    "secondary": "3374D6",
+    "accent": "19B8AA",
+    "background": "F7F8FC",
+    "surface": "FFFFFF",
+    "text": "151723",
+    "muted": "62697A",
+    "positive": "12805C",
+    "negative": "C83E55"
+  },
+  "typography": {
+    "headingFont": "Aptos Display",
+    "bodyFont": "Aptos"
+  },
+  "pageSize": {
+    "width": 13.333,
+    "height": 7.5,
+    "unit": "inches"
+  },
+  "source": {
+    "kind": "github",
+    "repository": "."
+  },
+  "author": "呈光社区",
+  "tags": ["示例", "通用", "明亮"],
+  "preview": {
+    "background": "F7F8FC",
+    "foreground": "151723",
+    "accent": "655CEB"
+  },
+  "license": "CC-BY-4.0",
+  "locales": ["zh-CN", "en"],
+  "capabilities": {
+    "slideTypes": ["cover", "section", "content", "data", "quote", "closing", "metrics", "end"],
+    "editableCharts": true,
+    "speakerNotes": true
+  },
+  "layouts": [
+    {
+      "id": "cover",
+      "type": "cover",
+      "name": "封面",
+      "maxTitleLength": 36,
+      "maxContentItems": 0
+    },
+    {
+      "id": "section",
+      "type": "section",
+      "name": "章节页",
+      "maxTitleLength": 28,
+      "maxContentItems": 0
+    },
+    {
+      "id": "content",
+      "type": "content",
+      "name": "图文内容",
+      "maxTitleLength": 30,
+      "maxContentItems": 5
+    },
+    {
+      "id": "data",
+      "type": "data",
+      "name": "数据图表",
+      "maxTitleLength": 30,
+      "maxContentItems": 3
+    },
+    {
+      "id": "closing",
+      "type": "closing",
+      "name": "结束页",
+      "maxTitleLength": 24,
+      "maxContentItems": 1
+    }
+  ],
+  "extensions": {}
+}
