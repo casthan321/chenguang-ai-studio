@@ -9,6 +9,11 @@ import {
   type ProviderType,
 } from "@/lib/ai-schema";
 import { createLocalDeckSpec } from "@/lib/outline";
+import {
+  assertSafeOutboundUrl,
+  OutboundUrlError,
+  parseOutboundBaseUrl,
+} from "@/lib/provider-security";
 
 const MAX_REQUEST_BYTES = 64 * 1024;
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
@@ -86,31 +91,21 @@ function headerSetting(request: Request, name: string): string | undefined {
   return value || undefined;
 }
 
-function isLoopback(hostname: string): boolean {
-  const normalized = hostname.toLowerCase();
-  return normalized === "localhost" || normalized === "127.0.0.1" || normalized === "[::1]";
-}
-
 function validateBaseUrl(raw: string, provider: ProviderType): URL {
-  let url: URL;
   try {
-    url = new URL(raw);
-  } catch {
-    throw new RouteError("AI 服务地址不是有效 URL。", 400);
+    return parseOutboundBaseUrl(raw, { allowLoopback: provider === "codex-bridge" });
+  } catch (error) {
+    if (!(error instanceof OutboundUrlError)) throw error;
+    const message =
+      error.code === "INVALID_URL"
+        ? "AI 服务地址不是有效 URL。"
+        : error.code === "INVALID_PROTOCOL"
+          ? "AI 服务地址必须使用 HTTPS；Codex Bridge 仅允许 HTTP localhost。"
+          : error.code === "URL_CREDENTIALS"
+            ? "AI 服务地址不能包含账号、密码、查询参数或片段。"
+            : "AI 服务地址不能指向 localhost、环回、私网、链路本地或保留地址。";
+    throw new RouteError(message, 400);
   }
-
-  if (url.username || url.password || url.search || url.hash) {
-    throw new RouteError("AI 服务地址不能包含账号、密码、查询参数或片段。", 400);
-  }
-
-  const secure = url.protocol === "https:";
-  const localBridge =
-    provider === "codex-bridge" && url.protocol === "http:" && isLoopback(url.hostname);
-  if (!secure && !localBridge) {
-    throw new RouteError("AI 服务地址必须使用 HTTPS；Codex Bridge 仅允许 HTTP localhost。", 400);
-  }
-
-  return url;
 }
 
 function defaultBaseUrl(provider: ProviderType): string {
@@ -199,7 +194,8 @@ async function fetchWithTimeout(
   incomingSignal.addEventListener("abort", cancelForIncomingRequest, { once: true });
 
   try {
-    return await fetch(url, { ...init, signal: controller.signal });
+    // Never forward provider credentials through a redirect to an unvalidated host.
+    return await fetch(url, { ...init, redirect: "error", signal: controller.signal });
   } catch (error) {
     if (timedOut) throw new RouteError(`AI 服务在 ${Math.ceil(timeoutMs / 1_000)} 秒内未响应。`, 504);
     if (incomingSignal.aborted) throw new RouteError("请求已取消。", 499);
@@ -341,7 +337,7 @@ async function generateWithOpenAI(
         "content-type": "application/json",
       },
       body: JSON.stringify({
-        model: settings.model ?? "gpt-4o-mini",
+        model: settings.model ?? "gpt-5.6-terra",
         store: false,
         input: [
           { role: "system", content: systemPrompt(input.pageCount, language) },
@@ -375,10 +371,10 @@ async function generateWithChatCompletions(
 ): Promise<DeckSpec> {
   const defaultModel =
     provider === "deepseek"
-      ? "deepseek-chat"
+      ? "deepseek-v4-flash"
       : provider === "codex-bridge"
         ? "codex-bridge"
-        : "gpt-4o-mini";
+        : "gpt-5.6-terra";
   const response = await fetchWithTimeout(
     endpointUrl(baseUrl, "chat/completions"),
     {
@@ -447,6 +443,20 @@ export async function POST(request: Request) {
       validateBaseUrl(settings.baseUrl ?? defaultBaseUrl(provider), provider),
       provider,
     );
+    try {
+      await assertSafeOutboundUrl(baseUrl, {
+        allowLoopback: provider === "codex-bridge",
+        signal: request.signal,
+      });
+    } catch (error) {
+      if (error instanceof OutboundUrlError) {
+        throw new RouteError(
+          "AI 服务地址未通过公网安全校验，不能访问 localhost、环回、私网或链路本地地址。",
+          400,
+        );
+      }
+      throw error;
+    }
     const language = normalizeLanguage(input.language);
     const deck =
       provider === "openai"

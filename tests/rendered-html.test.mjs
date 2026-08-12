@@ -44,3 +44,20 @@ test("local provider returns a validated eight-page deck", async () => {
   assert.equal(deck.slides.at(-1).type, "closing");
   assert.equal(new Set(deck.slides.map((slide) => slide.id)).size, 8);
 });
+
+test("GitHub template importer rejects non-GitHub and insecure repository URLs", async () => {
+  const workerUrl = new URL("../dist/server/index.js", import.meta.url);
+  workerUrl.searchParams.set("github-template-test", `${process.pid}-${Date.now()}`);
+  const { default: worker } = await import(workerUrl.href);
+  const response = await worker.fetch(
+    new Request("http://localhost/api/templates/github", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ url: "http://localhost/private-templates" }),
+    }),
+    { ASSETS: { fetch: async () => new Response("Not found", { status: 404 }) } },
+    { waitUntil() {}, passThroughOnException() {} },
+  );
+  assert.equal(response.status, 400);
+  assert.match((await response.json()).error, /GitHub|公开仓库/);
+});

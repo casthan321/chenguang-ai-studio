@@ -4,26 +4,52 @@ import { constants as fsConstants } from "node:fs";
 import { access, lstat, open, readFile, readdir, stat } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { createInflateRaw } from "node:zlib";
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPOSITORY_ROOT = path.resolve(SCRIPT_DIR, "..");
 const TEMPLATE_ROOT = path.join(REPOSITORY_ROOT, "templates");
 const CATALOG_PATH = path.join(REPOSITORY_ROOT, "catalog", "index.json");
 const SCHEMA_PATH = path.join(REPOSITORY_ROOT, "schemas", "template.schema.json");
+const MANIFEST_SCHEMA_VERSION = "1.0.0";
 const MAX_FILE_BYTES = 50 * 1024 * 1024;
+const MAX_ZIP_ENTRIES = 4_096;
+const MAX_ZIP_ENTRY_BYTES = 100 * 1024 * 1024;
+const MAX_ZIP_EXPANDED_BYTES = 250 * 1024 * 1024;
+const MAX_INSPECTED_XML_BYTES = 2 * 1024 * 1024;
 const SEMVER = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
+const TEMPLATE_ID = /^(?!con$|prn$|aux$|nul$|com[1-9]$|lpt[1-9]$)[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/;
+const ALLOWED_LICENSES = new Set([
+  "0BSD", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "CC0-1.0",
+  "CC-BY-4.0", "CC-BY-SA-4.0", "GPL-3.0-only", "LGPL-3.0-only", "MIT",
+  "MPL-2.0", "OFL-1.1", "Unlicense"
+]);
 const BLOCKED_EXTENSIONS = new Set([
-  ".ade", ".adp", ".apk", ".app", ".appx", ".bat", ".bin", ".cab", ".chm",
-  ".cmd", ".com", ".command", ".cpl", ".dll", ".dmg", ".exe", ".gadget",
-  ".hta", ".inf", ".ins", ".ipa", ".isu", ".jar", ".jnlp", ".js", ".jse",
-  ".ksh", ".lnk", ".mde", ".msc", ".msi", ".msp", ".mst", ".nsh", ".paf",
-  ".pif", ".pkg", ".ps1", ".ps2", ".psc1", ".reg", ".rpm", ".run", ".scr",
-  ".sct", ".sh", ".shb", ".shs", ".sys", ".vb", ".vbe", ".vbs", ".vxd",
-  ".ws", ".wsc", ".wsf", ".wsh", ".workflow",
+  ".7z", ".ade", ".adp", ".apk", ".app", ".appimage", ".appx", ".appxbundle",
+  ".bat", ".bin", ".bz2", ".cab", ".cer", ".chm", ".class", ".cmd", ".com",
+  ".command", ".cpl", ".crt", ".csh", ".deb", ".desktop", ".dll", ".dmg",
+  ".dylib", ".eps", ".exe", ".fish", ".gadget", ".gz", ".hta", ".htm",
+  ".html", ".inf", ".ins", ".ipa", ".iso", ".isu", ".jar", ".jnlp", ".js",
+  ".jse", ".jsx", ".ksh", ".lnk", ".lua", ".mde", ".msc", ".msi", ".msix",
+  ".msixbundle", ".msp", ".mst", ".nsh", ".paf", ".pem", ".php", ".pif",
+  ".pkg", ".pl", ".ps", ".ps1", ".ps2", ".psc1", ".py", ".pyc", ".rar",
+  ".rb", ".reg", ".rpm", ".run", ".scr", ".sct", ".sh", ".shb", ".shs",
+  ".so", ".svgz", ".swf", ".sys", ".tar", ".tgz", ".ts", ".tsx", ".url",
+  ".vb", ".vbe", ".vbs", ".vxd", ".wasm", ".ws", ".wsc", ".wsf", ".wsh",
+  ".workflow", ".xhtml", ".xz", ".zip",
   ".docm", ".dotm", ".pptm", ".potm", ".ppsm", ".sldm", ".xlsm", ".xltm",
   ".xlam", ".xlsb", ".ppt", ".pot", ".pps", ".doc", ".dot", ".xls", ".xlt"
 ]);
 const ZIP_EXTENSIONS = new Set([".pptx", ".potx", ".ppsx", ".docx", ".xlsx", ".zip"]);
+const OUTER_ONLY_BLOCKED_EXTENSIONS = new Set([".xml"]);
+const PRESENTATION_TEMPLATE_EXTENSIONS = new Set([".pptx", ".potx"]);
+const OOXML_REQUIREMENTS = new Map([
+  [".pptx", { mainPart: "ppt/presentation.xml", contentType: "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml" }],
+  [".potx", { mainPart: "ppt/presentation.xml", contentType: "application/vnd.openxmlformats-officedocument.presentationml.template.main+xml" }],
+  [".ppsx", { mainPart: "ppt/presentation.xml", contentType: "application/vnd.openxmlformats-officedocument.presentationml.slideshow.main+xml" }],
+  [".docx", { mainPart: "word/document.xml", contentType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml" }],
+  [".xlsx", { mainPart: "xl/workbook.xml", contentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml" }]
+]);
 const errors = [];
 
 function report(location, message) {
@@ -87,6 +113,9 @@ function validateWithSchema(value, rule, location, rootSchema) {
     validateWithSchema(value, resolved, location, rootSchema);
     return;
   }
+  if (Array.isArray(rule.allOf)) {
+    for (const childRule of rule.allOf) validateWithSchema(value, childRule, location, rootSchema);
+  }
   if (hasOwn(rule, "const") && !jsonEqual(value, rule.const)) {
     report(location, `必须为 ${JSON.stringify(rule.const)}`);
   }
@@ -147,6 +176,24 @@ function validateSchemaContract(schema) {
   if (schema.$schema !== "https://json-schema.org/draft/2020-12/schema") {
     report("schemas/template.schema.json.$schema", "必须使用 JSON Schema draft 2020-12");
   }
+  if (schema.properties?.schemaVersion?.const !== MANIFEST_SCHEMA_VERSION) {
+    report("schemas/template.schema.json.properties.schemaVersion.const", `必须固定为 ${MANIFEST_SCHEMA_VERSION}`);
+  }
+  if (schema.$defs?.semver?.pattern !== SEMVER.source) {
+    report("schemas/template.schema.json.$defs.semver.pattern", "必须与校验器的严格 SemVer 规则一致");
+  }
+  if (schema.properties?.version?.$ref !== "#/$defs/semver") {
+    report("schemas/template.schema.json.properties.version", "模板 version 必须引用严格 SemVer 规则");
+  }
+  if (schema.properties?.id?.pattern !== TEMPLATE_ID.source) {
+    report("schemas/template.schema.json.properties.id.pattern", "必须与校验器的安全唯一 ID 规则一致");
+  }
+  const schemaLicenses = schema.$defs?.license?.enum;
+  if (!Array.isArray(schemaLicenses)
+    || schemaLicenses.length !== ALLOWED_LICENSES.size
+    || schemaLicenses.some((license) => !ALLOWED_LICENSES.has(license))) {
+    report("schemas/template.schema.json.$defs.license.enum", "必须与校验器内置的公开再分发许可证白名单一致");
+  }
   for (const key of requiredManifestFields) {
     if (!schema.required?.includes(key) || !schema.properties?.[key]) {
       report("schemas/template.schema.json", `核心字段 ${key} 必须同时出现在 required 和 properties`);
@@ -162,13 +209,22 @@ function safeRelativePath(candidate, location) {
     report(location, "路径必须是非空字符串");
     return false;
   }
-  if (candidate.includes("\0") || candidate.includes("\\") || path.posix.isAbsolute(candidate) || /^[A-Za-z][A-Za-z0-9+.-]*:/.test(candidate)) {
-    report(location, "只允许 POSIX 相对路径，不能使用绝对路径、反斜线或 URL");
+  // eslint-disable-next-line no-control-regex -- control characters are forbidden in package paths.
+  if (/[\u0000-\u001f\u007f]/u.test(candidate)
+    || candidate.includes("\\")
+    || candidate.includes(":")
+    || path.posix.isAbsolute(candidate)) {
+    report(location, "只允许安全的 POSIX 相对路径，不能使用控制字符、冒号、绝对路径、反斜线或 URL");
     return false;
   }
   const segments = candidate.split("/");
   if (segments.some((segment) => segment === "" || segment === "." || segment === "..")) {
     report(location, "路径不能包含空段、. 或 ..");
+    return false;
+  }
+  if (segments.some((segment) => /[. ]$/u.test(segment)
+    || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/iu.test(segment))) {
+    report(location, "路径不能使用 Windows 保留名称，也不能以点或空格结尾");
     return false;
   }
   if (path.posix.normalize(candidate) !== candidate) {
@@ -242,34 +298,181 @@ function hasExecutableMagic(header) {
 
 function listZipEntries(buffer) {
   const minimumEocdSize = 22;
+  if (buffer.length < minimumEocdSize) throw new Error("文件太短");
   const firstPossibleEocd = Math.max(0, buffer.length - 65_557);
   let eocd = -1;
   for (let offset = buffer.length - minimumEocdSize; offset >= firstPossibleEocd; offset -= 1) {
-    if (buffer.readUInt32LE(offset) === 0x06054b50) {
+    if (buffer.readUInt32LE(offset) !== 0x06054b50) continue;
+    const commentLength = buffer.readUInt16LE(offset + 20);
+    if (offset + minimumEocdSize + commentLength === buffer.length) {
       eocd = offset;
       break;
     }
   }
-  if (eocd < 0) throw new Error("找不到 ZIP 中央目录");
+  if (eocd < 0) throw new Error("找不到有效的 ZIP 中央目录");
+
+  const diskNumber = buffer.readUInt16LE(eocd + 4);
+  const centralDisk = buffer.readUInt16LE(eocd + 6);
+  const entriesOnDisk = buffer.readUInt16LE(eocd + 8);
   const entryCount = buffer.readUInt16LE(eocd + 10);
+  const centralSize = buffer.readUInt32LE(eocd + 12);
   const centralOffset = buffer.readUInt32LE(eocd + 16);
-  if (entryCount === 0xffff || centralOffset === 0xffffffff) throw new Error("暂不接受 ZIP64 文件");
-  const names = [];
+  if (diskNumber !== 0 || centralDisk !== 0 || entriesOnDisk !== entryCount) throw new Error("不接受多卷 ZIP");
+  if (entryCount === 0xffff || centralSize === 0xffffffff || centralOffset === 0xffffffff) throw new Error("暂不接受 ZIP64 文件");
+  if (entryCount > MAX_ZIP_ENTRIES) throw new Error(`ZIP 条目不能超过 ${MAX_ZIP_ENTRIES}`);
+  if (centralOffset + centralSize > eocd) throw new Error("ZIP 中央目录越界或重叠");
+
+  const entries = [];
   let offset = centralOffset;
   for (let index = 0; index < entryCount; index += 1) {
     if (offset + 46 > buffer.length || buffer.readUInt32LE(offset) !== 0x02014b50) throw new Error("ZIP 中央目录损坏");
+    const versionMadeBy = buffer.readUInt16LE(offset + 4);
+    const flags = buffer.readUInt16LE(offset + 8);
+    const compressionMethod = buffer.readUInt16LE(offset + 10);
+    const compressedSize = buffer.readUInt32LE(offset + 20);
+    const uncompressedSize = buffer.readUInt32LE(offset + 24);
     const nameLength = buffer.readUInt16LE(offset + 28);
     const extraLength = buffer.readUInt16LE(offset + 30);
     const commentLength = buffer.readUInt16LE(offset + 32);
-    const end = offset + 46 + nameLength;
-    if (end > buffer.length) throw new Error("ZIP 文件名越界");
-    names.push(buffer.subarray(offset + 46, end).toString("utf8"));
-    offset = end + extraLength + commentLength;
+    const externalAttributes = buffer.readUInt32LE(offset + 38);
+    const localHeaderOffset = buffer.readUInt32LE(offset + 42);
+    if ([compressedSize, uncompressedSize, localHeaderOffset].includes(0xffffffff)) throw new Error("暂不接受 ZIP64 条目");
+    const nameEnd = offset + 46 + nameLength;
+    const entryEnd = nameEnd + extraLength + commentLength;
+    if (entryEnd > centralOffset + centralSize || entryEnd > buffer.length) throw new Error("ZIP 条目元数据越界");
+    const name = buffer.subarray(offset + 46, nameEnd).toString("utf8");
+    entries.push({
+      name,
+      flags,
+      compressionMethod,
+      compressedSize,
+      uncompressedSize,
+      localHeaderOffset,
+      hostSystem: versionMadeBy >>> 8,
+      unixMode: externalAttributes >>> 16
+    });
+    offset = entryEnd;
   }
-  return names;
+  if (offset !== centralOffset + centralSize) throw new Error("ZIP 中央目录包含未解析数据");
+  return entries;
 }
 
-function validateZipEntries(buffer, location) {
+function compressedZipEntry(buffer, entry) {
+  const offset = entry.localHeaderOffset;
+  if (offset + 30 > buffer.length || buffer.readUInt32LE(offset) !== 0x04034b50) throw new Error("本地文件头损坏");
+  const nameLength = buffer.readUInt16LE(offset + 26);
+  const extraLength = buffer.readUInt16LE(offset + 28);
+  const start = offset + 30 + nameLength + extraLength;
+  const end = start + entry.compressedSize;
+  if (start < 0 || end > buffer.length || end < start) throw new Error("压缩数据越界");
+  return buffer.subarray(start, end);
+}
+
+function inflateRawWithLimit(compressed, maxOutputBytes) {
+  return new Promise((resolve, reject) => {
+    const inflater = createInflateRaw();
+    const chunks = [];
+    let outputBytes = 0;
+    let finished = false;
+    function fail(error) {
+      if (finished) return;
+      finished = true;
+      inflater.destroy();
+      reject(error);
+    }
+    inflater.on("data", (chunk) => {
+      outputBytes += chunk.length;
+      if (outputBytes > maxOutputBytes) {
+        fail(new Error(`解压内容超过 ${maxOutputBytes} 字节检查上限`));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    inflater.on("error", fail);
+    inflater.on("end", () => {
+      if (finished) return;
+      finished = true;
+      resolve(Buffer.concat(chunks, outputBytes));
+    });
+    inflater.end(compressed);
+  });
+}
+
+function inflateRawPrefix(compressed, prefixBytes) {
+  return new Promise((resolve, reject) => {
+    const inflater = createInflateRaw();
+    const chunks = [];
+    let outputBytes = 0;
+    let finished = false;
+    function succeed() {
+      if (finished) return;
+      finished = true;
+      const prefix = Buffer.concat(chunks, outputBytes).subarray(0, prefixBytes);
+      resolve(prefix);
+      inflater.destroy();
+    }
+    inflater.on("data", (chunk) => {
+      if (finished) return;
+      chunks.push(chunk.subarray(0, Math.max(0, prefixBytes - outputBytes)));
+      outputBytes += Math.min(chunk.length, Math.max(0, prefixBytes - outputBytes));
+      if (outputBytes >= prefixBytes) succeed();
+    });
+    inflater.on("error", (error) => {
+      if (finished) return;
+      finished = true;
+      reject(error);
+    });
+    inflater.on("end", succeed);
+    inflater.end(compressed);
+  });
+}
+
+async function readZipEntry(buffer, entry, maxOutputBytes, prefixOnly = false) {
+  const compressed = compressedZipEntry(buffer, entry);
+  if (entry.compressionMethod === 0) {
+    if (!prefixOnly && compressed.length > maxOutputBytes) throw new Error("存储条目超过检查上限");
+    return compressed.subarray(0, prefixOnly ? maxOutputBytes : undefined);
+  }
+  if (entry.compressionMethod !== 8) throw new Error(`不支持压缩算法 ${entry.compressionMethod}`);
+  return prefixOnly
+    ? inflateRawPrefix(compressed, maxOutputBytes)
+    : inflateRawWithLimit(compressed, maxOutputBytes);
+}
+
+function unsafeSvgReason(svg) {
+  const decoded = svg
+    .replace(/&#x([0-9a-f]+);?/giu, (_, value) => String.fromCodePoint(Number.parseInt(value, 16)))
+    .replace(/&#([0-9]+);?/gu, (_, value) => String.fromCodePoint(Number.parseInt(value, 10)))
+    .replace(/&colon;/giu, ":")
+    .replace(/&tab;/giu, "\t")
+    .replace(/&newline;/giu, "\n");
+  if (/<!DOCTYPE|<!ENTITY/iu.test(decoded)) return "DOCTYPE 或实体声明";
+  if (/<script\b|<foreignObject\b|\son[a-z]+\s*=/iu.test(decoded)) return "脚本、事件处理器或 foreignObject";
+  if (/(?:href|src)\s*=\s*["']?\s*(?:javascript|data\s*:\s*text\/html)\s*:/iu.test(decoded)) return "活动 URL";
+  return null;
+}
+
+function unsafeRelationshipReason(xml) {
+  if (/<!DOCTYPE|<!ENTITY/iu.test(xml)) return "XML 包含 DOCTYPE 或实体声明";
+  const relationship = /<Relationship\b([^>]*)\/?\s*>/giu;
+  let match;
+  while ((match = relationship.exec(xml)) !== null) {
+    const attributes = match[1];
+    const type = /\bType\s*=\s*["']([^"']+)["']/iu.exec(attributes)?.[1] ?? "";
+    const target = /\bTarget\s*=\s*["']([^"']+)["']/iu.exec(attributes)?.[1] ?? "";
+    const targetMode = /\bTargetMode\s*=\s*["']([^"']+)["']/iu.exec(attributes)?.[1] ?? "";
+    if (/(?:vbaProject|activeX|oleObject|attachedTemplate|control|customUI|package)$/iu.test(type)) {
+      return `危险关系类型 ${type}`;
+    }
+    if (/^external$/iu.test(targetMode)) {
+      const isHttpsHyperlink = /\/hyperlink$/iu.test(type) && /^https:\/\/[^\s]+$/iu.test(target);
+      if (!isHttpsHyperlink) return `不安全的外部关系 ${target || "(empty target)"}`;
+    }
+  }
+  return null;
+}
+
+async function validateZipEntries(buffer, location) {
   let entries;
   try {
     entries = listZipEntries(buffer);
@@ -277,14 +480,95 @@ function validateZipEntries(buffer, location) {
     report(location, `Office/ZIP 文件无效：${error.message}`);
     return;
   }
-  for (const entryName of entries) {
-    const cleaned = entryName.endsWith("/") ? entryName.slice(0, -1) : entryName;
+
+  const seenNames = new Set();
+  let expandedBytes = 0;
+  let inspectedXmlBytes = 0;
+  let contentTypesXml = null;
+  for (const entry of entries) {
+    const entryLocation = `${location}!/${entry.name}`;
+    const cleaned = entry.name.endsWith("/") ? entry.name.slice(0, -1) : entry.name;
     if (!cleaned) continue;
-    if (!safeRelativePath(cleaned, `${location}!/${entryName}`)) continue;
+    if (!safeRelativePath(cleaned, entryLocation)) continue;
     const lower = cleaned.toLowerCase();
-    if (BLOCKED_EXTENSIONS.has(extensionOf(lower))) report(`${location}!/${entryName}`, "压缩包内包含禁止的文件类型");
+    if (seenNames.has(lower)) report(entryLocation, "压缩包内路径重复（忽略大小写后冲突）");
+    seenNames.add(lower);
+
+    if ((entry.flags & 0x1) !== 0) report(entryLocation, "不接受加密的 ZIP 条目");
+    if (![0, 8].includes(entry.compressionMethod)) report(entryLocation, `不接受压缩算法 ${entry.compressionMethod}`);
+    if (entry.uncompressedSize > MAX_ZIP_ENTRY_BYTES) report(entryLocation, "单个解压条目不能超过 100 MiB");
+    expandedBytes += entry.uncompressedSize;
+    if (expandedBytes > MAX_ZIP_EXPANDED_BYTES) report(location, "ZIP 解压后总体积不能超过 250 MiB");
+    if (entry.compressedSize === 0 && entry.uncompressedSize > 0) report(entryLocation, "压缩尺寸异常");
+    if (entry.compressionMethod === 0 && entry.compressedSize !== entry.uncompressedSize) {
+      report(entryLocation, "未压缩条目的尺寸声明不一致");
+    }
+    if (entry.uncompressedSize > 1024 * 1024 && entry.uncompressedSize > entry.compressedSize * 200) {
+      report(entryLocation, "压缩比异常，可能是压缩炸弹");
+    }
+    if ([3, 19].includes(entry.hostSystem)) {
+      const fileType = entry.unixMode & 0o170000;
+      if (fileType === 0o120000) report(entryLocation, "压缩包内禁止符号链接");
+      else if (fileType !== 0 && ![0o040000, 0o100000].includes(fileType)) report(entryLocation, "压缩包内只允许普通文件和目录");
+      if ((entry.unixMode & 0o111) !== 0) report(entryLocation, "压缩包内文件不能带可执行权限");
+    }
+
+    const extension = extensionOf(lower);
+    if (BLOCKED_EXTENSIONS.has(extension)) report(entryLocation, "压缩包内包含禁止的文件类型");
     if (lower.endsWith("vbaproject.bin") || lower.endsWith("vbadata.xml") || lower.includes("/macrosheets/")) {
-      report(`${location}!/${entryName}`, "Office 文件包含宏项目");
+      report(entryLocation, "Office 文件包含宏项目");
+    }
+    if (/(?:^|\/)(?:activex|embeddings|customui|customxml|externallinks)(?:\/|$)/iu.test(lower)) {
+      report(entryLocation, "Office 文件包含嵌入对象、ActiveX、自定义 UI/XML 或外部链接部件");
+    }
+    if (entry.name.endsWith("/")) continue;
+
+    const inspectContentTypes = lower === "[content_types].xml";
+    const inspectRelationships = lower.endsWith(".rels");
+    const inspectSvg = extension === ".svg";
+    const inspectAsText = inspectContentTypes || inspectRelationships || inspectSvg;
+    try {
+      let payload;
+      if (inspectAsText) {
+        if (entry.uncompressedSize > MAX_INSPECTED_XML_BYTES
+          || inspectedXmlBytes + entry.uncompressedSize > MAX_INSPECTED_XML_BYTES * 8) {
+          report(entryLocation, "需安全检查的 XML/SVG 内容过大");
+          continue;
+        }
+        payload = await readZipEntry(buffer, entry, MAX_INSPECTED_XML_BYTES);
+        inspectedXmlBytes += payload.length;
+        if (payload.length !== entry.uncompressedSize) report(entryLocation, "解压尺寸与中央目录声明不一致");
+      } else {
+        payload = await readZipEntry(buffer, entry, 4, true);
+      }
+      if (hasExecutableMagic(payload)) report(entryLocation, "压缩包内检测到伪装的可执行内容");
+      if (inspectSvg) {
+        const reason = unsafeSvgReason(payload.toString("utf8"));
+        if (reason) report(entryLocation, `不安全的 SVG：${reason}`);
+      }
+      if (inspectContentTypes) {
+        const xml = payload.toString("utf8");
+        contentTypesXml = xml;
+        if (/<!DOCTYPE|<!ENTITY|macroEnabled|vbaProject|activeX|oleObject/iu.test(xml)) {
+          report(entryLocation, "Office 内容类型声明了宏、ActiveX、OLE 或不安全 XML");
+        }
+      }
+      if (inspectRelationships) {
+        const reason = unsafeRelationshipReason(payload.toString("utf8"));
+        if (reason) report(entryLocation, reason);
+      }
+    } catch (error) {
+      report(entryLocation, `无法安全检查压缩内容：${error.message}`);
+    }
+  }
+
+  const requirement = OOXML_REQUIREMENTS.get(extensionOf(location));
+  if (requirement) {
+    for (const requiredEntry of ["[content_types].xml", "_rels/.rels", requirement.mainPart]) {
+      if (!seenNames.has(requiredEntry)) report(location, `不是有效的 OOXML 文件：缺少 ${requiredEntry}`);
+    }
+    if (contentTypesXml !== null && !contentTypesXml.includes(requirement.contentType)) {
+      report(location, `OOXML 主内容类型与 ${extensionOf(location)} 不一致`);
     }
   }
 }
@@ -312,21 +596,24 @@ async function scanTemplateFiles(directory) {
       if (fileStat.size > MAX_FILE_BYTES) report(location, "单个文件不能超过 50 MiB");
       const extension = extensionOf(entry.name);
       if (BLOCKED_EXTENSIONS.has(extension)) report(location, `禁止提交 ${extension} 文件`);
+      if (OUTER_ONLY_BLOCKED_EXTENSIONS.has(extension)) report(location, `禁止把独立 ${extension} 文件作为模板资源提交`);
 
       const handle = await open(fullPath, "r");
       const header = Buffer.alloc(4);
-      await handle.read(header, 0, 4, 0);
-      await handle.close();
+      try {
+        await handle.read(header, 0, 4, 0);
+      } finally {
+        await handle.close();
+      }
       if (hasExecutableMagic(header)) report(location, "检测到可执行文件魔数或 shebang");
 
       if (ZIP_EXTENSIONS.has(extension) && fileStat.size <= MAX_FILE_BYTES) {
-        validateZipEntries(await readFile(fullPath), location);
+        await validateZipEntries(await readFile(fullPath), location);
       }
       if (extension === ".svg" && fileStat.size <= MAX_FILE_BYTES) {
         const svg = await readFile(fullPath, "utf8");
-        if (/<script\b|<foreignObject\b|\son[a-z]+\s*=|(?:href|src)\s*=\s*["']?\s*javascript:/iu.test(svg)) {
-          report(location, "SVG 包含脚本、事件处理器、foreignObject 或 javascript URL");
-        }
+        const reason = unsafeSvgReason(svg);
+        if (reason) report(location, `不安全的 SVG：${reason}`);
       }
     }
   }
@@ -334,8 +621,17 @@ async function scanTemplateFiles(directory) {
 }
 
 function validateCatalogShape(catalog) {
-  if (!isObject(catalog)) return;
-  if (catalog.schemaVersion !== "1.0.0") report("catalog/index.json.schemaVersion", "必须为 1.0.0");
+  if (!isObject(catalog)) {
+    report("catalog/index.json", "根节点必须是对象");
+    return;
+  }
+  const allowedCatalogKeys = new Set(["schemaVersion", "templates"]);
+  for (const key of Object.keys(catalog)) {
+    if (!allowedCatalogKeys.has(key)) report(`catalog/index.json.${key}`, "目录根节点不允许此字段");
+  }
+  if (catalog.schemaVersion !== MANIFEST_SCHEMA_VERSION) {
+    report("catalog/index.json.schemaVersion", `必须为 ${MANIFEST_SCHEMA_VERSION}`);
+  }
   if (!Array.isArray(catalog.templates)) {
     report("catalog/index.json.templates", "必须是数组");
     return;
@@ -352,9 +648,20 @@ function validateCatalogShape(catalog) {
       if (!hasOwn(entry, key)) report(location, `缺少字段 ${key}`);
     }
     for (const key of Object.keys(entry)) if (!allowedEntryKeys.has(key)) report(`${location}.${key}`, "目录条目不允许此字段");
-    if (!SEMVER.test(entry.latestVersion ?? "")) report(`${location}.latestVersion`, "必须是严格 SemVer");
+    if (typeof entry.id !== "string" || !TEMPLATE_ID.test(entry.id)) report(`${location}.id`, "必须是安全的小写短横线唯一 ID");
+    if (typeof entry.name !== "string" || entry.name.length < 1 || entry.name.length > 80) report(`${location}.name`, "必须是 1–80 字符的字符串");
+    if (typeof entry.description !== "string" || entry.description.length < 1 || entry.description.length > 500) report(`${location}.description`, "必须是 1–500 字符的字符串");
+    if (typeof entry.latestVersion !== "string" || !SEMVER.test(entry.latestVersion)) report(`${location}.latestVersion`, "必须是严格 SemVer");
+    if (!ALLOWED_LICENSES.has(entry.license)) report(`${location}.license`, "必须使用内置的公开再分发 SPDX 许可证");
     safeRelativePath(entry.manifest, `${location}.manifest`);
-    if (!Array.isArray(entry.tags) || entry.tags.length === 0) report(`${location}.tags`, "必须是非空数组");
+    if (!Array.isArray(entry.tags) || entry.tags.length < 1 || entry.tags.length > 10) {
+      report(`${location}.tags`, "必须是包含 1–10 项的数组");
+    } else {
+      if (entry.tags.some((tag) => typeof tag !== "string" || tag.length < 1 || tag.length > 24)) {
+        report(`${location}.tags`, "每个标签必须是 1–24 字符的字符串");
+      }
+      if (new Set(entry.tags).size !== entry.tags.length) report(`${location}.tags`, "标签必须唯一");
+    }
     if (!Array.isArray(entry.versions) || entry.versions.length === 0) {
       report(`${location}.versions`, "必须是非空数组");
       continue;
@@ -367,7 +674,7 @@ function validateCatalogShape(catalog) {
       }
       for (const key of ["version", "manifest"]) if (!hasOwn(version, key)) report(versionLocation, `缺少字段 ${key}`);
       for (const key of Object.keys(version)) if (!allowedVersionKeys.has(key)) report(`${versionLocation}.${key}`, "版本条目不允许此字段");
-      if (!SEMVER.test(version.version ?? "")) report(`${versionLocation}.version`, "必须是严格 SemVer");
+      if (typeof version.version !== "string" || !SEMVER.test(version.version)) report(`${versionLocation}.version`, "必须是严格 SemVer");
       safeRelativePath(version.manifest, `${versionLocation}.manifest`);
     }
   }
@@ -388,7 +695,6 @@ async function main() {
   validateSchemaContract(schema);
   validateCatalogShape(catalog);
 
-  const licenseValues = new Set(schema.$defs?.license?.enum ?? []);
   const manifests = await collectManifestPaths(TEMPLATE_ROOT);
   if (manifests.length === 0) report("templates", "至少需要一个 manifest.json");
   const manifestRecords = new Map();
@@ -406,10 +712,26 @@ async function main() {
       continue;
     }
     const [folderId, folderVersion] = relativeParts;
+    if (!TEMPLATE_ID.test(folderId)) report(manifestLocation, `模板目录 ID ${folderId} 不符合安全唯一 ID 规则`);
+    if (!SEMVER.test(folderVersion)) report(manifestLocation, `版本目录 ${folderVersion} 必须是严格 SemVer`);
+    if (manifest.schemaVersion !== MANIFEST_SCHEMA_VERSION) {
+      report(`${manifestLocation}.schemaVersion`, `必须为 ${MANIFEST_SCHEMA_VERSION}`);
+    }
+    if (typeof manifest.id !== "string" || !TEMPLATE_ID.test(manifest.id)) {
+      report(`${manifestLocation}.id`, "必须是安全的小写短横线唯一 ID");
+    }
     if (manifest.id !== folderId) report(`${manifestLocation}.id`, `必须与目录 ${folderId} 一致`);
     if (manifest.version !== folderVersion) report(`${manifestLocation}.version`, `必须与目录 ${folderVersion} 一致`);
-    if (!SEMVER.test(manifest.version ?? "")) report(`${manifestLocation}.version`, "必须是严格 SemVer");
-    if (!licenseValues.has(manifest.license)) report(`${manifestLocation}.license`, "必须是 schema 允许的公开再分发 SPDX 标识");
+    if (typeof manifest.version !== "string" || !SEMVER.test(manifest.version)) report(`${manifestLocation}.version`, "必须是严格 SemVer");
+    if (!ALLOWED_LICENSES.has(manifest.license)) report(`${manifestLocation}.license`, "必须是内置白名单允许的公开再分发 SPDX 标识");
+    if (manifest.source?.kind !== "github") report(`${manifestLocation}.source.kind`, "公开目录模板的来源必须是 github");
+    if (typeof manifest.source?.repository !== "string"
+      || !/^(?:\.|https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\.git)?)$/u.test(manifest.source.repository)) {
+      report(`${manifestLocation}.source.repository`, "必须是当前仓库标记 . 或 GitHub HTTPS 仓库地址");
+    }
+    if (manifest.source?.fileName !== undefined) {
+      safeRelativePath(manifest.source.fileName, `${manifestLocation}.source.fileName`);
+    }
 
     const recordKey = `${manifest.id}@${manifest.version}`;
     if (manifestRecords.has(recordKey)) report(manifestLocation, `模板版本 ${recordKey} 重复`);
@@ -418,14 +740,16 @@ async function main() {
     templateIds.get(manifest.id).push(manifest.version);
 
     for (const key of ["background", "text", "primary", "accent"]) {
-      const compact = manifest.colors?.[key]?.replace(/^#/, "").toUpperCase();
-      const full = manifest.palette?.[key]?.replace(/^#/, "").toUpperCase();
+      const compactValue = manifest.colors?.[key];
+      const fullValue = manifest.palette?.[key];
+      const compact = typeof compactValue === "string" ? compactValue.replace(/^#/, "").toUpperCase() : null;
+      const full = typeof fullValue === "string" ? fullValue.replace(/^#/, "").toUpperCase() : null;
       if (compact && full && compact !== full) report(`${manifestLocation}.colors.${key}`, `必须与 palette.${key} 一致`);
     }
     if (Array.isArray(manifest.layouts)) {
       const ids = manifest.layouts.map((layout) => layout?.id);
       if (new Set(ids).size !== ids.length) report(`${manifestLocation}.layouts`, "layout id 必须唯一");
-      const declaredTypes = new Set(manifest.capabilities?.slideTypes ?? []);
+      const declaredTypes = new Set(Array.isArray(manifest.capabilities?.slideTypes) ? manifest.capabilities.slideTypes : []);
       for (const [index, layout] of manifest.layouts.entries()) {
         if (layout?.type && declaredTypes.size && !declaredTypes.has(layout.type)) {
           report(`${manifestLocation}.layouts[${index}].type`, "必须出现在 capabilities.slideTypes 中");
@@ -433,12 +757,16 @@ async function main() {
       }
     }
 
-    const fileGroups = manifest.files ?? {};
+    const fileGroups = isObject(manifest.files) ? manifest.files : {};
     if (fileGroups.template !== undefined) {
+      if (typeof fileGroups.template !== "string" || !PRESENTATION_TEMPLATE_EXTENSIONS.has(extensionOf(fileGroups.template))) {
+        report(`${manifestLocation}.files.template`, "模板源文件只允许 .pptx 或 .potx");
+      }
       await validateReferencedFile(manifestPath, fileGroups.template, `${manifestLocation}.files.template`);
     }
     for (const group of ["previews", "assets", "fonts"]) {
-      for (const [index, file] of (fileGroups[group] ?? []).entries()) {
+      const files = Array.isArray(fileGroups[group]) ? fileGroups[group] : [];
+      for (const [index, file] of files.entries()) {
         await validateReferencedFile(manifestPath, file, `${manifestLocation}.files.${group}[${index}]`);
       }
     }
@@ -446,16 +774,18 @@ async function main() {
 
   const catalogIds = new Set();
   const catalogManifestPaths = new Set();
-  for (const [index, entry] of (catalog.templates ?? []).entries()) {
+  const catalogEntries = Array.isArray(catalog.templates) ? catalog.templates : [];
+  for (const [index, entry] of catalogEntries.entries()) {
     const location = `catalog/index.json.templates[${index}]`;
     if (!isObject(entry)) continue;
     if (catalogIds.has(entry.id)) report(`${location}.id`, `目录 ID ${entry.id} 重复`);
     catalogIds.add(entry.id);
     if (!templateIds.has(entry.id)) report(`${location}.id`, "没有对应的模板 manifest");
-    if (!licenseValues.has(entry.license)) report(`${location}.license`, "必须是 schema 允许的 SPDX 标识");
+    if (!ALLOWED_LICENSES.has(entry.license)) report(`${location}.license`, "必须是内置白名单允许的 SPDX 标识");
 
     const seenVersions = new Set();
-    for (const [versionIndex, versionEntry] of (entry.versions ?? []).entries()) {
+    const catalogVersions = Array.isArray(entry.versions) ? entry.versions : [];
+    for (const [versionIndex, versionEntry] of catalogVersions.entries()) {
       if (!isObject(versionEntry)) continue;
       const versionLocation = `${location}.versions[${versionIndex}]`;
       if (seenVersions.has(versionEntry.version)) report(`${versionLocation}.version`, "同一目录条目中版本重复");
@@ -475,7 +805,7 @@ async function main() {
       }
     }
     if (!seenVersions.has(entry.latestVersion)) report(`${location}.latestVersion`, "必须出现在 versions 中");
-    const latest = (entry.versions ?? []).find((version) => version?.version === entry.latestVersion);
+    const latest = catalogVersions.find((version) => version?.version === entry.latestVersion);
     if (latest && entry.manifest !== latest.manifest) report(`${location}.manifest`, "必须指向 latestVersion 对应的 manifest");
     const latestRecord = manifestRecords.get(`${entry.id}@${entry.latestVersion}`);
     if (latestRecord) {

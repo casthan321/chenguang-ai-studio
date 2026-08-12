@@ -1,4 +1,5 @@
-import PptxGenJS from "pptxgenjs";
+import PptxGenJSImport from "pptxgenjs";
+import type PptxGenJSType from "pptxgenjs";
 import type { DeckChart, DeckMetric, DeckSlide, DeckSpec, GeneratePptxOptions, Template } from "./types";
 
 const WIDTH = 13.333;
@@ -6,7 +7,15 @@ const HEIGHT = 7.5;
 const MARGIN_X = 0.76;
 
 
-type PptxSlide = PptxGenJS.Slide;
+type PptxSlide = PptxGenJSType.Slide;
+type PptxConstructor = typeof PptxGenJSImport;
+
+// Vite consumes PptxGenJS as a normal ESM default export, while Node + tsx can
+// expose the CommonJS bridge as `{ default: PptxGenJS }`. Normalising once here
+// keeps the exact same browser API and makes CLI/smoke generation deterministic.
+const PptxGenJS = (
+  (PptxGenJSImport as unknown as { default?: PptxConstructor }).default ?? PptxGenJSImport
+) as PptxConstructor;
 
 function color(input: string | undefined, fallback = "000000"): string {
   const normalized = (input ?? "").replace(/^#/, "").trim().toUpperCase();
@@ -61,7 +70,7 @@ function addNotes(slide: PptxSlide, spec: RenderableSlide): void {
 }
 
 function addBase(
-  pptx: PptxGenJS,
+  pptx: PptxGenJSType,
   slide: PptxSlide,
   template: Template,
   slideNumber: number,
@@ -79,7 +88,7 @@ function addBase(
       adjustPoint: 0.17,
       fill: { color: p.secondary, transparency: 82 },
       line: { color: p.secondary, transparency: 100 },
-    } as PptxGenJS.ShapeProps);
+    } as PptxGenJSType.ShapeProps);
     slide.addShape(pptx.ShapeType.line, {
       x: 0,
       y: 7.18,
@@ -192,7 +201,7 @@ function addSectionTitle(slide: PptxSlide, template: Template, title: string, su
 }
 
 function renderCover(
-  pptx: PptxGenJS,
+  pptx: PptxGenJSType,
   slide: PptxSlide,
   deck: DeckSpec,
   spec: RenderableSlide,
@@ -251,7 +260,7 @@ function renderCover(
       w: 2.38,
       h: 4.54,
       line: { color: p.accent, transparency: 25, width: 1, dash: "dash" },
-    } as PptxGenJS.ShapeProps);
+    } as PptxGenJSType.ShapeProps);
   } else {
     slide.addShape(pptx.ShapeType.arc, {
       x: 8.55,
@@ -262,7 +271,7 @@ function renderCover(
       rotate: 28,
       fill: { color: p.primary, transparency: 8 },
       line: { color: p.primary, transparency: 100 },
-    } as PptxGenJS.ShapeProps);
+    } as PptxGenJSType.ShapeProps);
   }
 
   if (spec.eyebrow) {
@@ -324,7 +333,7 @@ function renderCover(
   }
 }
 
-function bulletRuns(items: string[], template: Template): PptxGenJS.TextProps[] {
+function bulletRuns(items: string[], template: Template): PptxGenJSType.TextProps[] {
   const p = palette(template);
   return items.slice(0, 7).map((item) => ({
     text: compactText(item, 180),
@@ -340,7 +349,7 @@ function bulletRuns(items: string[], template: Template): PptxGenJS.TextProps[] 
 }
 
 function renderContent(
-  pptx: PptxGenJS,
+  pptx: PptxGenJSType,
   slide: PptxSlide,
   spec: RenderableSlide,
   template: Template,
@@ -472,7 +481,7 @@ function renderContent(
 }
 
 function renderMetrics(
-  pptx: PptxGenJS,
+  pptx: PptxGenJSType,
   slide: PptxSlide,
   metrics: DeckMetric[],
   template: Template,
@@ -534,7 +543,7 @@ function renderMetrics(
   return y + 2.06;
 }
 
-function chartType(pptx: PptxGenJS, chart: DeckChart): PptxGenJS.CHART_NAME {
+function chartType(pptx: PptxGenJSType, chart: DeckChart): PptxGenJSType.CHART_NAME {
   switch (chart.type) {
     case "line":
       return pptx.ChartType.line;
@@ -550,7 +559,7 @@ function chartType(pptx: PptxGenJS, chart: DeckChart): PptxGenJS.CHART_NAME {
 }
 
 function renderChart(
-  pptx: PptxGenJS,
+  pptx: PptxGenJSType,
   slide: PptxSlide,
   chart: DeckChart,
   template: Template,
@@ -600,11 +609,11 @@ function renderChart(
     chartArea: { fill: { color: p.background, transparency: 100 }, border: { color: p.background, transparency: 100 } },
     plotArea: { fill: { color: p.background, transparency: 100 }, border: { color: p.background, transparency: 100 } },
     showBorder: false,
-  } as PptxGenJS.IChartOpts);
+  } as PptxGenJSType.IChartOpts);
 }
 
 function renderData(
-  pptx: PptxGenJS,
+  pptx: PptxGenJSType,
   slide: PptxSlide,
   spec: RenderableSlide,
   template: Template,
@@ -642,7 +651,7 @@ function renderData(
 }
 
 function renderEnd(
-  pptx: PptxGenJS,
+  pptx: PptxGenJSType,
   slide: PptxSlide,
   spec: RenderableSlide,
   template: Template,
@@ -707,7 +716,7 @@ function normalizedSlides(deck: DeckSpec): DeckSlide[] {
   ];
 }
 
-function buildPresentation(deck: DeckSpec, template: Template, options: GeneratePptxOptions = {}): PptxGenJS {
+function buildPresentation(deck: DeckSpec, template: Template, options: GeneratePptxOptions = {}): PptxGenJSType {
   const pptx = new PptxGenJS();
   pptx.layout = "LAYOUT_WIDE";
   pptx.author = options.author ?? deck.author ?? "SlideCraft";
@@ -718,7 +727,7 @@ function buildPresentation(deck: DeckSpec, template: Template, options: Generate
     headFontFace: template.typography.headingFont,
     bodyFontFace: template.typography.bodyFont,
     lang: deck.language ?? "zh-CN",
-  } as PptxGenJS.ThemeProps;
+  } as PptxGenJSType.ThemeProps;
   pptx.defineLayout({ name: "SLIDECRAFT_WIDE", width: WIDTH, height: HEIGHT });
   pptx.layout = "SLIDECRAFT_WIDE";
 

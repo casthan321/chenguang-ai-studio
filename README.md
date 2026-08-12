@@ -8,13 +8,13 @@
 - DeepSeek、OpenAI Responses、OpenAI-compatible 与本地 Codex Bridge 适配器。
 - 四套内置视觉系统，浏览器中直接生成可编辑的 `.pptx`，保留演讲者备注和原生图表。
 - 上传普通 `.pptx`，在浏览器本地提取主题色、字体、页面比例并创建个人模板。
-- 模板市场、演示编辑器、AI 快捷改页、设备端自动保存与恢复。
-- GitHub 公开模板协议、目录、示例、零依赖安全校验器及 Pull Request 工作流。
-- 顶层模型已按 artifact/document 分层，可在后续加入 Excel 工作簿生成。
+- 模板市场、演示编辑器、AI 快捷改页、AI 修改撤销、设备端自动保存与恢复。
+- GitHub 公开模板协议、目录、示例、零依赖安全校验器及 Pull Request 工作流；模板可直接免费下载，也可从符合协议的公开 GitHub 仓库导入。
+- 通用 Artifact 插件契约，为后续 Excel 工作簿生成器预留类型、校验和导出接口。
 
 ## 本地运行
 
-需要 Node.js 22.13 或更高版本。
+需要 Node.js 22.13 或更高版本。Windows PowerShell 与 macOS/Linux 均可直接使用下列命令。
 
 ```bash
 pnpm install

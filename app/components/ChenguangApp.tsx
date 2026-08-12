@@ -26,6 +26,7 @@ import {
   ShieldCheck,
   Sparkles,
   Upload,
+  Undo2,
   WandSparkles,
   X,
   Zap,
@@ -34,6 +35,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 import { generatePptx } from "@/lib/presentation";
 import { importPptxTemplate } from "@/lib/pptx-import";
+import { createPublicTemplateManifest } from "@/lib/template-manifest";
 import { BUILT_IN_TEMPLATES } from "@/lib/templates";
 import type { DeckSlide, DeckSpec, Template } from "@/lib/types";
 
@@ -256,6 +258,7 @@ function TemplateMarket({
   selectedId,
   onSelect,
   onUse,
+  onDownload,
   onImportClick,
   onGithub,
 }: {
@@ -263,6 +266,7 @@ function TemplateMarket({
   selectedId: string;
   onSelect: (id: string) => void;
   onUse: (id: string) => void;
+  onDownload: (template: Template) => void;
   onImportClick: () => void;
   onGithub: () => void;
 }) {
@@ -291,7 +295,7 @@ function TemplateMarket({
               <div><h3>{template.name}</h3><p>{template.description}</p></div>
               <div className="template-meta"><span>by {template.author}</span><span>16:9</span></div>
               <div className="tag-row">{(template.tags || []).slice(0, 3).map(tag => <span key={tag}>{tag}</span>)}</div>
-              <div className="card-actions"><Button onClick={() => onSelect(template.id)}>{selectedId === template.id ? <><Check size={16} />已选择</> : "预览模板"}</Button><Button variant="primary" onClick={() => onUse(template.id)}>用这个生成</Button></div>
+              <div className="card-actions"><Button onClick={() => onSelect(template.id)}>{selectedId === template.id ? <><Check size={16} />已选择</> : "预览"}</Button><Button onClick={() => onDownload(template)}><Download size={15} />免费下载</Button><Button variant="primary" onClick={() => onUse(template.id)}>用它生成</Button></div>
             </div>
           </article>
         ))}
@@ -386,6 +390,7 @@ function Editor({
   const [selected, setSelected] = useState(0);
   const [aiPanel, setAiPanel] = useState(true);
   const [aiInput, setAiInput] = useState("");
+  const [history, setHistory] = useState<DeckSpec[]>([]);
   const slide = deck.slides[selected] || deck.slides[0];
   const updateSlide = (patch: Partial<DeckSlide>) => {
     const slides = deck.slides.map((item, index) => index === selected ? { ...item, ...patch } : item);
@@ -399,22 +404,32 @@ function Editor({
     else if (instruction.includes("数据")) next = { ...next, type: "data", metrics: "metrics" in next && next.metrics?.length ? next.metrics : [{ value: "38%", label: "核心变化" }] } as DeckSlide;
     else if (instruction.includes("总结")) {
       const newSlide: DeckSlide = { id: `slide-${deck.slides.length + 1}`, type: "closing", title: "把共识带向行动", subtitle: "谢谢", callToAction: "聚焦关键目标，从今天开始执行。", notes: "用一句话重申本次演示的核心主张。" };
+      setHistory(current => [...current.slice(-19), deck]);
       setDeck({ ...deck, slides: [...deck.slides, newSlide] });
       setSelected(deck.slides.length);
       setAiInput("");
       onNotify({ title: "已补充总结页", message: "新页面已加入末尾，可继续修改。", tone: "success" });
       return;
     } else next.subtitle = `${slide.subtitle || ""} ${instruction}`.trim();
+    setHistory(current => [...current.slice(-19), deck]);
     updateSlide(next);
     setAiInput("");
-    onNotify({ title: "AI 修改已应用", message: "原稿仍可通过手动编辑恢复。", tone: "success" });
+    onNotify({ title: "AI 修改已应用", message: "可随时点击顶部的撤销按钮恢复原稿。", tone: "success" });
+  };
+  const undoAIChange = () => {
+    const previous = history.at(-1);
+    if (!previous) return;
+    setDeck(previous);
+    setHistory(current => current.slice(0, -1));
+    setSelected(current => Math.min(current, previous.slides.length - 1));
+    onNotify({ title: "已恢复上一版", message: "刚才的 AI 修改已撤销。", tone: "success" });
   };
   return (
     <main className={`editor-view ${aiPanel ? "" : "editor-no-ai"}`}>
       <div className="editor-topbar">
         <button className="editor-back" onClick={onBack}><ArrowLeft size={18} />返回</button>
         <div className="document-name"><input value={deck.title} onChange={e => setDeck({ ...deck, title: e.target.value })} aria-label="演示稿名称" /><span><Cloud size={13} />已自动保存</span></div>
-        <div className="editor-actions"><button className="icon-button" onClick={() => onNotify({ title: "分享链接已准备", message: "云端分享将在绑定存储后启用。", tone: "warning" })}><Share2 size={18} /></button><Button onClick={() => setAiPanel(!aiPanel)}><PanelRightClose size={17} />AI 助手</Button><Button variant="primary" onClick={onExport} loading={exporting}><Download size={17} />导出 PPTX</Button></div>
+        <div className="editor-actions"><button className="icon-button" onClick={undoAIChange} disabled={!history.length} aria-label="撤销上一次 AI 修改" title="撤销上一次 AI 修改"><Undo2 size={18} /></button><button className="icon-button" onClick={() => onNotify({ title: "分享链接已准备", message: "云端分享将在绑定存储后启用。", tone: "warning" })} aria-label="分享演示"><Share2 size={18} /></button><Button onClick={() => setAiPanel(!aiPanel)}><PanelRightClose size={17} />AI 助手</Button><Button variant="primary" onClick={onExport} loading={exporting}><Download size={17} />导出 PPTX</Button></div>
       </div>
       <aside className="slide-nav">
         <div className="slide-nav-title"><b>{deck.slides.length} 页</b><button onClick={() => { const added: DeckSlide = { id: `slide-${deck.slides.length + 1}`, type: "content", title: "新页面", subtitle: "点击编辑标题与内容", bullets: ["第一条关键信息", "第二条关键信息"], notes: "" }; setDeck({ ...deck, slides: [...deck.slides, added] }); setSelected(deck.slides.length); }} aria-label="新建一页"><Plus size={16} /></button></div>
@@ -456,9 +471,28 @@ function ImportDialog({ onClose, onImported }: { onClose: () => void; onImported
   return <div className="modal-backdrop" role="presentation" onMouseDown={e => e.target === e.currentTarget && onClose()}><div className="modal" role="dialog" aria-modal="true" aria-labelledby="import-title"><button className="modal-close" onClick={onClose}><X size={19} /></button><div className="modal-icon"><Upload size={24} /></div><h2 id="import-title">从现有 PPT 提取模板</h2><p>系统会在本地读取版式、字体、配色和占位规则；正文与备注不会进入公开模板。</p><button className="dropzone" onClick={() => inputRef.current?.click()} disabled={busy}>{busy ? <LoaderCircle className="spin" size={26} /> : <FilePlus2 size={26} />}<b>{busy ? "正在安全分析…" : "选择 .pptx 文件"}</b><span>建议小于 15MB；暂不支持 PPTM、宏、OLE 和复杂动画</span></button><input ref={inputRef} hidden type="file" accept=".pptx" onChange={e => handleFile(e.target.files?.[0])} /><div className="modal-assurance"><ShieldCheck size={17} /><span>文件默认不上传，解析发生在你的浏览器中。</span></div></div></div>;
 }
 
-function GithubDialog({ onClose, onNotify }: { onClose: () => void; onNotify: (toast: Toast) => void }) {
+function GithubDialog({ onClose, onImported, onNotify }: { onClose: () => void; onImported: (templates: Template[]) => void; onNotify: (toast: Toast) => void }) {
   const [url, setUrl] = useState("");
-  return <div className="modal-backdrop" role="presentation" onMouseDown={e => e.target === e.currentTarget && onClose()}><div className="modal" role="dialog" aria-modal="true"><button className="modal-close" onClick={onClose}><X size={19} /></button><div className="modal-icon dark"><Github size={24} /></div><h2>连接 GitHub 模板仓库</h2><p>输入公开仓库地址即可读取模板索引。发布时会生成 PR-ready 模板包，不会直接改动主分支。</p><label className="modal-field">仓库地址<input value={url} onChange={e => setUrl(e.target.value)} placeholder="https://github.com/owner/ppt-templates" /></label><div className="repo-example"><FileText size={17} /><span>期望包含 <code>catalog/index.json</code> 与 <code>templates/</code></span></div><Button variant="dark" disabled={!url.trim()} onClick={() => { onNotify({ title: "仓库已记录", message: "完整同步需要仓库提供 catalog/index.json；当前可继续使用内置与个人模板。", tone: "success" }); onClose(); }}><Github size={17} />连接公开仓库</Button></div></div>;
+  const [busy, setBusy] = useState(false);
+  const connect = async () => {
+    if (!url.trim()) return;
+    setBusy(true);
+    try {
+      const response = await fetch("/api/templates/github", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ url: url.trim() }),
+      });
+      const payload = await response.json() as { templates?: Template[]; repository?: string; error?: string };
+      if (!response.ok || !payload.templates?.length) throw new Error(payload.error || "仓库中没有可用模板。");
+      onImported(payload.templates);
+      onNotify({ title: "GitHub 模板已导入", message: `已从公开仓库安全读取 ${payload.templates.length} 套模板。`, tone: "success" });
+      onClose();
+    } catch (error) {
+      onNotify({ title: "无法导入这个仓库", message: error instanceof Error ? error.message : "请检查仓库地址和模板协议。", tone: "error" });
+    } finally { setBusy(false); }
+  };
+  return <div className="modal-backdrop" role="presentation" onMouseDown={e => e.target === e.currentTarget && onClose()}><div className="modal" role="dialog" aria-modal="true"><button className="modal-close" onClick={onClose}><X size={19} /></button><div className="modal-icon dark"><Github size={24} /></div><h2>连接 GitHub 模板仓库</h2><p>输入公开仓库地址即可读取并校验模板索引。发布模板时下载 PR-ready 包，不会直接改动主分支。</p><label className="modal-field">仓库地址<input value={url} onChange={e => setUrl(e.target.value)} placeholder="https://github.com/owner/ppt-templates" /></label><div className="repo-example"><FileText size={17} /><span>期望包含 <code>catalog/index.json</code> 与 <code>templates/</code></span></div><Button variant="dark" disabled={!url.trim() || busy} loading={busy} onClick={connect}><Github size={17} />连接公开仓库</Button></div></div>;
 }
 
 function ToastView({ toast, onClose }: { toast: Toast; onClose: () => void }) {
@@ -554,6 +588,20 @@ export function ChenguangApp() {
     } finally { setExporting(false); }
   };
 
+  const downloadTemplate = (template: Template) => {
+    const manifest = createPublicTemplateManifest(template);
+    const blob = new Blob([JSON.stringify(manifest, null, 2)], { type: "application/json;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = `${template.id}-template.json`;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
+    setToast({ title: "模板已下载", message: "JSON 模板包可直接保存、分享或提交到 GitHub 模板仓库。", tone: "success" });
+  };
+
   const changeView = (next: View) => setView(next);
   const handleImported = (template: Template | null, warnings: string[]) => {
     if (!template) {
@@ -568,6 +616,14 @@ export function ChenguangApp() {
     setToast({ title: "模板提取完成", message: warnings.length ? `已创建个人模板；${warnings[0]}` : "已提取主题色、字体和页面比例。", tone: warnings.length ? "warning" : "success" });
   };
 
+  const handleGithubImported = (incoming: Template[]) => {
+    const incomingIds = new Set(incoming.map(item => item.id));
+    const next = [...incoming, ...customTemplates.filter(item => !incomingIds.has(item.id))];
+    setCustomTemplates(next);
+    setSelectedTemplateId(incoming[0]?.id || selectedTemplateId);
+    localStorage.setItem("chenguang-templates", JSON.stringify(next));
+  };
+
   if (view === "editor" && deck && selectedTemplate) {
     return <><Editor deck={deck} setDeck={setDeck} template={selectedTemplate} onBack={() => setView("home")} onExport={exportDeck} exporting={exporting} onNotify={setToast} />{toast ? <ToastView toast={toast} onClose={() => setToast(null)} /> : null}</>;
   }
@@ -576,12 +632,12 @@ export function ChenguangApp() {
     <div className="app-shell">
       <Header view={view} onView={changeView} onSettings={() => setView("settings")} />
       {view === "home" ? <HomeView topic={topic} setTopic={setTopic} onGenerate={generate} onTemplates={() => setView("templates")} onImport={() => setImportOpen(true)} generating={generating} importedName={customTemplates[0]?.name} /> : null}
-      {view === "templates" ? <TemplateMarket templates={templates} selectedId={selectedTemplateId} onSelect={setSelectedTemplateId} onUse={id => { setSelectedTemplateId(id); setView("home"); setToast({ title: "模板已选择", message: "输入主题后即可用这套模板生成。", tone: "success" }); }} onImportClick={() => setImportOpen(true)} onGithub={() => setGithubOpen(true)} /> : null}
+      {view === "templates" ? <TemplateMarket templates={templates} selectedId={selectedTemplateId} onSelect={setSelectedTemplateId} onDownload={downloadTemplate} onUse={id => { setSelectedTemplateId(id); setView("home"); setToast({ title: "模板已选择", message: "输入主题后即可用这套模板生成。", tone: "success" }); }} onImportClick={() => setImportOpen(true)} onGithub={() => setGithubOpen(true)} /> : null}
       {view === "library" ? <Library projects={projects} onOpen={item => { setDeck(item); setView("editor"); }} onCreate={() => setView("home")} /> : null}
       {view === "settings" ? <SettingsView settings={provider} onChange={setProvider} onSave={() => { localStorage.setItem("chenguang-provider", JSON.stringify({ ...provider, apiKey: "" })); setToast({ title: provider.provider === "local" ? "本地模式已启用" : "配置已保存", message: provider.provider === "local" ? "现在无需密钥即可开始。" : "密钥只保留在本次页面会话中。", tone: "success" }); }} /> : null}
       <footer className="site-footer"><Logo /><span>AI 驱动的开放式演示创作工作台</span><div><a href="https://github.com" target="_blank" rel="noreferrer"><Github size={15} />GitHub 模板协议</a><button onClick={() => setView("settings")}>AI 设置</button></div></footer>
       {importOpen ? <ImportDialog onClose={() => setImportOpen(false)} onImported={handleImported} /> : null}
-      {githubOpen ? <GithubDialog onClose={() => setGithubOpen(false)} onNotify={setToast} /> : null}
+      {githubOpen ? <GithubDialog onClose={() => setGithubOpen(false)} onImported={handleGithubImported} onNotify={setToast} /> : null}
       {toast ? <ToastView toast={toast} onClose={() => setToast(null)} /> : null}
     </div>
   );
