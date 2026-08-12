@@ -1,0 +1,3948 @@
+"use client";
+
+import {
+  AlignCenterHorizontal,
+  AlignCenterVertical,
+  AlignEndHorizontal,
+  AlignEndVertical,
+  AlignStartHorizontal,
+  AlignStartVertical,
+  ArrowDown,
+  ArrowLeft,
+  ArrowRight,
+  ArrowUp,
+  BarChart3,
+  Blocks,
+  Bot,
+  Box,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  CircleHelp,
+  ClipboardPaste,
+  Copy,
+  Download,
+  EyeOff,
+  FileImage,
+  FileText,
+  Gauge,
+  Grid3X3,
+  Image as ImageIcon,
+  Layers3,
+  LayoutDashboard,
+  LayoutTemplate,
+  ListTree,
+  Lock,
+  Maximize2,
+  MoveHorizontal,
+  MoveVertical,
+  Palette,
+  PanelLeftClose,
+  PanelRightClose,
+  Plus,
+  Quote,
+  Redo2,
+  RotateCcw,
+  Save,
+  Search,
+  Settings2,
+  Shapes,
+  Sparkles,
+  Table2,
+  Trash2,
+  Type,
+  Undo2,
+  Upload,
+  WandSparkles,
+  X,
+  ZoomIn,
+  ZoomOut,
+} from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+
+import {
+  adaptStudioProposal,
+  buildStudioAiContext,
+  createStudioProposalBase,
+  isStudioProposalCurrent,
+} from "@/lib/ai-studio-adapter";
+import type {
+  StudioAiIntent,
+  StudioAiScope,
+  StudioProposal,
+} from "@/lib/ai-director";
+import {
+  applyStudioOperations,
+  createStudioDocument,
+  runStudioQa,
+} from "@/lib/studio-core";
+import {
+  createComponentInstantiationOperations,
+  createFindReplaceOperations,
+  createImageAssetInsertion,
+  createLayerStepOperations,
+  createLayoutRecipeOperations,
+  createNudgeOperations,
+  createPasteOperations,
+  createStudioClipboardPayload,
+  type StudioClipboardPayload,
+} from "@/lib/studio-editing";
+import {
+  COMPONENT_RECIPES,
+  LAYOUT_RECIPES,
+  type StudioRecipe,
+} from "@/lib/studio-catalog";
+import type {
+  JsonValue,
+  StudioBlock,
+  StudioComponent,
+  StudioDocument,
+  StudioElement,
+  StudioElementStyle,
+  StudioFrame,
+  StudioOperation,
+  StudioQaReport,
+  StudioSection,
+  StudioSlide,
+  StudioTarget,
+  StudioTextStyle,
+} from "@/lib/studio-types";
+import type { DeckSlide, Template } from "@/lib/types";
+import {
+  StudioFindReplaceControls,
+  StudioImageCropControls,
+  StudioThemeComponents,
+} from "./StudioAdvancedTools";
+import { StudioCanvas } from "./StudioCanvas";
+
+export type StudioToast = {
+  title: string;
+  message: string;
+  tone?: "success" | "warning" | "error";
+};
+
+export interface StudioProviderSettings {
+  provider: "local" | "deepseek" | "openai" | "compatible" | "codex-bridge";
+  apiKey: string;
+  baseUrl: string;
+  model: string;
+  timeoutMs?: number;
+  reasoningEffort?: "none" | "low" | "medium" | "high" | "xhigh" | "max";
+  reasoningMode?: "standard" | "pro";
+}
+
+export interface StudioEditorProps {
+  document: StudioDocument;
+  template: Template;
+  provider: StudioProviderSettings;
+  exporting: boolean;
+  autoSaveEnabled: boolean;
+  onChange: (document: StudioDocument) => void;
+  onSave: () => void;
+  onBack: () => void;
+  onExport: (qa: StudioQaReport) => void;
+  onOpenTemplateDesigner: () => void;
+  onNotify: (toast: StudioToast) => void;
+}
+
+type LeftTab = "slides" | "story" | "layers" | "insert";
+type RightTab = "design" | "ai" | "qa";
+
+type LocatedSelection = {
+  kind: StudioTarget["kind"];
+  id?: string;
+  slide?: StudioSlide;
+  section?: StudioSection;
+  block?: StudioBlock;
+  element?: StudioElement;
+};
+
+type ProposalState = {
+  value: StudioProposal;
+  provider: string;
+  selectedOperationIds: Set<string>;
+  baseUpdatedAt: string;
+  baseHash: string;
+  boundary: {
+    scope: StudioAiScope;
+    selection: ReturnType<typeof buildStudioAiContext>["selection"];
+  };
+};
+
+const AI_INTENTS: Array<{
+  id: StudioAiIntent;
+  label: string;
+  description: string;
+}> = [
+  { id: "rewrite", label: "重写", description: "重写为结论先行的演示文案" },
+  { id: "shorten", label: "精简", description: "压缩文字，保留核心意思" },
+  { id: "expand", label: "扩写", description: "补充论证和行动含义" },
+  { id: "tone", label: "调整语气", description: "适配受众与品牌表达" },
+  { id: "translate", label: "翻译", description: "翻译并做演示场景本地化" },
+  { id: "summarize", label: "提炼结论", description: "凝练单一核心 takeaway" },
+  { id: "layout", label: "智能排版", description: "根据内容关系重排元素" },
+  { id: "style", label: "视觉优化", description: "应用品牌化视觉令牌" },
+  {
+    id: "data-to-visual",
+    label: "数据转图表",
+    description: "只用已有数字创建原生图表",
+  },
+  { id: "critique", label: "专业审阅", description: "添加可定位的设计批评" },
+  { id: "fix-all", label: "修复问题", description: "生成全稿 QA 修复提案" },
+  { id: "create", label: "新增内容", description: "在当前叙事位置补充内容" },
+];
+
+const ELEMENT_TOOLS: Array<{
+  type: StudioElement["type"];
+  label: string;
+  icon: React.ReactNode;
+}> = [
+  { type: "text", label: "文本", icon: <Type size={16} /> },
+  { type: "shape", label: "形状", icon: <Shapes size={16} /> },
+  { type: "image", label: "图片", icon: <ImageIcon size={16} /> },
+  { type: "icon", label: "图标", icon: <Sparkles size={16} /> },
+  { type: "metric", label: "指标", icon: <Gauge size={16} /> },
+  { type: "chart", label: "图表", icon: <BarChart3 size={16} /> },
+  { type: "table", label: "表格", icon: <Table2 size={16} /> },
+  { type: "timeline", label: "时间线", icon: <MoveHorizontal size={16} /> },
+  { type: "quote", label: "引语", icon: <Quote size={16} /> },
+];
+
+function uid(prefix: string): string {
+  const entropy =
+    typeof crypto !== "undefined" && "randomUUID" in crypto
+      ? crypto.randomUUID().replace(/-/g, "").slice(0, 12)
+      : `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
+  return `${prefix}-${entropy}`;
+}
+
+function asJson(value: unknown): JsonValue {
+  return JSON.parse(JSON.stringify(value)) as JsonValue;
+}
+
+function hex(value: string | undefined, fallback = "000000"): string {
+  const normalized = (value ?? "").replace(/^#/, "").trim();
+  return /^[0-9a-f]{6}$/i.test(normalized)
+    ? normalized.toUpperCase()
+    : fallback;
+}
+
+function cssColor(value: string | undefined, fallback = "#000000"): string {
+  return `#${hex(value, fallback.replace(/^#/, ""))}`;
+}
+
+function locate(
+  document: StudioDocument,
+  target: StudioTarget,
+): LocatedSelection {
+  if (target.kind === "document") return { kind: "document", id: document.id };
+  if (target.kind === "theme") return { kind: "theme", id: document.theme.id };
+  for (const slide of document.slides) {
+    if (target.kind === "slide" && slide.id === target.id)
+      return { kind: "slide", id: slide.id, slide };
+    for (const section of slide.sections) {
+      if (target.kind === "section" && section.id === target.id)
+        return { kind: "section", id: section.id, slide, section };
+      for (const block of section.blocks) {
+        if (target.kind === "block" && block.id === target.id)
+          return { kind: "block", id: block.id, slide, section, block };
+        const element = block.elements.find((item) => item.id === target.id);
+        if (target.kind === "element" && element)
+          return {
+            kind: "element",
+            id: element.id,
+            slide,
+            section,
+            block,
+            element,
+          };
+      }
+    }
+  }
+  return { kind: "document", id: document.id };
+}
+
+function containingBlock(slide: StudioSlide): StudioBlock | undefined {
+  const blocks = slide.sections.flatMap((section) => section.blocks);
+  return (
+    blocks.find(
+      (block) =>
+        !block.locked &&
+        ["content", "media", "data", "custom"].includes(block.kind),
+    ) ??
+    blocks.find((block) => !block.locked) ??
+    slide.sections[0]?.blocks[0]
+  );
+}
+
+function readImageDimensions(
+  source: string,
+): Promise<{ width: number; height: number } | undefined> {
+  return new Promise((resolve) => {
+    const image = new window.Image();
+    image.onload = () =>
+      resolve({ width: image.naturalWidth, height: image.naturalHeight });
+    image.onerror = () => resolve(undefined);
+    image.src = source;
+  });
+}
+
+function textStyle(
+  document: StudioDocument,
+  role: "title" | "body" | "caption" = "body",
+): StudioTextStyle {
+  return {
+    fontFamily:
+      role === "title"
+        ? document.theme.fonts.heading
+        : document.theme.fonts.body,
+    fontSize: role === "title" ? 28 : role === "caption" ? 13 : 18,
+    color:
+      role === "caption"
+        ? document.theme.colors.muted
+        : document.theme.colors.text,
+    bold: role === "title",
+    lineHeight: role === "title" ? 1.05 : 1.25,
+    align: "left",
+    verticalAlign: "middle",
+    overflow: "shrink",
+  };
+}
+
+function baseElement(
+  document: StudioDocument,
+  type: StudioElement["type"],
+  offset = 0,
+): Omit<StudioElement, "type"> & { type: StudioElement["type"] } {
+  return {
+    id: uid(`element-${type}`),
+    name: ELEMENT_TOOLS.find((tool) => tool.type === type)?.label ?? type,
+    type,
+    frame: {
+      x: 1 + offset * 0.25,
+      y: 1.65 + offset * 0.2,
+      width: 4.8,
+      height: 1.15,
+    },
+    rotation: 0,
+    zIndex: 20 + offset,
+    locked: false,
+    visible: true,
+    opacity: 1,
+    style: { fill: { type: "none" } },
+  } as Omit<StudioElement, "type"> & { type: StudioElement["type"] };
+}
+
+function newElement(
+  document: StudioDocument,
+  type: StudioElement["type"],
+  offset = 0,
+): StudioElement {
+  const base = baseElement(document, type, offset);
+  switch (type) {
+    case "text":
+      return {
+        ...base,
+        type,
+        role: "body",
+        tokenBindings: { textColor: "text", fontFamily: "body" },
+        text: "输入你的文字",
+        textStyle: textStyle(document),
+      };
+    case "shape":
+      return {
+        ...base,
+        type,
+        name: "圆角矩形",
+        tokenBindings: {
+          fillColor: "primary",
+          textColor: "background",
+          fontFamily: "body",
+        },
+        shape: "rounded-rectangle",
+        text: "",
+        textStyle: textStyle(document),
+        style: {
+          fill: {
+            type: "solid",
+            color: document.theme.colors.primary,
+            opacity: 1,
+          },
+          cornerRadius: 0.12,
+        },
+      };
+    case "image":
+      return {
+        ...base,
+        type,
+        name: "图片",
+        frame: { ...base.frame, width: 5.4, height: 3.2 },
+        fit: "cover",
+        altText: "待补充图片描述",
+        style: {
+          fill: { type: "solid", color: document.theme.colors.surface },
+        },
+      };
+    case "icon":
+      return {
+        ...base,
+        type,
+        name: "图标",
+        tokenBindings: { iconColor: "primary" },
+        frame: { ...base.frame, width: 0.8, height: 0.8 },
+        icon: "✦",
+        color: document.theme.colors.primary,
+      };
+    case "metric":
+      return {
+        ...base,
+        type,
+        name: "关键指标",
+        tokenBindings: {
+          textColor: "primary",
+          fontFamily: "heading",
+          fillColor: "surface",
+        },
+        frame: { ...base.frame, width: 3.1, height: 1.8 },
+        value: "38%",
+        label: "关键指标",
+        change: "+8%",
+        trend: "up",
+        valueStyle: {
+          ...textStyle(document, "title"),
+          fontSize: 36,
+          color: document.theme.colors.primary,
+        },
+        labelStyle: { ...textStyle(document, "caption"), fontSize: 15 },
+        style: {
+          fill: { type: "solid", color: document.theme.colors.surface },
+          cornerRadius: 0.16,
+        },
+      };
+    case "chart":
+      return {
+        ...base,
+        type,
+        name: "可编辑图表",
+        frame: { ...base.frame, width: 7.1, height: 3.8 },
+        chartType: "column",
+        categories: ["Q1", "Q2", "Q3", "Q4"],
+        series: [{ name: "业务指标", values: [42, 58, 71, 86] }],
+        showLegend: false,
+        showLabels: true,
+      };
+    case "table":
+      return {
+        ...base,
+        type,
+        name: "可编辑表格",
+        frame: { ...base.frame, width: 7.2, height: 3.5 },
+        columns: [
+          { key: "item", label: "项目" },
+          { key: "owner", label: "负责人" },
+          { key: "status", label: "状态" },
+        ],
+        rows: [
+          {
+            item: { value: "关键行动" },
+            owner: { value: "负责人" },
+            status: { value: "进行中" },
+          },
+          {
+            item: { value: "下一里程碑" },
+            owner: { value: "团队" },
+            status: { value: "待开始" },
+          },
+        ],
+        headerVisible: true,
+        striped: true,
+      };
+    case "timeline":
+      return {
+        ...base,
+        type,
+        name: "时间线",
+        frame: { ...base.frame, width: 9.8, height: 2.2 },
+        direction: "horizontal",
+        items: [
+          {
+            id: uid("milestone"),
+            label: "启动",
+            date: "阶段 1",
+            status: "past",
+          },
+          {
+            id: uid("milestone"),
+            label: "验证",
+            date: "阶段 2",
+            status: "current",
+          },
+          {
+            id: uid("milestone"),
+            label: "扩展",
+            date: "阶段 3",
+            status: "future",
+          },
+        ],
+      };
+    case "quote":
+      return {
+        ...base,
+        type,
+        name: "引语",
+        tokenBindings: { textColor: "text", fontFamily: "heading" },
+        frame: { ...base.frame, width: 9.4, height: 2.4 },
+        quote: "一句值得被记住的话。",
+        attribution: "署名",
+        quoteStyle: {
+          ...textStyle(document, "title"),
+          fontSize: 25,
+          italic: true,
+        },
+        attributionStyle: textStyle(document, "caption"),
+      };
+  }
+}
+
+function elementIcon(type: StudioElement["type"], size = 14): React.ReactNode {
+  switch (type) {
+    case "text":
+      return <Type size={size} />;
+    case "shape":
+      return <Shapes size={size} />;
+    case "image":
+      return <ImageIcon size={size} />;
+    case "icon":
+      return <Sparkles size={size} />;
+    case "chart":
+      return <BarChart3 size={size} />;
+    case "table":
+      return <Table2 size={size} />;
+    case "timeline":
+      return <MoveHorizontal size={size} />;
+    case "metric":
+      return <Gauge size={size} />;
+    case "quote":
+      return <Quote size={size} />;
+  }
+}
+
+function valuePreview(value: unknown): string {
+  if (value === undefined) return "（删除）";
+  if (Array.isArray(value)) return value.join("；");
+  if (typeof value === "object" && value !== null) return JSON.stringify(value);
+  return String(value);
+}
+
+function selectionTarget(selection: LocatedSelection): StudioTarget {
+  return { kind: selection.kind, id: selection.id };
+}
+
+async function requestStudioAiProposal({
+  document,
+  target,
+  scope,
+  intent,
+  instruction,
+  provider,
+}: {
+  document: StudioDocument;
+  target: StudioTarget;
+  scope: StudioAiScope;
+  intent: StudioAiIntent;
+  instruction: string;
+  provider: StudioProviderSettings;
+}): Promise<ProposalState> {
+  const base = createStudioProposalBase(document);
+  const context = buildStudioAiContext(document, target, scope);
+  const request = {
+    scope,
+    intent,
+    instruction,
+    ...context,
+    audience: {
+      description: document.generation.audience,
+      knowledgeLevel: "mixed" as const,
+      desiredDecision: document.generation.desiredOutcome,
+      objections: [],
+    },
+    durationMinutes: Math.max(1, Math.round(document.slides.length * 1.3)),
+    profile: {
+      language: document.language.startsWith("en")
+        ? ("en-US" as const)
+        : ("zh-CN" as const),
+      tone: document.generation.tone,
+      creativity: 0.45,
+      density:
+        document.generation.contentDensity === "low"
+          ? ("airy" as const)
+          : document.generation.contentDensity === "high"
+            ? ("dense" as const)
+            : ("balanced" as const),
+      narrativeStyle: "executive" as const,
+      visualStyle: document.generation.visualStyle,
+      accessibility:
+        document.generation.accessibility.minContrastRatio >= 7
+          ? ("high-contrast" as const)
+          : ("standard" as const),
+      speakerNotes: document.generation.includeSpeakerNotes,
+      chartPreference: "auto" as const,
+    },
+    provider: provider.provider,
+    providerConfig: {
+      ...(provider.baseUrl ? { baseUrl: provider.baseUrl } : {}),
+      ...(provider.model ? { model: provider.model } : {}),
+      ...(provider.timeoutMs ? { timeoutMs: provider.timeoutMs } : {}),
+      ...(provider.provider === "openai" && provider.reasoningEffort
+        ? { reasoningEffort: provider.reasoningEffort }
+        : {}),
+      ...(provider.provider === "openai" && provider.reasoningMode === "pro"
+        ? { reasoningMode: "pro" as const }
+        : {}),
+    },
+  };
+  const response = await fetch("/api/studio/ai", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      ...(provider.apiKey ? { "x-ai-api-key": provider.apiKey } : {}),
+    },
+    body: JSON.stringify(request),
+  });
+  const payload = (await response.json()) as {
+    proposal?: StudioProposal;
+    provider?: string;
+    error?: string;
+  };
+  if (!response.ok || !payload.proposal)
+    throw new Error(payload.error || "AI 没有返回有效提案");
+  const boundary = { scope, selection: context.selection };
+  const reconciled = adaptStudioProposal(
+    document,
+    payload.proposal,
+    boundary,
+  );
+  const preview = {
+    ...reconciled.preview,
+    risks: [
+      ...new Set([
+        ...reconciled.preview.risks,
+        ...reconciled.warnings,
+      ]),
+    ],
+  };
+  return {
+    value: preview,
+    provider: payload.provider || "local",
+    selectedOperationIds: new Set(
+      preview.operations.map((operation) => operation.id),
+    ),
+    boundary,
+    ...base,
+  };
+}
+
+type PersistedStudioHistory = {
+  past: StudioDocument[];
+  future: StudioDocument[];
+};
+
+function historyStorageKey(documentId: string): string {
+  return `chenguang:studio-history:${documentId}`;
+}
+
+function loadStudioHistory(documentId: string): PersistedStudioHistory {
+  if (typeof window === "undefined") return { past: [], future: [] };
+  try {
+    const raw = window.sessionStorage.getItem(historyStorageKey(documentId));
+    if (!raw) return { past: [], future: [] };
+    const parsed = JSON.parse(raw) as Partial<PersistedStudioHistory>;
+    return {
+      past: Array.isArray(parsed.past) ? parsed.past.slice(-20) : [],
+      future: Array.isArray(parsed.future) ? parsed.future.slice(0, 20) : [],
+    };
+  } catch {
+    return { past: [], future: [] };
+  }
+}
+
+function persistStudioHistory(
+  documentId: string,
+  history: PersistedStudioHistory,
+): boolean {
+  if (typeof window === "undefined") return true;
+  const write = (limit: number) =>
+    window.sessionStorage.setItem(
+      historyStorageKey(documentId),
+      JSON.stringify({
+        past: history.past.slice(-limit),
+        future: history.future.slice(0, limit),
+      }),
+    );
+  try {
+    write(20);
+    return true;
+  } catch {
+    try {
+      write(5);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
+function PanelHeader({
+  icon,
+  title,
+  subtitle,
+}: {
+  icon: React.ReactNode;
+  title: string;
+  subtitle?: string;
+}) {
+  return (
+    <div className="studio-panel-heading">
+      <span>{icon}</span>
+      <div>
+        <b>{title}</b>
+        {subtitle ? <small>{subtitle}</small> : null}
+      </div>
+    </div>
+  );
+}
+
+function InspectorField({
+  label,
+  children,
+  hint,
+}: {
+  label: string;
+  children: React.ReactNode;
+  hint?: string;
+}) {
+  return (
+    <label className="inspector-field">
+      <span>{label}</span>
+      {children}
+      {hint ? <small>{hint}</small> : null}
+    </label>
+  );
+}
+
+function NumberInput({
+  value,
+  onChange,
+  min = -100,
+  max = 100,
+  step = 0.05,
+}: {
+  value: number;
+  onChange: (value: number) => void;
+  min?: number;
+  max?: number;
+  step?: number;
+}) {
+  return (
+    <input
+      type="number"
+      value={Number(value.toFixed(3))}
+      min={min}
+      max={max}
+      step={step}
+      onChange={(event) => {
+        const next = Number(event.target.value);
+        if (Number.isFinite(next)) onChange(next);
+      }}
+    />
+  );
+}
+
+function PropertyInspector({
+  document,
+  selection,
+  onUpdate,
+  onUpdateMany,
+  onDelete,
+  onDuplicate,
+  onOpenTemplateDesigner,
+}: {
+  document: StudioDocument;
+  selection: LocatedSelection;
+  onUpdate: (
+    target: StudioTarget,
+    path: string[],
+    value: JsonValue,
+    label: string,
+  ) => void;
+  onUpdateMany: (
+    target: StudioTarget,
+    changes: Array<{ path: string[]; value: JsonValue }>,
+    label: string,
+  ) => void;
+  onDelete: () => void;
+  onDuplicate: () => void;
+  onOpenTemplateDesigner: () => void;
+}) {
+  const target: StudioTarget = { kind: selection.kind, id: selection.id };
+  const update = (path: string[], value: unknown, label = "修改属性") =>
+    onUpdate(target, path, asJson(value), label);
+  const updateMany = (
+    changes: Array<{ path: string[]; value: unknown }>,
+    label = "修改属性",
+  ) =>
+    onUpdateMany(
+      target,
+      changes.map((change) => ({
+        path: change.path,
+        value: asJson(change.value),
+      })),
+      label,
+    );
+  const element = selection.element;
+  if (selection.kind === "document" || selection.kind === "theme")
+    return (
+      <div className="inspector-scroll">
+        <PanelHeader
+          icon={<LayoutDashboard size={17} />}
+          title="演示文稿"
+          subtitle="全局策略与设计系统"
+        />
+        <div className="inspector-section">
+          <h3>文档信息</h3>
+          <InspectorField label="标题">
+            <input
+              value={document.title}
+              onChange={(event) =>
+                onUpdate(
+                  { kind: "document", id: document.id },
+                  ["title"],
+                  event.target.value,
+                  "修改文档标题",
+                )
+              }
+            />
+          </InspectorField>
+          <InspectorField label="副标题">
+            <textarea
+              rows={3}
+              value={document.subtitle || ""}
+              onChange={(event) =>
+                onUpdate(
+                  { kind: "document", id: document.id },
+                  ["subtitle"],
+                  event.target.value,
+                  "修改副标题",
+                )
+              }
+            />
+          </InspectorField>
+        </div>
+        <div className="inspector-section">
+          <h3>生成策略</h3>
+          <InspectorField label="目标受众">
+            <input
+              value={document.generation.audience}
+              onChange={(event) =>
+                onUpdate(
+                  { kind: "document", id: document.id },
+                  ["generation", "audience"],
+                  event.target.value,
+                  "修改受众",
+                )
+              }
+            />
+          </InspectorField>
+          <InspectorField label="核心结论">
+            <textarea
+              rows={4}
+              value={document.generation.centralTakeaway}
+              onChange={(event) =>
+                onUpdate(
+                  { kind: "document", id: document.id },
+                  ["generation", "centralTakeaway"],
+                  event.target.value,
+                  "修改核心结论",
+                )
+              }
+            />
+          </InspectorField>
+          <InspectorField label="表达语气">
+            <input
+              value={document.generation.tone}
+              onChange={(event) =>
+                onUpdate(
+                  { kind: "document", id: document.id },
+                  ["generation", "tone"],
+                  event.target.value,
+                  "修改语气",
+                )
+              }
+            />
+          </InspectorField>
+        </div>
+        <button
+          className="open-template-designer"
+          onClick={onOpenTemplateDesigner}
+        >
+          <Palette size={17} />
+          <span>
+            <b>打开模板设计器</b>
+            <small>主题、母版、版式、组件与品牌规则</small>
+          </span>
+          <ArrowRight size={16} />
+        </button>
+      </div>
+    );
+  if (selection.slide && selection.kind === "slide")
+    return (
+      <div className="inspector-scroll">
+        <PanelHeader
+          icon={<FileText size={17} />}
+          title="页面属性"
+          subtitle={`${selection.slide.type} · ${selection.slide.elements.length} 个元素`}
+        />
+        <div className="inspector-section">
+          <InspectorField label="页面名称">
+            <input
+              value={selection.slide.name}
+              onChange={(event) =>
+                update(["name"], event.target.value, "重命名页面")
+              }
+            />
+          </InspectorField>
+          <div className="inspector-two">
+            <InspectorField label="版式">
+              <select
+                value={selection.slide.layoutId}
+                onChange={(event) =>
+                  update(["layoutId"], event.target.value, "切换版式")
+                }
+              >
+                {document.theme.layouts.map((layout) => (
+                  <option value={layout.id} key={layout.id}>
+                    {layout.name}
+                  </option>
+                ))}
+              </select>
+            </InspectorField>
+            <InspectorField label="页面类型">
+              <select
+                value={selection.slide.type}
+                onChange={(event) =>
+                  update(["type"], event.target.value, "切换页面类型")
+                }
+                disabled
+              >
+                <option>{selection.slide.type}</option>
+              </select>
+            </InspectorField>
+          </div>
+          <InspectorField label="背景色">
+            <div className="color-input">
+              <input
+                type="color"
+                value={cssColor(selection.slide.background?.color, "#ffffff")}
+                onChange={(event) =>
+                  update(
+                    ["background", "color"],
+                    hex(event.target.value),
+                    "修改背景色",
+                  )
+                }
+              />
+              <input
+                value={selection.slide.background?.color || "FFFFFF"}
+                onChange={(event) =>
+                  update(
+                    ["background", "color"],
+                    hex(event.target.value),
+                    "修改背景色",
+                  )
+                }
+              />
+            </div>
+          </InspectorField>
+          <InspectorField label="讲者备注">
+            <textarea
+              rows={8}
+              value={selection.slide.notes}
+              onChange={(event) =>
+                update(["notes"], event.target.value, "修改讲者备注")
+              }
+            />
+          </InspectorField>
+          <label className="inspector-check">
+            <input
+              type="checkbox"
+              checked={selection.slide.hidden}
+              onChange={(event) =>
+                update(["hidden"], event.target.checked, "隐藏页面")
+              }
+            />
+            <span>放映时隐藏此页</span>
+          </label>
+        </div>
+        <div className="inspector-object-actions">
+          <button onClick={onDuplicate}>
+            <Copy size={15} />
+            复制页面
+          </button>
+          <button className="danger" onClick={onDelete}>
+            <Trash2 size={15} />
+            删除页面
+          </button>
+        </div>
+      </div>
+    );
+  if (selection.section && selection.kind === "section")
+    return (
+      <div className="inspector-scroll">
+        <PanelHeader
+          icon={<ListTree size={17} />}
+          title="区块组"
+          subtitle={`${selection.section.blocks.length} 个板块`}
+        />
+        <div className="inspector-section">
+          <InspectorField label="名称">
+            <input
+              value={selection.section.name}
+              onChange={(event) =>
+                update(["name"], event.target.value, "重命名区块组")
+              }
+            />
+          </InspectorField>
+          <InspectorField label="叙事角色">
+            <select
+              value={selection.section.role}
+              onChange={(event) =>
+                update(["role"], event.target.value, "修改区块角色")
+              }
+            >
+              {[
+                "hero",
+                "content",
+                "evidence",
+                "transition",
+                "closing",
+                "custom",
+              ].map((role) => (
+                <option key={role}>{role}</option>
+              ))}
+            </select>
+          </InspectorField>
+          <label className="inspector-check">
+            <input
+              type="checkbox"
+              checked={selection.section.locked}
+              onChange={(event) =>
+                update(["locked"], event.target.checked, "锁定区块组")
+              }
+            />
+            锁定区块组
+          </label>
+          <label className="inspector-check">
+            <input
+              type="checkbox"
+              checked={selection.section.visible}
+              onChange={(event) =>
+                update(["visible"], event.target.checked, "切换区块组可见性")
+              }
+            />
+            显示区块组
+          </label>
+        </div>
+        <div className="inspector-object-actions">
+          <button onClick={onDuplicate}>
+            <Copy size={15} />
+            复制
+          </button>
+          <button className="danger" onClick={onDelete}>
+            <Trash2 size={15} />
+            删除
+          </button>
+        </div>
+      </div>
+    );
+  if (selection.block && selection.kind === "block")
+    return (
+      <div className="inspector-scroll">
+        <PanelHeader
+          icon={<Box size={17} />}
+          title="板块属性"
+          subtitle={`${selection.block.elements.length} 个元素`}
+        />
+        <div className="inspector-section">
+          <InspectorField label="名称">
+            <input
+              value={selection.block.name}
+              onChange={(event) =>
+                update(["name"], event.target.value, "重命名板块")
+              }
+            />
+          </InspectorField>
+          <div className="inspector-two">
+            <InspectorField label="板块类型">
+              <select
+                value={selection.block.kind}
+                onChange={(event) =>
+                  update(["kind"], event.target.value, "修改板块类型")
+                }
+              >
+                {[
+                  "header",
+                  "content",
+                  "media",
+                  "data",
+                  "footer",
+                  "group",
+                  "custom",
+                ].map((kind) => (
+                  <option key={kind}>{kind}</option>
+                ))}
+              </select>
+            </InspectorField>
+            <InspectorField label="内部布局">
+              <select
+                value={selection.block.layout}
+                onChange={(event) =>
+                  update(["layout"], event.target.value, "修改板块布局")
+                }
+              >
+                {["absolute", "horizontal", "vertical", "grid"].map(
+                  (layout) => (
+                    <option key={layout}>{layout}</option>
+                  ),
+                )}
+              </select>
+            </InspectorField>
+          </div>
+          <FrameEditor
+            frame={selection.block.frame}
+            onChange={(field, value) =>
+              update(["frame", field], value, "调整板块位置")
+            }
+          />
+          <label className="inspector-check">
+            <input
+              type="checkbox"
+              checked={selection.block.locked}
+              onChange={(event) =>
+                update(["locked"], event.target.checked, "锁定板块")
+              }
+            />
+            锁定板块
+          </label>
+          <label className="inspector-check">
+            <input
+              type="checkbox"
+              checked={selection.block.visible}
+              onChange={(event) =>
+                update(["visible"], event.target.checked, "切换板块可见性")
+              }
+            />
+            显示板块
+          </label>
+        </div>
+        <div className="inspector-object-actions">
+          <button onClick={onDuplicate}>
+            <Copy size={15} />
+            复制
+          </button>
+          <button className="danger" onClick={onDelete}>
+            <Trash2 size={15} />
+            删除
+          </button>
+        </div>
+      </div>
+    );
+  if (!element) return null;
+  const style = element.style ?? {};
+  return (
+    <div className="inspector-scroll">
+      <PanelHeader
+        icon={elementIcon(element.type, 17)}
+        title={element.name}
+        subtitle={`${element.type} · ${element.id.slice(-8)}`}
+      />
+      <div className="inspector-section">
+        <h3>对象</h3>
+        <InspectorField label="图层名称">
+          <input
+            value={element.name}
+            onChange={(event) =>
+              update(["name"], event.target.value, "重命名元素")
+            }
+          />
+        </InspectorField>
+        <FrameEditor
+          frame={element.frame}
+          onChange={(field, value) =>
+            update(["frame", field], value, "调整元素位置")
+          }
+        />
+        <div className="inspector-two">
+          <InspectorField label="旋转">
+            <NumberInput
+              value={element.rotation}
+              min={-360}
+              max={360}
+              step={1}
+              onChange={(value) => update(["rotation"], value, "旋转元素")}
+            />
+          </InspectorField>
+          <InspectorField label="透明度">
+            <NumberInput
+              value={Math.round(element.opacity * 100)}
+              min={0}
+              max={100}
+              step={1}
+              onChange={(value) =>
+                update(["opacity"], value / 100, "调整透明度")
+              }
+            />
+          </InspectorField>
+        </div>
+        <div className="inspector-two">
+          <label className="inspector-check">
+            <input
+              type="checkbox"
+              checked={element.locked}
+              onChange={(event) =>
+                update(["locked"], event.target.checked, "锁定元素")
+              }
+            />
+            锁定
+          </label>
+          <label className="inspector-check">
+            <input
+              type="checkbox"
+              checked={element.visible}
+              onChange={(event) =>
+                update(["visible"], event.target.checked, "切换可见性")
+              }
+            />
+            显示
+          </label>
+        </div>
+      </div>
+      {element.type === "text" ? (
+        <TextInspector element={element} update={update} />
+      ) : null}
+      {element.type === "shape" ? (
+        <>
+          <div className="inspector-section">
+            <h3>形状内容</h3>
+            <InspectorField label="形状">
+              <select
+                value={element.shape}
+                onChange={(event) =>
+                  update(["shape"], event.target.value, "切换形状")
+                }
+              >
+                {[
+                  "rectangle",
+                  "rounded-rectangle",
+                  "ellipse",
+                  "line",
+                  "arrow",
+                  "triangle",
+                  "hexagon",
+                ].map((shape) => (
+                  <option key={shape}>{shape}</option>
+                ))}
+              </select>
+            </InspectorField>
+            <InspectorField label="内部文字">
+              <textarea
+                rows={4}
+                value={element.text || ""}
+                onChange={(event) =>
+                  update(["text"], event.target.value, "修改形状文字")
+                }
+              />
+            </InspectorField>
+          </div>
+          <StyleInspector style={style} update={update} />
+        </>
+      ) : null}
+      {element.type === "image" ? (
+        <>
+          <div className="inspector-section">
+            <h3>图片</h3>
+            <InspectorField label="图片数据">
+              <textarea
+                rows={3}
+                value={element.source || ""}
+                onChange={(event) =>
+                  update(["source"], event.target.value, "更换图片")
+                }
+              />
+              <small className="inspector-help">
+                PPTX 仅嵌入上传的 PNG、JPEG 或 GIF；外部 URL 会在导出 QA 中阻断。
+              </small>
+            </InspectorField>
+            <InspectorField label="适配方式">
+              <select
+                value={element.fit}
+                onChange={(event) =>
+                  update(["fit"], event.target.value, "修改图片适配")
+                }
+              >
+                {["cover", "contain", "fill"].map((fit) => (
+                  <option key={fit}>{fit}</option>
+                ))}
+              </select>
+            </InspectorField>
+            <InspectorField label="替代文本">
+              <textarea
+                rows={3}
+                value={element.altText || ""}
+                onChange={(event) =>
+                  update(["altText"], event.target.value, "修改图片描述")
+                }
+              />
+            </InspectorField>
+          </div>
+          <StudioImageCropControls
+            element={element}
+            onChange={(path, value, label) => update(path, value, label)}
+          />
+        </>
+      ) : null}
+      {element.type === "icon" ? (
+        <div className="inspector-section">
+          <h3>图标</h3>
+          <InspectorField label="字符或名称">
+            <input
+              value={element.icon}
+              onChange={(event) =>
+                update(["icon"], event.target.value, "更换图标")
+              }
+            />
+          </InspectorField>
+          <InspectorField label="颜色">
+            <div className="color-input">
+              <input
+                type="color"
+                value={cssColor(element.color, "#655ceb")}
+                onChange={(event) =>
+                  update(["color"], hex(event.target.value), "修改图标颜色")
+                }
+              />
+              <input
+                value={element.color || ""}
+                onChange={(event) =>
+                  update(["color"], hex(event.target.value), "修改图标颜色")
+                }
+              />
+            </div>
+          </InspectorField>
+        </div>
+      ) : null}
+      {element.type === "metric" ? (
+        <div className="inspector-section">
+          <h3>指标</h3>
+          <div className="inspector-two">
+            <InspectorField label="数值">
+              <input
+                value={element.value}
+                onChange={(event) =>
+                  update(["value"], event.target.value, "修改指标值")
+                }
+              />
+            </InspectorField>
+            <InspectorField label="变化">
+              <input
+                value={element.change || ""}
+                onChange={(event) =>
+                  update(["change"], event.target.value, "修改指标变化")
+                }
+              />
+            </InspectorField>
+          </div>
+          <InspectorField label="标签">
+            <input
+              value={element.label}
+              onChange={(event) =>
+                update(["label"], event.target.value, "修改指标标签")
+              }
+            />
+          </InspectorField>
+          <InspectorField label="趋势">
+            <select
+              value={element.trend || "neutral"}
+              onChange={(event) =>
+                update(["trend"], event.target.value, "修改指标趋势")
+              }
+            >
+              <option value="up">上升</option>
+              <option value="down">下降</option>
+              <option value="neutral">中性</option>
+            </select>
+          </InspectorField>
+          <TextStyleFields
+            prefix="valueStyle"
+            title="数值样式"
+            style={element.valueStyle}
+            update={update}
+          />
+          <TextStyleFields
+            prefix="labelStyle"
+            title="标签样式"
+            style={element.labelStyle}
+            update={update}
+          />
+        </div>
+      ) : null}
+      {element.type === "quote" ? (
+        <div className="inspector-section">
+          <h3>引语</h3>
+          <InspectorField label="引语内容">
+            <textarea
+              rows={6}
+              value={element.quote}
+              onChange={(event) =>
+                update(["quote"], event.target.value, "修改引语")
+              }
+            />
+          </InspectorField>
+          <InspectorField label="署名">
+            <input
+              value={element.attribution || ""}
+              onChange={(event) =>
+                update(["attribution"], event.target.value, "修改引语署名")
+              }
+            />
+          </InspectorField>
+          <TextStyleFields
+            prefix="quoteStyle"
+            title="引语样式"
+            style={element.quoteStyle}
+            update={update}
+          />
+        </div>
+      ) : null}
+      {element.type === "chart" ? (
+        <ChartInspector element={element} update={update} />
+      ) : null}
+      {element.type === "table" ? (
+        <TableInspector
+          element={element}
+          update={update}
+          updateMany={updateMany}
+        />
+      ) : null}
+      {element.type === "timeline" ? (
+        <TimelineInspector element={element} update={update} />
+      ) : null}
+      {element.type !== "shape" &&
+      element.type !== "image" &&
+      element.type !== "chart" &&
+      element.type !== "table" &&
+      element.type !== "timeline" ? (
+        <StyleInspector style={style} update={update} />
+      ) : null}
+      <div className="inspector-object-actions">
+        <button onClick={onDuplicate}>
+          <Copy size={15} />
+          复制
+        </button>
+        <button className="danger" onClick={onDelete}>
+          <Trash2 size={15} />
+          删除
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function FrameEditor({
+  frame,
+  onChange,
+}: {
+  frame: StudioFrame;
+  onChange: (field: keyof StudioFrame, value: number) => void;
+}) {
+  return (
+    <div className="frame-editor">
+      {(["x", "y", "width", "height"] as const).map((field) => (
+        <InspectorField
+          label={
+            field === "width"
+              ? "W"
+              : field === "height"
+                ? "H"
+                : field.toUpperCase()
+          }
+          key={field}
+        >
+          <NumberInput
+            value={frame[field]}
+            min={field === "x" || field === "y" ? -20 : 0.05}
+            max={30}
+            onChange={(value) => onChange(field, value)}
+          />
+        </InspectorField>
+      ))}
+    </div>
+  );
+}
+
+function TextStyleFields({
+  prefix,
+  title,
+  style,
+  update,
+}: {
+  prefix: string;
+  title: string;
+  style: StudioTextStyle;
+  update: (path: string[], value: unknown, label?: string) => void;
+}) {
+  return (
+    <div className="text-style-group">
+      <h4>{title}</h4>
+      <InspectorField label="字体">
+        <input
+          value={style.fontFamily}
+          onChange={(event) =>
+            update([prefix, "fontFamily"], event.target.value, "修改字体")
+          }
+        />
+      </InspectorField>
+      <div className="inspector-two">
+        <InspectorField label="字号">
+          <NumberInput
+            value={style.fontSize}
+            min={6}
+            max={200}
+            step={1}
+            onChange={(value) =>
+              update([prefix, "fontSize"], value, "修改字号")
+            }
+          />
+        </InspectorField>
+        <InspectorField label="颜色">
+          <div className="compact-color">
+            <input
+              type="color"
+              value={cssColor(style.color)}
+              onChange={(event) =>
+                update(
+                  [prefix, "color"],
+                  hex(event.target.value),
+                  "修改文字颜色",
+                )
+              }
+            />
+            <input
+              value={style.color}
+              onChange={(event) =>
+                update(
+                  [prefix, "color"],
+                  hex(event.target.value),
+                  "修改文字颜色",
+                )
+              }
+            />
+          </div>
+        </InspectorField>
+      </div>
+    </div>
+  );
+}
+
+function TextInspector({
+  element,
+  update,
+}: {
+  element: Extract<StudioElement, { type: "text" }>;
+  update: (path: string[], value: unknown, label?: string) => void;
+}) {
+  return (
+    <div className="inspector-section">
+      <h3>文本与排版</h3>
+      <InspectorField label="文字">
+        <textarea
+          rows={7}
+          value={element.text}
+          onChange={(event) => update(["text"], event.target.value, "修改文字")}
+        />
+      </InspectorField>
+      <InspectorField label="字体">
+        <input
+          value={element.textStyle.fontFamily}
+          onChange={(event) =>
+            update(["textStyle", "fontFamily"], event.target.value, "修改字体")
+          }
+        />
+      </InspectorField>
+      <div className="inspector-two">
+        <InspectorField label="字号">
+          <NumberInput
+            value={element.textStyle.fontSize}
+            min={6}
+            max={200}
+            step={1}
+            onChange={(value) =>
+              update(["textStyle", "fontSize"], value, "修改字号")
+            }
+          />
+        </InspectorField>
+        <InspectorField label="行距">
+          <NumberInput
+            value={element.textStyle.lineHeight ?? 1.2}
+            min={0.7}
+            max={3}
+            step={0.05}
+            onChange={(value) =>
+              update(["textStyle", "lineHeight"], value, "修改行距")
+            }
+          />
+        </InspectorField>
+      </div>
+      <div className="format-buttons">
+        <button
+          className={element.textStyle.bold ? "active" : ""}
+          onClick={() =>
+            update(["textStyle", "bold"], !element.textStyle.bold, "切换粗体")
+          }
+        >
+          <b>B</b>
+        </button>
+        <button
+          className={element.textStyle.italic ? "active" : ""}
+          onClick={() =>
+            update(
+              ["textStyle", "italic"],
+              !element.textStyle.italic,
+              "切换斜体",
+            )
+          }
+        >
+          <i>I</i>
+        </button>
+        {(["left", "center", "right", "justify"] as const).map((align) => (
+          <button
+            key={align}
+            className={element.textStyle.align === align ? "active" : ""}
+            onClick={() => update(["textStyle", "align"], align, "修改对齐")}
+          >
+            {align.slice(0, 1).toUpperCase()}
+          </button>
+        ))}
+      </div>
+      <InspectorField label="文字颜色">
+        <div className="color-input">
+          <input
+            type="color"
+            value={cssColor(element.textStyle.color)}
+            onChange={(event) =>
+              update(
+                ["textStyle", "color"],
+                hex(event.target.value),
+                "修改文字颜色",
+              )
+            }
+          />
+          <input
+            value={element.textStyle.color}
+            onChange={(event) =>
+              update(
+                ["textStyle", "color"],
+                hex(event.target.value),
+                "修改文字颜色",
+              )
+            }
+          />
+        </div>
+      </InspectorField>
+    </div>
+  );
+}
+
+function StyleInspector({
+  style,
+  update,
+}: {
+  style: StudioElementStyle;
+  update: (path: string[], value: unknown, label?: string) => void;
+}) {
+  return (
+    <div className="inspector-section">
+      <h3>外观</h3>
+      <InspectorField label="填充">
+        <div className="color-input">
+          <input
+            type="color"
+            value={cssColor(style.fill?.color, "#ffffff")}
+            onChange={(event) => {
+              update(
+                ["style", "fill"],
+                {
+                  ...style.fill,
+                  type: "solid",
+                  color: hex(event.target.value),
+                },
+                "修改填充色",
+              );
+            }}
+          />
+          <input
+            value={style.fill?.color || "FFFFFF"}
+            onChange={(event) =>
+              update(
+                ["style", "fill"],
+                {
+                  ...style.fill,
+                  type: "solid",
+                  color: hex(event.target.value),
+                },
+                "修改填充色",
+              )
+            }
+          />
+        </div>
+      </InspectorField>
+      <div className="inspector-two">
+        <InspectorField label="描边颜色">
+          <div className="compact-color">
+            <input
+              type="color"
+              value={cssColor(style.stroke?.color, "#000000")}
+              onChange={(event) =>
+                update(
+                  ["style", "stroke", "color"],
+                  hex(event.target.value),
+                  "修改描边",
+                )
+              }
+            />
+            <input
+              value={style.stroke?.color || "000000"}
+              onChange={(event) =>
+                update(
+                  ["style", "stroke", "color"],
+                  hex(event.target.value),
+                  "修改描边",
+                )
+              }
+            />
+          </div>
+        </InspectorField>
+        <InspectorField label="描边宽度">
+          <NumberInput
+            value={style.stroke?.width ?? 0}
+            min={0}
+            max={20}
+            step={0.25}
+            onChange={(value) =>
+              update(["style", "stroke", "width"], value, "修改描边宽度")
+            }
+          />
+        </InspectorField>
+      </div>
+      <InspectorField label="圆角">
+        <NumberInput
+          value={style.cornerRadius ?? 0}
+          min={0}
+          max={3}
+          step={0.05}
+          onChange={(value) =>
+            update(["style", "cornerRadius"], value, "修改圆角")
+          }
+        />
+      </InspectorField>
+    </div>
+  );
+}
+
+function ChartInspector({
+  element,
+  update,
+}: {
+  element: Extract<StudioElement, { type: "chart" }>;
+  update: (path: string[], value: unknown, label?: string) => void;
+}) {
+  const first = element.series[0] ?? { name: "系列 1", values: [] };
+  return (
+    <div className="inspector-section">
+      <h3>图表数据</h3>
+      <div className="inspector-two">
+        <InspectorField label="类型">
+          <select
+            value={element.chartType}
+            onChange={(event) =>
+              update(["chartType"], event.target.value, "切换图表类型")
+            }
+          >
+            {["bar", "column", "line", "area", "pie", "doughnut"].map(
+              (type) => (
+                <option key={type}>{type}</option>
+              ),
+            )}
+          </select>
+        </InspectorField>
+        <InspectorField label="系列名称">
+          <input
+            value={first.name}
+            onChange={(event) =>
+              update(
+                ["series"],
+                [
+                  { ...first, name: event.target.value },
+                  ...element.series.slice(1),
+                ],
+                "修改图表系列",
+              )
+            }
+          />
+        </InspectorField>
+      </div>
+      <InspectorField label="分类" hint="以逗号分隔">
+        <textarea
+          rows={3}
+          value={element.categories.join(", ")}
+          onChange={(event) =>
+            update(
+              ["categories"],
+              event.target.value
+                .split(",")
+                .map((item) => item.trim())
+                .filter(Boolean),
+              "修改图表分类",
+            )
+          }
+        />
+      </InspectorField>
+      <InspectorField label="数值" hint="以逗号分隔，仅保留有效数字">
+        <textarea
+          rows={3}
+          value={first.values.join(", ")}
+          onChange={(event) => {
+            const values = event.target.value
+              .split(",")
+              .map(Number)
+              .filter(Number.isFinite);
+            update(
+              ["series"],
+              [{ ...first, values }, ...element.series.slice(1)],
+              "修改图表数值",
+            );
+          }}
+        />
+      </InspectorField>
+      <div className="inspector-two">
+        <label className="inspector-check">
+          <input
+            type="checkbox"
+            checked={element.showLegend}
+            onChange={(event) =>
+              update(["showLegend"], event.target.checked, "切换图例")
+            }
+          />
+          显示图例
+        </label>
+        <label className="inspector-check">
+          <input
+            type="checkbox"
+            checked={element.showLabels || false}
+            onChange={(event) =>
+              update(["showLabels"], event.target.checked, "切换数据标签")
+            }
+          />
+          数据标签
+        </label>
+      </div>
+    </div>
+  );
+}
+
+function TableInspector({
+  element,
+  update,
+  updateMany,
+}: {
+  element: Extract<StudioElement, { type: "table" }>;
+  update: (path: string[], value: unknown, label?: string) => void;
+  updateMany: (
+    changes: Array<{ path: string[]; value: unknown }>,
+    label?: string,
+  ) => void;
+}) {
+  const csv = [
+    element.columns.map((column) => column.label).join("\t"),
+    ...element.rows.map((row) =>
+      element.columns
+        .map((column) => String(row[column.key]?.value ?? ""))
+        .join("\t"),
+    ),
+  ].join("\n");
+  const parse = (value: string) => {
+    const lines = value.split(/\r?\n/).filter((line) => line.trim());
+    if (!lines.length) return;
+    const headers = lines[0].split("\t");
+    const columns = headers.map((label, index) => ({
+      key: `column-${index + 1}`,
+      label: label.trim() || `列 ${index + 1}`,
+    }));
+    const rows = lines
+      .slice(1)
+      .map((line) =>
+        Object.fromEntries(
+          line
+            .split("\t")
+            .map((cell, index) => [
+              columns[index]?.key ?? `column-${index + 1}`,
+              { value: cell },
+            ]),
+        ),
+      );
+    updateMany(
+      [
+        { path: ["columns"], value: columns },
+        { path: ["rows"], value: rows },
+      ],
+      "修改表格数据",
+    );
+  };
+  return (
+    <div className="inspector-section">
+      <h3>表格数据</h3>
+      <InspectorField
+        label="制表符数据"
+        hint="第一行为表头；可从 Excel 直接粘贴"
+      >
+        <textarea
+          rows={9}
+          defaultValue={csv}
+          onBlur={(event) => parse(event.target.value)}
+        />
+      </InspectorField>
+      <div className="inspector-two">
+        <label className="inspector-check">
+          <input
+            type="checkbox"
+            checked={element.headerVisible}
+            onChange={(event) =>
+              update(["headerVisible"], event.target.checked, "切换表头")
+            }
+          />
+          显示表头
+        </label>
+        <label className="inspector-check">
+          <input
+            type="checkbox"
+            checked={element.striped || false}
+            onChange={(event) =>
+              update(["striped"], event.target.checked, "切换斑马纹")
+            }
+          />
+          隔行底色
+        </label>
+      </div>
+    </div>
+  );
+}
+
+function TimelineInspector({
+  element,
+  update,
+}: {
+  element: Extract<StudioElement, { type: "timeline" }>;
+  update: (path: string[], value: unknown, label?: string) => void;
+}) {
+  const rows = element.items
+    .map(
+      (item) => `${item.date || ""}\t${item.label}\t${item.description || ""}`,
+    )
+    .join("\n");
+  return (
+    <div className="inspector-section">
+      <h3>时间线</h3>
+      <InspectorField label="方向">
+        <select
+          value={element.direction}
+          onChange={(event) =>
+            update(["direction"], event.target.value, "切换时间线方向")
+          }
+        >
+          <option value="horizontal">横向</option>
+          <option value="vertical">纵向</option>
+        </select>
+      </InspectorField>
+      <InspectorField label="阶段数据" hint="日期、标题、说明，用制表符分隔">
+        <textarea
+          rows={8}
+          defaultValue={rows}
+          onBlur={(event) => {
+            const items = event.target.value
+              .split(/\r?\n/)
+              .filter(Boolean)
+              .map((row, index) => {
+                const [date, label, description] = row.split("\t");
+                return {
+                  id: element.items[index]?.id || uid("milestone"),
+                  date,
+                  label: label || `阶段 ${index + 1}`,
+                  description,
+                  status:
+                    index === 0 ? "past" : index === 1 ? "current" : "future",
+                };
+              });
+            update(["items"], items, "修改时间线数据");
+          }}
+        />
+      </InspectorField>
+    </div>
+  );
+}
+
+function LayersPanel({
+  slide,
+  target,
+  selectedElementIds,
+  onSelect,
+}: {
+  slide: StudioSlide;
+  target: StudioTarget;
+  selectedElementIds: string[];
+  onSelect: (target: StudioTarget, additive?: boolean) => void;
+}) {
+  const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  const toggle = (id: string) =>
+    setCollapsed((current) => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  return (
+    <div className="studio-layer-tree">
+      <button
+        className={
+          target.kind === "slide" ? "tree-row root active" : "tree-row root"
+        }
+        onClick={() => onSelect({ kind: "slide", id: slide.id })}
+      >
+        <Layers3 size={15} />
+        <span>
+          <b>{slide.name}</b>
+          <small>{slide.elements.length} 个元素</small>
+        </span>
+      </button>
+      {slide.sections.map((section) => (
+        <div className="tree-group" key={section.id}>
+          <button
+            className={
+              target.kind === "section" && target.id === section.id
+                ? "tree-row active"
+                : "tree-row"
+            }
+            onClick={() => {
+              onSelect({ kind: "section", id: section.id });
+              toggle(section.id);
+            }}
+          >
+            <span className="tree-chevron">
+              {collapsed.has(section.id) ? (
+                <ChevronRight size={13} />
+              ) : (
+                <ChevronDown size={13} />
+              )}
+            </span>
+            <ListTree size={14} />
+            <span>
+              <b>{section.name}</b>
+              <small>{section.role}</small>
+            </span>
+          </button>
+          {!collapsed.has(section.id)
+            ? section.blocks.map((block) => (
+                <div className="tree-block" key={block.id}>
+                  <button
+                    className={
+                      target.kind === "block" && target.id === block.id
+                        ? "tree-row active"
+                        : "tree-row"
+                    }
+                    onClick={() => {
+                      onSelect({ kind: "block", id: block.id });
+                      toggle(block.id);
+                    }}
+                  >
+                    <span className="tree-chevron">
+                      {collapsed.has(block.id) ? (
+                        <ChevronRight size={13} />
+                      ) : (
+                        <ChevronDown size={13} />
+                      )}
+                    </span>
+                    <Box size={14} />
+                    <span>
+                      <b>{block.name}</b>
+                      <small>{block.kind}</small>
+                    </span>
+                    {block.locked ? <Lock size={11} /> : null}
+                  </button>
+                  {!collapsed.has(block.id)
+                    ? block.elements
+                        .slice()
+                        .sort((a, b) => b.zIndex - a.zIndex)
+                        .map((element) => (
+                          <button
+                            key={element.id}
+                            className={
+                              selectedElementIds.includes(element.id)
+                                ? "tree-row element active"
+                                : "tree-row element"
+                            }
+                            onClick={(event) =>
+                              onSelect(
+                                { kind: "element", id: element.id },
+                                event.shiftKey,
+                              )
+                            }
+                          >
+                            {elementIcon(element.type)}
+                            <span>
+                              <b>{element.name}</b>
+                              <small>{element.type}</small>
+                            </span>
+                            {element.locked ? (
+                              <Lock size={11} />
+                            ) : !element.visible ? (
+                              <EyeOff size={11} />
+                            ) : null}
+                          </button>
+                        ))
+                    : null}
+                </div>
+              ))
+            : null}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function SlideThumb({
+  slide,
+  index,
+  document,
+  active,
+  onClick,
+}: {
+  slide: StudioSlide;
+  index: number;
+  document: StudioDocument;
+  active: boolean;
+  onClick: () => void;
+}) {
+  const title = slide.elements.find(
+    (element) =>
+      element.role === "slide-title" || element.role === "deck-title",
+  );
+  const metric = slide.elements.find((element) => element.type === "metric");
+  return (
+    <button
+      className={active ? "studio-slide-thumb active" : "studio-slide-thumb"}
+      onClick={onClick}
+    >
+      <span>{index + 1}</span>
+      <div
+        style={{
+          background: cssColor(
+            slide.background?.color || document.theme.colors.background,
+          ),
+          color: cssColor(document.theme.colors.text),
+          borderColor: cssColor(document.theme.colors.primary),
+        }}
+      >
+        <small>{slide.type}</small>
+        <b>{title && title.type === "text" ? title.text : slide.name}</b>
+        {metric && metric.type === "metric" ? <em>{metric.value}</em> : <i />}
+      </div>
+    </button>
+  );
+}
+
+function InsertPanel({
+  document,
+  onInsert,
+  onRecipe,
+  onComponent,
+  onFindReplace,
+  onUpload,
+}: {
+  document: StudioDocument;
+  onInsert: (type: StudioElement["type"]) => void;
+  onRecipe: (recipe: StudioRecipe) => void;
+  onComponent: (component: StudioComponent) => void;
+  onFindReplace: (
+    search: string,
+    replacement: string,
+    matchCase: boolean,
+  ) => void;
+  onUpload: (file: File) => void;
+}) {
+  const inputRef = useRef<HTMLInputElement>(null);
+  const [query, setQuery] = useState("");
+  const recipes = [...LAYOUT_RECIPES, ...COMPONENT_RECIPES]
+    .filter((recipe) =>
+      `${recipe.name} ${recipe.description} ${recipe.tags.join(" ")}`
+        .toLowerCase()
+        .includes(query.toLowerCase()),
+    )
+    .slice(0, 18);
+  return (
+    <div className="insert-panel">
+      <label className="studio-search">
+        <Search size={14} />
+        <input
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+          placeholder="搜索元素、版式、组件"
+        />
+      </label>
+      <div className="insert-section">
+        <h3>基础元素</h3>
+        <div className="element-tool-grid">
+          {ELEMENT_TOOLS.map((tool) => (
+            <button key={tool.type} onClick={() => onInsert(tool.type)}>
+              {tool.icon}
+              <span>{tool.label}</span>
+            </button>
+          ))}
+        </div>
+        <button
+          className="upload-asset"
+          onClick={() => inputRef.current?.click()}
+        >
+          <Upload size={15} />
+          上传本地图片
+        </button>
+        <input
+          ref={inputRef}
+          hidden
+          type="file"
+          accept="image/png,image/jpeg,image/gif"
+          onChange={(event) => {
+            const file = event.target.files?.[0];
+            if (file) onUpload(file);
+            event.currentTarget.value = "";
+          }}
+        />
+      </div>
+      <StudioThemeComponents
+        components={document.theme.components}
+        onInstantiate={onComponent}
+      />
+      <StudioFindReplaceControls onReplace={onFindReplace} />
+      <div className="insert-section">
+        <h3>版式与组件配方</h3>
+        <div className="recipe-list">
+          {recipes.map((recipe) => (
+            <button key={recipe.id} onClick={() => onRecipe(recipe)}>
+              <span>
+                {recipe.recipeKind === "layout" ? (
+                  <LayoutTemplate size={15} />
+                ) : (
+                  <Blocks size={15} />
+                )}
+              </span>
+              <div>
+                <b>{recipe.name}</b>
+                <small>{recipe.description}</small>
+                <em>
+                  {recipe.family} · {recipe.constraints.maxWords} 字以内
+                </em>
+              </div>
+              <Plus size={14} />
+            </button>
+          ))}
+        </div>
+      </div>
+      <div className="insert-section">
+        <h3>项目素材</h3>
+        {document.assets.length ? (
+          document.assets.map((asset) => (
+            <div className="asset-row" key={asset.id}>
+              <FileImage size={15} />
+              <span>
+                <b>{asset.name}</b>
+                <small>
+                  {asset.kind} · {asset.license || "未标许可"}
+                </small>
+              </span>
+            </div>
+          ))
+        ) : (
+          <p className="empty-copy">上传的图片、Logo 与数据会显示在这里。</p>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function AiPanel({
+  document,
+  selection,
+  provider,
+  proposal,
+  setProposal,
+  onApply,
+  onNotify,
+  externalLoading = false,
+}: {
+  document: StudioDocument;
+  selection: LocatedSelection;
+  provider: StudioProviderSettings;
+  proposal: ProposalState | null;
+  setProposal: React.Dispatch<React.SetStateAction<ProposalState | null>>;
+  onApply: (proposal: ProposalState) => void;
+  onNotify: (toast: StudioToast) => void;
+  externalLoading?: boolean;
+}) {
+  const [instruction, setInstruction] = useState("");
+  const [intent, setIntent] = useState<StudioAiIntent>("rewrite");
+  const [scope, setScope] = useState<StudioAiScope>(
+    selection.element
+      ? "element"
+      : selection.block
+        ? "block"
+        : selection.section
+        ? "section"
+        : selection.slide
+          ? "slide"
+          : "deck",
+  );
+  const [loading, setLoading] = useState(false);
+  const busy = loading || externalLoading;
+  const stale = proposal ? !isStudioProposalCurrent(document, proposal) : false;
+  const quick = [
+    { intent: "shorten" as const, label: "精简当前内容" },
+    { intent: "layout" as const, label: "重新组织版式" },
+    { intent: "critique" as const, label: "指出这一页的问题" },
+    { intent: "data-to-visual" as const, label: "把数字转成图表" },
+  ];
+  const ask = async (
+    overrideIntent?: StudioAiIntent,
+    overrideInstruction?: string,
+  ) => {
+    const taskIntent = overrideIntent ?? intent;
+    const taskInstruction = overrideInstruction ?? instruction;
+    if (!taskInstruction.trim()) return;
+    setLoading(true);
+    setProposal(null);
+    try {
+      setProposal(
+        await requestStudioAiProposal({
+          document,
+          target: selectionTarget(selection),
+          scope,
+          intent: taskIntent,
+          instruction: taskInstruction,
+          provider,
+        }),
+      );
+      setInstruction("");
+    } catch (error) {
+      onNotify({
+        title: "AI 提案没有完成",
+        message: error instanceof Error ? error.message : "请稍后重试。",
+        tone: "error",
+      });
+    } finally {
+      setLoading(false);
+    }
+  };
+  return (
+    <div className="ai-director-panel">
+      <PanelHeader
+        icon={<WandSparkles size={17} />}
+        title="AI 演示导演"
+        subtitle={`${provider.provider === "local" ? "本地确定性模式" : provider.provider} · 先预览再应用`}
+      />
+      <div className="ai-context-chip">
+        <span>
+          <Sparkles size={13} />
+        </span>
+        <div>
+          <b>当前上下文</b>
+          <small>
+            {selection.element
+              ? `元素「${selection.element.name}」`
+              : selection.block
+                ? `板块「${selection.block.name}」`
+                : selection.section
+                  ? `区块「${selection.section.name}」`
+                  : selection.slide
+                    ? `页面「${selection.slide.name}」`
+                    : "整份演示文稿"}
+          </small>
+        </div>
+      </div>
+      <div className="ai-scope-row">
+        <label>
+          <span>作用范围</span>
+          <select
+            value={scope}
+            onChange={(event) => setScope(event.target.value as StudioAiScope)}
+          >
+            {[
+              "deck",
+              "story",
+              "slide",
+              "section",
+              "block",
+              "element",
+              "template",
+              "qa",
+            ].map((item) => (
+              <option key={item} value={item}>
+                {item}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
+          <span>动作</span>
+          <select
+            value={intent}
+            onChange={(event) =>
+              setIntent(event.target.value as StudioAiIntent)
+            }
+          >
+            {AI_INTENTS.map((item) => (
+              <option key={item.id} value={item.id}>
+                {item.label}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+      {proposal ? (
+        <div className="proposal-review">
+          <div className="proposal-title">
+            <span>
+              <Check size={16} />
+            </span>
+            <div>
+              <b>{proposal.value.title}</b>
+              <small>{proposal.value.summary}</small>
+            </div>
+            <button
+              aria-label="关闭 AI 提案"
+              onClick={() => setProposal(null)}
+            >
+              <X size={15} />
+            </button>
+          </div>
+          <div className="proposal-meta">
+            <span>置信度 {Math.round(proposal.value.confidence * 100)}%</span>
+            <span>{proposal.provider}</span>
+            <span>{proposal.value.operations.length} 项变更</span>
+          </div>
+          {proposal.value.risks.length ? (
+            <div className="proposal-risks">
+              <CircleHelp size={15} />
+              <div>
+                {proposal.value.risks.map((risk) => (
+                  <p key={risk}>{risk}</p>
+                ))}
+              </div>
+            </div>
+          ) : null}
+          {stale ? (
+            <div className="proposal-risks">
+              <CircleHelp size={15} />
+              <div>
+                <p>文稿已在提案生成后发生变化。请重新生成，避免覆盖新修改。</p>
+              </div>
+            </div>
+          ) : null}
+          <div className="proposal-diffs">
+            {proposal.value.operations.map((operation) => (
+              <label
+                aria-label={`选择变更：${operation.description}`}
+                key={operation.id}
+              >
+                <input
+                  type="checkbox"
+                  checked={proposal.selectedOperationIds.has(operation.id)}
+                  onChange={(event) =>
+                    setProposal((current) => {
+                      if (!current) return current;
+                      const selectedOperationIds = new Set(
+                        current.selectedOperationIds,
+                      );
+                      if (event.target.checked)
+                        selectedOperationIds.add(operation.id);
+                      else selectedOperationIds.delete(operation.id);
+                      return { ...current, selectedOperationIds };
+                    })
+                  }
+                />
+                <span>
+                  <b>{operation.description}</b>
+                  <small>
+                    {operation.changes.map((change) => (
+                      <span key={change.field}>
+                        <em>{change.field}</em>
+                        <del>{valuePreview(change.before)}</del>
+                        <i>→</i>
+                        <ins>{valuePreview(change.after)}</ins>
+                      </span>
+                    ))}
+                  </small>
+                </span>
+              </label>
+            ))}
+          </div>
+          <div className="proposal-reasons">
+            <b>为什么这样改</b>
+            {proposal.value.rationale.map((item) => (
+              <p key={item}>· {item}</p>
+            ))}
+          </div>
+          <div className="proposal-actions">
+            <button onClick={() => setProposal(null)}>放弃</button>
+            <button
+              disabled={!proposal.selectedOperationIds.size || stale}
+              onClick={() => onApply(proposal)}
+            >
+              <Check size={15} />
+              应用 {proposal.selectedOperationIds.size} 项
+            </button>
+          </div>
+        </div>
+      ) : (
+        <>
+          <div className="ai-welcome">
+            <span>
+              <Bot size={18} />
+            </span>
+            <p>
+              {busy
+                ? "正在读取真实对象、相邻页面、证据和模板约束并生成提案…"
+                : "我会结合当前选区、故事线、受众、品牌和模板约束提出对象级修改。原稿在你确认前不会变化。"}
+            </p>
+          </div>
+          <div className="ai-quick-grid">
+            {quick.map((item) => (
+              <button
+                key={item.intent}
+                disabled={busy}
+                onClick={() => ask(item.intent, item.label)}
+              >
+                <span>
+                  {item.intent === "layout" ? (
+                    <LayoutTemplate size={15} />
+                  ) : item.intent === "data-to-visual" ? (
+                    <BarChart3 size={15} />
+                  ) : item.intent === "critique" ? (
+                    <CircleHelp size={15} />
+                  ) : (
+                    <Sparkles size={15} />
+                  )}
+                </span>
+                {item.label}
+              </button>
+            ))}
+          </div>
+          <div className="ai-spacer" />
+          <div className="ai-director-composer">
+            <textarea
+              rows={4}
+              value={instruction}
+              onChange={(event) => setInstruction(event.target.value)}
+              placeholder="例如：保留数字，把标题改成更适合董事会决策的一句话；不要编造原因。"
+              onKeyDown={(event) => {
+                if ((event.ctrlKey || event.metaKey) && event.key === "Enter")
+                  void ask();
+              }}
+            />
+            <button
+              aria-label={busy ? "正在生成 AI 提案" : "生成 AI 提案"}
+              disabled={busy || !instruction.trim()}
+              onClick={() => void ask()}
+            >
+              {busy ? (
+                <RotateCcw className="spin" size={17} />
+              ) : (
+                <ArrowRight size={17} />
+              )}
+            </button>
+          </div>
+          <p className="ai-footnote">
+            <Lock size={12} />
+            结构化提案 · 可逐项选择 · 可撤销
+          </p>
+        </>
+      )}
+    </div>
+  );
+}
+
+function QaPanel({
+  report,
+  onSelectIssue,
+  onAskFix,
+  loading = false,
+}: {
+  report: StudioQaReport;
+  onSelectIssue: (slideId: string, elementId?: string) => void;
+  onAskFix: () => void;
+  loading?: boolean;
+}) {
+  const circumference = 2 * Math.PI * 39;
+  return (
+    <div className="qa-panel">
+      <PanelHeader
+        icon={<Gauge size={17} />}
+        title="全稿质量检查"
+        subtitle="结构、版式、可读性与无障碍"
+      />
+      <div className={`qa-score ${report.passed ? "passed" : "needs-work"}`}>
+        <svg viewBox="0 0 92 92">
+          <circle cx="46" cy="46" r="39" />
+          <circle
+            cx="46"
+            cy="46"
+            r="39"
+            style={{
+              strokeDasharray: circumference,
+              strokeDashoffset: circumference * (1 - report.score / 100),
+            }}
+          />
+        </svg>
+        <div>
+          <strong>{report.score}</strong>
+          <span>/ 100</span>
+        </div>
+      </div>
+      <div className="qa-summary">
+        <span className="error">
+          <b>{report.summary.errors}</b>阻断
+        </span>
+        <span className="warning">
+          <b>{report.summary.warnings}</b>警告
+        </span>
+        <span>
+          <b>{report.summary.info}</b>建议
+        </span>
+      </div>
+      <button className="qa-fix-button" disabled={loading} onClick={onAskFix}>
+        {loading ? (
+          <RotateCcw className="spin" size={15} />
+        ) : (
+          <Sparkles size={15} />
+        )}
+        {loading ? "正在生成修复提案…" : "让 AI 生成修复提案"}
+      </button>
+      <div className="qa-issues">
+        {report.issues.length ? (
+          report.issues.map((issue) => (
+            <button
+              key={issue.id}
+              onClick={() => onSelectIssue(issue.slideId, issue.elementId)}
+            >
+              <span className={issue.severity}>
+                {issue.severity === "error"
+                  ? "!"
+                  : issue.severity === "warning"
+                    ? "△"
+                    : "i"}
+              </span>
+              <div>
+                <b>{issue.message}</b>
+                <small>
+                  {issue.code} ·{" "}
+                  {issue.elementId
+                    ? `元素 ${issue.elementId.slice(-6)}`
+                    : "页面"}
+                </small>
+              </div>
+              <ArrowRight size={13} />
+            </button>
+          ))
+        ) : (
+          <div className="qa-clean">
+            <Check size={22} />
+            <b>未发现质量问题</b>
+            <p>对象级检查已通过；导出引擎会生成安全的 OOXML 包，仓库冒烟测试覆盖包级结构。</p>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export function StudioEditor({
+  document,
+  template,
+  provider,
+  exporting,
+  autoSaveEnabled,
+  onChange,
+  onSave,
+  onBack,
+  onExport,
+  onOpenTemplateDesigner,
+  onNotify,
+}: StudioEditorProps) {
+  const [activeSlideId, setActiveSlideId] = useState(
+    document.slides[0]?.id || "",
+  );
+  const [selectedTarget, setSelectedTarget] = useState<StudioTarget>({
+    kind: "slide",
+    id: document.slides[0]?.id,
+  });
+  const [selectedElementIds, setSelectedElementIds] = useState<string[]>([]);
+  const [leftTab, setLeftTab] = useState<LeftTab>("slides");
+  const [rightTab, setRightTab] = useState<RightTab>("design");
+  const [leftOpen, setLeftOpen] = useState(true);
+  const [rightOpen, setRightOpen] = useState(true);
+  const [zoom, setZoom] = useState(78);
+
+  useEffect(() => {
+    const compactViewport = window.matchMedia("(max-width: 720px)");
+    const closeDockedPanels = () => {
+      if (!compactViewport.matches) return;
+      setLeftOpen(false);
+      setRightOpen(false);
+      setZoom((value) => Math.min(value, 35));
+    };
+    closeDockedPanels();
+    compactViewport.addEventListener("change", closeDockedPanels);
+    return () => compactViewport.removeEventListener("change", closeDockedPanels);
+  }, []);
+
+  const toggleLeftPanel = () => {
+    const next = !leftOpen;
+    setLeftOpen(next);
+    if (next && window.matchMedia("(max-width: 720px)").matches) {
+      setRightOpen(false);
+    }
+  };
+
+  const toggleRightPanel = () => {
+    const next = !rightOpen;
+    setRightOpen(next);
+    if (next && window.matchMedia("(max-width: 720px)").matches) {
+      setLeftOpen(false);
+    }
+  };
+  const [showGrid, setShowGrid] = useState(false);
+  const [showSafeArea, setShowSafeArea] = useState(true);
+  const [past, setPast] = useState<StudioDocument[]>(
+    () => loadStudioHistory(document.id).past,
+  );
+  const [future, setFuture] = useState<StudioDocument[]>(
+    () => loadStudioHistory(document.id).future,
+  );
+  const [proposal, setProposal] = useState<ProposalState | null>(null);
+  const [externalAiLoading, setExternalAiLoading] = useState(false);
+  const historyStorageWarningShown = useRef(false);
+  const elementClipboard = useRef<StudioClipboardPayload | null>(null);
+  const documentRef = useRef(document);
+  const activeSlide =
+    document.slides.find((slide) => slide.id === activeSlideId) ??
+    document.slides[0];
+  const selection = useMemo(
+    () => locate(document, selectedTarget),
+    [document, selectedTarget],
+  );
+  const qa = useMemo(() => runStudioQa(document), [document]);
+
+  useEffect(() => {
+    documentRef.current = document;
+  }, [document]);
+
+  useEffect(() => {
+    const persisted = persistStudioHistory(document.id, { past, future });
+    if (!persisted && !historyStorageWarningShown.current) {
+      historyStorageWarningShown.current = true;
+      onNotify({
+        title: "撤销历史未能持久化",
+        message:
+          "浏览器会话存储空间不足；当前编辑不受影响，但离开编辑器后可能无法保留撤销记录。",
+        tone: "warning",
+      });
+    }
+  }, [document.id, past, future, onNotify]);
+
+  const commit = useCallback(
+    (operations: StudioOperation[], label?: string) => {
+      if (!operations.length) return;
+      try {
+        const currentDocument = documentRef.current;
+        const result = applyStudioOperations(currentDocument, operations);
+        documentRef.current = result.document;
+        setPast((current) => [...current.slice(-19), currentDocument]);
+        setFuture([]);
+        onChange(result.document);
+        if (label)
+          onNotify({
+            title: label,
+            message: `已应用 ${result.appliedOperationIds.length} 项对象操作，可随时撤销。`,
+            tone: "success",
+          });
+      } catch (error) {
+        onNotify({
+          title: "这项修改没有应用",
+          message: error instanceof Error ? error.message : "对象操作无效。",
+          tone: "error",
+        });
+      }
+    },
+    [onChange, onNotify],
+  );
+
+  const undo = useCallback(() => {
+    const previous = past.at(-1);
+    if (!previous) return;
+    setPast((current) => current.slice(0, -1));
+    setFuture((current) => [document, ...current].slice(0, 20));
+    onChange(previous);
+  }, [past, document, onChange]);
+
+  const redo = useCallback(() => {
+    const next = future[0];
+    if (!next) return;
+    setFuture((current) => current.slice(1));
+    setPast((current) => [...current.slice(-19), document]);
+    onChange(next);
+  }, [future, document, onChange]);
+
+  const updateTarget = useCallback(
+    (target: StudioTarget, path: string[], value: JsonValue, label: string) =>
+      commit([
+        {
+          id: uid("op-update"),
+          type: "update",
+          actor: "user",
+          label,
+          target,
+          path,
+          value,
+        },
+      ]),
+    [commit],
+  );
+
+  const updateTargetMany = useCallback(
+    (
+      target: StudioTarget,
+      changes: Array<{ path: string[]; value: JsonValue }>,
+      label: string,
+    ) =>
+      commit(
+        changes.map((change) => ({
+          id: uid("op-update"),
+          type: "update" as const,
+          actor: "user" as const,
+          label,
+          target,
+          path: change.path,
+          value: change.value,
+        })),
+      ),
+    [commit],
+  );
+
+  const selectTarget = useCallback(
+    (target: StudioTarget, additive = false) => {
+      if (target.kind === "element" && target.id) {
+        const located = locate(document, target);
+        if (located.slide) setActiveSlideId(located.slide.id);
+        setSelectedElementIds((current) =>
+          additive
+            ? current.includes(target.id!)
+              ? current.filter((id) => id !== target.id)
+              : [...current, target.id!]
+            : [target.id!],
+        );
+      } else setSelectedElementIds([]);
+      setSelectedTarget(target);
+    },
+    [document],
+  );
+
+  const selectSlide = useCallback((id: string) => {
+    setActiveSlideId(id);
+    setSelectedTarget({ kind: "slide", id });
+    setSelectedElementIds([]);
+  }, []);
+
+  const insertElement = useCallback(
+    (type: StudioElement["type"], source?: string) => {
+      if (!activeSlide) return;
+      const block = containingBlock(activeSlide);
+      if (!block) return;
+      const element = newElement(
+        document,
+        type,
+        activeSlide.elements.length % 6,
+      );
+      if (type === "image" && source)
+        (element as Extract<StudioElement, { type: "image" }>).source = source;
+      commit([
+        {
+          id: uid("op-insert"),
+          type: "insert",
+          actor: "user",
+          label: `添加${element.name}`,
+          parent: { kind: "block", id: block.id },
+          index: block.elements.length,
+          value: asJson(element),
+        },
+      ]);
+      setSelectedTarget({ kind: "element", id: element.id });
+      setSelectedElementIds([element.id]);
+    },
+    [activeSlide, document, commit],
+  );
+
+  const uploadImage = useCallback(
+    (file: File) => {
+      if (!/^image\/(png|jpeg|gif)$/i.test(file.type)) {
+        onNotify({
+          title: "不支持的图片格式",
+          message: "请选择可被 PowerPoint 原生嵌入的 PNG、JPEG 或 GIF 图片。",
+          tone: "warning",
+        });
+        return;
+      }
+      if (file.size > 8 * 1024 * 1024) {
+        onNotify({
+          title: "图片过大",
+          message: "请选择不超过 8MB 的 PNG、JPEG 或 GIF。",
+          tone: "warning",
+        });
+        return;
+      }
+      const reader = new FileReader();
+      reader.onload = async () => {
+        if (typeof reader.result !== "string" || !activeSlide) return;
+        const block = containingBlock(activeSlide);
+        if (!block) return;
+        try {
+          const dimensions = await readImageDimensions(reader.result);
+          const insertion = createImageAssetInsertion(documentRef.current, block.id, {
+            assetId: uid("asset-image"),
+            elementId: uid("element-image"),
+            name: file.name,
+            source: reader.result,
+            mediaType: file.type,
+            width: dimensions?.width,
+            height: dimensions?.height,
+            idFactory: (prefix, index) => uid(`${prefix}-${index}`),
+          });
+          commit(insertion.operations, "图片已加入项目素材");
+          setSelectedTarget({ kind: "element", id: insertion.element.id });
+          setSelectedElementIds([insertion.element.id]);
+        } catch (error) {
+          onNotify({
+            title: "图片没有加入项目",
+            message:
+              error instanceof Error ? error.message : "请更换图片后重试。",
+            tone: "error",
+          });
+        }
+      };
+      reader.onerror = () =>
+        onNotify({
+          title: "图片读取失败",
+          message: "请更换文件后重试。",
+          tone: "error",
+        });
+      reader.readAsDataURL(file);
+    },
+    [activeSlide, commit, onNotify],
+  );
+
+  const deleteSelection = useCallback(() => {
+    const targets = selectedElementIds.length
+      ? selectedElementIds.map((id) => ({ kind: "element" as const, id }))
+      : [selectedTarget];
+    if (
+      targets.some((target) => target.kind === "slide") &&
+      document.slides.length <= 1
+    ) {
+      onNotify({
+        title: "至少保留一页",
+        message: "演示文稿不能删除最后一页。",
+        tone: "warning",
+      });
+      return;
+    }
+    if (
+      targets.some(
+        (target) => target.kind === "document" || target.kind === "theme",
+      )
+    )
+      return;
+    commit(
+      targets.map((target) => ({
+        id: uid("op-remove"),
+        type: "remove" as const,
+        actor: "user" as const,
+        label: "删除对象",
+        target,
+      })),
+    );
+    selectSlide(activeSlide?.id ?? document.slides[0]?.id ?? "");
+  }, [
+    selectedElementIds,
+    selectedTarget,
+    document.slides,
+    commit,
+    selectSlide,
+    activeSlide,
+    onNotify,
+  ]);
+
+  const duplicateSelection = useCallback(() => {
+    const targets = selectedElementIds.length
+      ? selectedElementIds.map((id) => ({ kind: "element" as const, id }))
+      : [selectedTarget];
+    if (
+      targets.some(
+        (target) => target.kind === "document" || target.kind === "theme",
+      )
+    )
+      return;
+    commit(
+      targets.map((target) => ({
+        id: uid("op-copy"),
+        type: "duplicate" as const,
+        actor: "user" as const,
+        label: "复制对象",
+        target,
+      })),
+    );
+  }, [selectedElementIds, selectedTarget, commit]);
+
+  const addSlide = useCallback(() => {
+    const pageId = uid("slide");
+    const deckSlide: DeckSlide = {
+      id: pageId,
+      type: "content",
+      title: "新页面",
+      subtitle: "用一句结论概括这一页",
+      content: ["第一条关键信息", "第二条关键信息"],
+      notes: "说明这一页在故事线中的作用。",
+    };
+    const created = createStudioDocument(
+      {
+        title: `${document.title}-${pageId}`,
+        language: document.language,
+        slides: [deckSlide],
+      },
+      template,
+    ).slides[0];
+    const newSlide = {
+      ...created,
+      id: pageId,
+      name: "新页面",
+      storySectionId: activeSlide?.storySectionId,
+      layoutId:
+        document.theme.layouts.find((layout) =>
+          layout.category.toLowerCase().includes("content"),
+        )?.id ?? created.layoutId,
+      masterId: document.theme.masters[0]?.id,
+    };
+    commit([
+      {
+        id: uid("op-slide"),
+        type: "insert",
+        actor: "user",
+        label: "添加页面",
+        parent: { kind: "document", id: document.id },
+        index: activeSlide
+          ? document.slides.findIndex((slide) => slide.id === activeSlide.id) +
+            1
+          : document.slides.length,
+        value: asJson(newSlide),
+      },
+    ]);
+    setActiveSlideId(pageId);
+    setSelectedTarget({ kind: "slide", id: pageId });
+  }, [activeSlide, commit, document, template]);
+
+  const reorderSlide = useCallback(
+    (direction: -1 | 1) => {
+      if (!activeSlide) return;
+      const current = document.slides.findIndex(
+        (slide) => slide.id === activeSlide.id,
+      );
+      const index = Math.max(
+        0,
+        Math.min(document.slides.length - 1, current + direction),
+      );
+      if (index !== current)
+        commit([
+          {
+            id: uid("op-reorder"),
+            type: "reorder",
+            actor: "user",
+            label: "重排页面",
+            target: { kind: "slide", id: activeSlide.id },
+            index,
+          },
+        ]);
+    },
+    [activeSlide, document.slides, commit],
+  );
+
+  const align = useCallback(
+    (alignment: Extract<StudioOperation, { type: "align" }>["alignment"]) => {
+      if (!activeSlide || selectedElementIds.length < 2) return;
+      commit([
+        {
+          id: uid("op-align"),
+          type: "align",
+          actor: "user",
+          label: "对齐元素",
+          slideId: activeSlide.id,
+          elementIds: selectedElementIds,
+          alignment,
+        },
+      ]);
+    },
+    [activeSlide, selectedElementIds, commit],
+  );
+
+  const distribute = useCallback(
+    (axis: "horizontal" | "vertical") => {
+      if (!activeSlide || selectedElementIds.length < 3) return;
+      commit([
+        {
+          id: uid("op-distribute"),
+          type: "distribute",
+          actor: "user",
+          label: "等距分布",
+          slideId: activeSlide.id,
+          elementIds: selectedElementIds,
+          axis,
+        },
+      ]);
+    },
+    [activeSlide, selectedElementIds, commit],
+  );
+
+  const stepLayer = useCallback(
+    (direction: "forward" | "backward" | "front" | "back") => {
+      const elementId = selectedElementIds.at(-1);
+      if (!elementId) return;
+      const operations = createLayerStepOperations(
+        document,
+        elementId,
+        direction,
+        (prefix, index) => uid(`${prefix}-${index}`),
+      );
+      commit(operations);
+    },
+    [commit, document, selectedElementIds],
+  );
+
+  const copySelectedElements = useCallback(() => {
+    if (!selectedElementIds.length) return;
+    elementClipboard.current = createStudioClipboardPayload(
+      document,
+      selectedElementIds,
+    );
+    onNotify({
+      title: "已复制元素",
+      message: `已复制 ${elementClipboard.current.elements.length} 个可编辑对象，可在任意页面粘贴。`,
+      tone: "success",
+    });
+  }, [document, onNotify, selectedElementIds]);
+
+  const pasteSelectedElements = useCallback(() => {
+    if (!activeSlide || !elementClipboard.current) return;
+    const block = containingBlock(activeSlide);
+    if (!block) return;
+    try {
+      const pasted = createPasteOperations(
+        document,
+        block.id,
+        elementClipboard.current,
+        (prefix, index) => uid(`${prefix}-${index}`),
+      );
+      commit(pasted.operations, "已粘贴元素");
+      setSelectedElementIds(pasted.elementIds);
+      if (pasted.elementIds.at(-1))
+        setSelectedTarget({ kind: "element", id: pasted.elementIds.at(-1) });
+    } catch (error) {
+      onNotify({
+        title: "无法粘贴元素",
+        message: error instanceof Error ? error.message : "剪贴板内容无效。",
+        tone: "error",
+      });
+    }
+  }, [activeSlide, commit, document, onNotify]);
+
+  const nudgeSelection = useCallback(
+    (x: number, y: number) => {
+      commit(
+        createNudgeOperations(
+          document,
+          selectedElementIds,
+          { x, y },
+          (prefix, index) => uid(`${prefix}-${index}`),
+        ),
+      );
+    },
+    [commit, document, selectedElementIds],
+  );
+
+  const instantiateComponent = useCallback(
+    (component: StudioComponent) => {
+      if (!activeSlide) return;
+      const block = containingBlock(activeSlide);
+      if (!block) return;
+      try {
+        const instance = createComponentInstantiationOperations(
+          document,
+          block.id,
+          component,
+          (prefix, index) => uid(`${prefix}-${index}`),
+        );
+        commit(instance.operations, `已插入「${component.name}」`);
+        setSelectedElementIds(instance.elementIds);
+        if (instance.elementIds.at(-1))
+          setSelectedTarget({
+            kind: "element",
+            id: instance.elementIds.at(-1),
+          });
+      } catch (error) {
+        onNotify({
+          title: "组件没有插入",
+          message: error instanceof Error ? error.message : "组件数据无效。",
+          tone: "error",
+        });
+      }
+    },
+    [activeSlide, commit, document, onNotify],
+  );
+
+  const replaceAcrossDocument = useCallback(
+    (search: string, replacement: string, matchCase: boolean) => {
+      const operations = createFindReplaceOperations(
+        document,
+        search,
+        replacement,
+        matchCase,
+        (prefix, index) => uid(`${prefix}-${index}`),
+      );
+      if (!operations.length) {
+        onNotify({
+          title: "没有找到匹配文字",
+          message: "请检查查找内容或大小写选项。",
+          tone: "warning",
+        });
+        return;
+      }
+      commit(operations, `已替换全稿 ${operations.length} 处内容`);
+    },
+    [commit, document, onNotify],
+  );
+
+  const applyRecipe = useCallback(
+    (recipe: StudioRecipe) => {
+      if (!activeSlide) return;
+      const block = containingBlock(activeSlide);
+      if (!block) return;
+      if (recipe.recipeKind === "layout") {
+        const ops = createLayoutRecipeOperations(
+          document,
+          activeSlide.id,
+          block.id,
+          recipe,
+          (prefix, index) => uid(`${prefix}-${index}`),
+        );
+        commit(ops, `已应用「${recipe.name}」`);
+        return;
+      }
+      const operations: StudioOperation[] = recipe.skeleton
+        .slice(0, 8)
+        .map((skeleton, index) => {
+          const supported: StudioElement["type"] =
+            skeleton.type === "connector" || skeleton.type === "group"
+              ? "shape"
+              : skeleton.type;
+          const element = newElement(document, supported, index);
+          element.name = skeleton.role;
+          element.frame = {
+            x: 0.85 + (index % 2) * 5.85,
+            y: 1.55 + Math.floor(index / 2) * 1.45,
+            width: 5.45,
+            height: 1.1,
+          };
+          return {
+            id: uid("op-component"),
+            type: "insert",
+            actor: "user",
+            label: `插入${recipe.name}`,
+            parent: { kind: "block", id: block.id },
+            index: block.elements.length + index,
+            value: asJson(element),
+          };
+        });
+      commit(operations, `已插入「${recipe.name}」`);
+    },
+    [activeSlide, document, commit],
+  );
+
+  const applyProposal = useCallback(
+    (state: ProposalState) => {
+      if (!isStudioProposalCurrent(document, state)) {
+        onNotify({
+          title: "提案已过期",
+          message:
+            "文稿在提案生成后已经变化。请重新生成提案，避免覆盖刚完成的修改。",
+          tone: "warning",
+        });
+        return;
+      }
+      const operations = state.value.operations.filter((operation) =>
+        state.selectedOperationIds.has(operation.id),
+      );
+      const operationIds = new Set(operations.map((operation) => operation.id));
+      const subset: StudioProposal = {
+        ...state.value,
+        operations,
+        diffs: state.value.diffs.filter((diff) =>
+          operationIds.has(diff.operationId),
+        ),
+        affectedIds: [
+          ...new Set(operations.map((operation) => operation.targetId)),
+        ],
+      };
+      const adapted = adaptStudioProposal(document, subset, state.boundary);
+      if (!adapted.operations.length) {
+        onNotify({
+          title: "这份提案仅供审阅",
+          message: adapted.warnings[0] || "没有可自动应用的安全对象操作。",
+          tone: "warning",
+        });
+        return;
+      }
+      commit(adapted.operations, "AI 提案已应用");
+      setProposal(null);
+      if (adapted.warnings.length)
+        onNotify({
+          title: "部分提案需要手动确认",
+          message: adapted.warnings[0],
+          tone: "warning",
+        });
+    },
+    [document, commit, onNotify],
+  );
+
+  const selectQaIssue = useCallback((slideId: string, elementId?: string) => {
+    setActiveSlideId(slideId);
+    setSelectedTarget(
+      elementId
+        ? { kind: "element", id: elementId }
+        : { kind: "slide", id: slideId },
+    );
+    setSelectedElementIds(elementId ? [elementId] : []);
+    setRightTab("design");
+  }, []);
+
+  const askQaFix = useCallback(async () => {
+    setRightTab("ai");
+    setSelectedTarget({ kind: "document", id: document.id });
+    setSelectedElementIds([]);
+    setProposal(null);
+    setExternalAiLoading(true);
+    try {
+      setProposal(
+        await requestStudioAiProposal({
+          document,
+          target: { kind: "document", id: document.id },
+          scope: "qa",
+          intent: "fix-all",
+          instruction:
+            "根据当前 QA 报告生成对象级修复提案；先修复阻断项，再处理警告，保留事实、引用和品牌约束。",
+          provider,
+        }),
+      );
+    } catch (error) {
+      onNotify({
+        title: "AI 修复提案没有完成",
+        message: error instanceof Error ? error.message : "请稍后重试。",
+        tone: "error",
+      });
+    } finally {
+      setExternalAiLoading(false);
+    }
+  }, [document, provider, onNotify]);
+
+  useEffect(() => {
+    const keydown = (event: KeyboardEvent) => {
+      const editable =
+        event.target instanceof HTMLInputElement ||
+        event.target instanceof HTMLTextAreaElement ||
+        event.target instanceof HTMLSelectElement ||
+        (event.target instanceof HTMLElement && event.target.isContentEditable);
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "z") {
+        event.preventDefault();
+        if (event.shiftKey) redo();
+        else undo();
+      } else if (
+        (event.ctrlKey || event.metaKey) &&
+        event.key.toLowerCase() === "y"
+      ) {
+        event.preventDefault();
+        redo();
+      } else if (
+        (event.ctrlKey || event.metaKey) &&
+        event.key.toLowerCase() === "d" &&
+        !editable
+      ) {
+        event.preventDefault();
+        duplicateSelection();
+      } else if (
+        (event.ctrlKey || event.metaKey) &&
+        event.key.toLowerCase() === "c" &&
+        !editable &&
+        selectedElementIds.length
+      ) {
+        event.preventDefault();
+        copySelectedElements();
+      } else if (
+        (event.ctrlKey || event.metaKey) &&
+        event.key.toLowerCase() === "v" &&
+        !editable
+      ) {
+        event.preventDefault();
+        pasteSelectedElements();
+      } else if (
+        (event.ctrlKey || event.metaKey) &&
+        (event.key === "]" || event.key === "[") &&
+        !editable
+      ) {
+        event.preventDefault();
+        stepLayer(event.key === "]" ? "forward" : "backward");
+      } else if (
+        (event.key === "Delete" || event.key === "Backspace") &&
+        !editable &&
+        selectedElementIds.length
+      ) {
+        event.preventDefault();
+        deleteSelection();
+      } else if (
+        !editable &&
+        selectedElementIds.length &&
+        ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)
+      ) {
+        event.preventDefault();
+        const step = event.shiftKey ? 0.1 : 0.02;
+        nudgeSelection(
+          event.key === "ArrowLeft"
+            ? -step
+            : event.key === "ArrowRight"
+              ? step
+              : 0,
+          event.key === "ArrowUp"
+            ? -step
+            : event.key === "ArrowDown"
+              ? step
+              : 0,
+        );
+      } else if (event.key === "Escape")
+        selectSlide(activeSlide?.id ?? document.slides[0]?.id ?? "");
+    };
+    window.addEventListener("keydown", keydown);
+    return () => window.removeEventListener("keydown", keydown);
+  }, [
+    undo,
+    redo,
+    duplicateSelection,
+    copySelectedElements,
+    pasteSelectedElements,
+    stepLayer,
+    nudgeSelection,
+    deleteSelection,
+    selectedElementIds.length,
+    selectSlide,
+    activeSlide,
+    document.slides,
+  ]);
+
+  if (!activeSlide) return null;
+  const compactTargetName =
+    selection.element?.name ??
+    selection.block?.name ??
+    selection.section?.name ??
+    selection.slide?.name ??
+    document.title;
+  return (
+    <main
+      className={`professional-studio ${leftOpen ? "" : "left-collapsed"} ${rightOpen ? "" : "right-collapsed"}`}
+    >
+      <header className="studio-topbar">
+        <button
+          aria-label="返回作品库"
+          className="studio-back"
+          onClick={onBack}
+        >
+          <ArrowLeft size={17} />
+          <span>作品库</span>
+        </button>
+        <div className="studio-document-title">
+          <input
+            value={document.title}
+            onChange={(event) =>
+              updateTarget(
+                { kind: "document", id: document.id },
+                ["title"],
+                event.target.value,
+                "修改文档标题",
+              )
+            }
+            aria-label="演示文稿名称"
+          />
+          <small>
+            <span />
+            {autoSaveEnabled ? "本地自动保存" : "手动保存模式"} ·{" "}
+            {document.slides.length} 页
+          </small>
+        </div>
+        <div className="studio-top-actions">
+          <button onClick={undo} disabled={!past.length} title="撤销 Ctrl+Z">
+            <Undo2 size={17} />
+          </button>
+          <button onClick={redo} disabled={!future.length} title="重做 Ctrl+Y">
+            <Redo2 size={17} />
+          </button>
+          <span className="studio-divider" />
+          <button
+            className={showGrid ? "active" : ""}
+            onClick={() => setShowGrid((value) => !value)}
+            title="网格"
+          >
+            <Grid3X3 size={17} />
+          </button>
+          <button
+            className={showSafeArea ? "active" : ""}
+            onClick={() => setShowSafeArea((value) => !value)}
+            title="安全区"
+          >
+            <Maximize2 size={17} />
+          </button>
+          <button onClick={onOpenTemplateDesigner}>
+            <Palette size={16} />
+            <span>模板设计</span>
+          </button>
+          {!autoSaveEnabled ? (
+            <button
+              className="studio-save"
+              onClick={onSave}
+              title="保存到本设备项目库"
+            >
+              <Save size={16} />
+              <span>保存</span>
+            </button>
+          ) : null}
+          <button
+            aria-label={exporting ? "正在导出演示文稿" : "检查并导出演示文稿"}
+            className="studio-export"
+            onClick={() => onExport(qa)}
+            disabled={exporting}
+          >
+            {exporting ? (
+              <RotateCcw className="spin" size={16} />
+            ) : (
+              <Download size={16} />
+            )}
+            <span>检查并导出</span>
+            <em>{qa.score}</em>
+          </button>
+        </div>
+      </header>
+      <div className="studio-commandbar">
+        <button
+          onClick={toggleLeftPanel}
+          title="切换左侧面板"
+        >
+          <PanelLeftClose size={16} />
+        </button>
+        <div className="studio-insert-tools">
+          {ELEMENT_TOOLS.slice(0, 6).map((tool) => (
+            <button
+              key={tool.type}
+              onClick={() => insertElement(tool.type)}
+              title={`插入${tool.label}`}
+            >
+              {tool.icon}
+              <span>{tool.label}</span>
+            </button>
+          ))}
+        </div>
+        <span className="studio-divider" />
+        <div className="studio-align-tools">
+          <button
+            disabled={selectedElementIds.length < 2}
+            onClick={() => align("left")}
+            title="左对齐"
+          >
+            <AlignStartVertical size={16} />
+          </button>
+          <button
+            disabled={selectedElementIds.length < 2}
+            onClick={() => align("center-x")}
+            title="水平居中"
+          >
+            <AlignCenterVertical size={16} />
+          </button>
+          <button
+            disabled={selectedElementIds.length < 2}
+            onClick={() => align("right")}
+            title="右对齐"
+          >
+            <AlignEndVertical size={16} />
+          </button>
+          <button
+            disabled={selectedElementIds.length < 2}
+            onClick={() => align("top")}
+            title="顶对齐"
+          >
+            <AlignStartHorizontal size={16} />
+          </button>
+          <button
+            disabled={selectedElementIds.length < 2}
+            onClick={() => align("center-y")}
+            title="垂直居中"
+          >
+            <AlignCenterHorizontal size={16} />
+          </button>
+          <button
+            disabled={selectedElementIds.length < 2}
+            onClick={() => align("bottom")}
+            title="底对齐"
+          >
+            <AlignEndHorizontal size={16} />
+          </button>
+          <button
+            disabled={selectedElementIds.length < 3}
+            onClick={() => distribute("horizontal")}
+            title="水平等距"
+          >
+            <MoveHorizontal size={16} />
+          </button>
+          <button
+            disabled={selectedElementIds.length < 3}
+            onClick={() => distribute("vertical")}
+            title="垂直等距"
+          >
+            <MoveVertical size={16} />
+          </button>
+          <button
+            disabled={selectedElementIds.length !== 1}
+            onClick={() => stepLayer("forward")}
+            title="上移一层 Ctrl+]"
+          >
+            <ArrowUp size={16} />
+          </button>
+          <button
+            disabled={selectedElementIds.length !== 1}
+            onClick={() => stepLayer("backward")}
+            title="下移一层 Ctrl+["
+          >
+            <ArrowDown size={16} />
+          </button>
+          <button
+            disabled={!selectedElementIds.length}
+            onClick={copySelectedElements}
+            title="复制元素 Ctrl+C"
+          >
+            <Copy size={16} />
+          </button>
+          <button onClick={pasteSelectedElements} title="粘贴元素 Ctrl+V">
+            <ClipboardPaste size={16} />
+          </button>
+        </div>
+        <span className="studio-selection-label">
+          {selectedElementIds.length > 1
+            ? `已选择 ${selectedElementIds.length} 个元素`
+            : compactTargetName}
+        </span>
+        <div className="studio-zoom">
+          <button
+            aria-label="缩小画布"
+            onClick={() => setZoom((value) => Math.max(35, value - 10))}
+          >
+            <ZoomOut size={15} />
+          </button>
+          <input
+            type="range"
+            min="35"
+            max="140"
+            value={zoom}
+            onChange={(event) => setZoom(Number(event.target.value))}
+          />
+          <span>{zoom}%</span>
+          <button
+            aria-label="放大画布"
+            onClick={() => setZoom((value) => Math.min(140, value + 10))}
+          >
+            <ZoomIn size={15} />
+          </button>
+        </div>
+        <button
+          onClick={toggleRightPanel}
+          title="切换右侧面板"
+        >
+          <PanelRightClose size={16} />
+        </button>
+      </div>
+      {leftOpen || rightOpen ? (
+        <button
+          className="studio-mobile-panel-backdrop"
+          onClick={() => {
+            setLeftOpen(false);
+            setRightOpen(false);
+          }}
+          aria-label="关闭侧边面板"
+        />
+      ) : null}
+      {leftOpen ? (
+        <aside className="studio-left">
+          <div className="studio-left-tabs">
+            {(
+              [
+                { id: "slides", icon: <FileText size={16} />, label: "页面" },
+                { id: "story", icon: <ListTree size={16} />, label: "故事" },
+                { id: "layers", icon: <Layers3 size={16} />, label: "图层" },
+                { id: "insert", icon: <Plus size={17} />, label: "插入" },
+              ] as Array<{ id: LeftTab; icon: React.ReactNode; label: string }>
+            ).map((item) => (
+              <button
+                key={item.id}
+                className={leftTab === item.id ? "active" : ""}
+                onClick={() => setLeftTab(item.id)}
+                title={item.label}
+              >
+                {item.icon}
+                <span>{item.label}</span>
+              </button>
+            ))}
+          </div>
+          <div className="studio-left-content">
+            {leftTab === "slides" ? (
+              <>
+                <div className="studio-side-title">
+                  <div>
+                    <b>页面</b>
+                    <small>{document.slides.length} 页 · 可拖拽对象</small>
+                  </div>
+                  <div>
+                    <button onClick={() => reorderSlide(-1)} title="上移当前页">
+                      <ArrowUp size={14} />
+                    </button>
+                    <button onClick={() => reorderSlide(1)} title="下移当前页">
+                      <ArrowDown size={14} />
+                    </button>
+                    <button onClick={addSlide} title="添加页面">
+                      <Plus size={15} />
+                    </button>
+                  </div>
+                </div>
+                <div className="studio-slide-list">
+                  {document.slides.map((slide, index) => (
+                    <SlideThumb
+                      key={slide.id}
+                      slide={slide}
+                      index={index}
+                      document={document}
+                      active={slide.id === activeSlide.id}
+                      onClick={() => selectSlide(slide.id)}
+                    />
+                  ))}
+                </div>
+              </>
+            ) : null}
+            {leftTab === "story" ? (
+              <>
+                <div className="studio-side-title">
+                  <div>
+                    <b>故事线</b>
+                    <small>章节与论证节奏</small>
+                  </div>
+                </div>
+                <div className="story-tree">
+                  {document.storySections.map((section, index) => (
+                    <article key={section.id}>
+                      <header>
+                        <span>{String(index + 1).padStart(2, "0")}</span>
+                        <div>
+                          <b>{section.name}</b>
+                          <small>
+                            {section.objective || "点击页面继续编辑"}
+                          </small>
+                        </div>
+                      </header>
+                      {section.slideIds.map((id) => {
+                        const slide = document.slides.find(
+                          (item) => item.id === id,
+                        );
+                        return slide ? (
+                          <button
+                            key={id}
+                            className={id === activeSlide.id ? "active" : ""}
+                            onClick={() => selectSlide(id)}
+                          >
+                            <i />
+                            {slide.name}
+                          </button>
+                        ) : null;
+                      })}
+                    </article>
+                  ))}
+                </div>
+              </>
+            ) : null}
+            {leftTab === "layers" ? (
+              <>
+                <div className="studio-side-title">
+                  <div>
+                    <b>页面结构</b>
+                    <small>页面 → 区块 → 板块 → 元素</small>
+                  </div>
+                </div>
+                <LayersPanel
+                  slide={activeSlide}
+                  target={selectedTarget}
+                  selectedElementIds={selectedElementIds}
+                  onSelect={selectTarget}
+                />
+              </>
+            ) : null}
+            {leftTab === "insert" ? (
+              <InsertPanel
+                document={document}
+                onInsert={insertElement}
+                onRecipe={applyRecipe}
+                onComponent={instantiateComponent}
+                onFindReplace={replaceAcrossDocument}
+                onUpload={uploadImage}
+              />
+            ) : null}
+          </div>
+        </aside>
+      ) : null}
+      <section className="studio-center">
+        <div className="studio-canvas-meta">
+          <span>
+            页面{" "}
+            {document.slides.findIndex((slide) => slide.id === activeSlide.id) +
+              1}{" "}
+            / {document.slides.length}
+          </span>
+          <span>
+            {document.canvas.width.toFixed(3)} ×{" "}
+            {document.canvas.height.toFixed(3)} in · {document.theme.name}
+          </span>
+        </div>
+        <StudioCanvas
+          document={document}
+          slide={activeSlide}
+          selectedElementIds={selectedElementIds}
+          zoom={zoom}
+          showGrid={showGrid}
+          showSafeArea={showSafeArea}
+          onSelectElement={(id, additive) =>
+            id
+              ? selectTarget({ kind: "element", id }, additive)
+              : selectSlide(activeSlide.id)
+          }
+          onCommitFrame={(elementId, frame) =>
+            updateTarget(
+              { kind: "element", id: elementId },
+              ["frame"],
+              asJson(frame),
+              "移动元素",
+            )
+          }
+        />
+        <div className="studio-bottom-status">
+          <span>
+            <Check size={13} />
+            {autoSaveEnabled ? "更改将自动保存" : "手动保存模式；离开前请保存"}
+          </span>
+          <span>选中对象后可在右侧精调，也可按 Ctrl+D 复制</span>
+          <span>QA {qa.score} / 100</span>
+        </div>
+      </section>
+      {rightOpen ? (
+        <aside className="studio-right">
+          <div className="studio-right-tabs">
+            <button
+              className={rightTab === "design" ? "active" : ""}
+              onClick={() => setRightTab("design")}
+            >
+              <Settings2 size={15} />
+              属性
+            </button>
+            <button
+              className={rightTab === "ai" ? "active" : ""}
+              onClick={() => setRightTab("ai")}
+            >
+              <Sparkles size={15} />
+              AI
+            </button>
+            <button
+              className={rightTab === "qa" ? "active" : ""}
+              onClick={() => setRightTab("qa")}
+            >
+              <Gauge size={15} />
+              QA
+              <span className={qa.summary.errors ? "error" : ""}>
+                {qa.summary.errors + qa.summary.warnings}
+              </span>
+            </button>
+          </div>
+          {rightTab === "design" ? (
+            <PropertyInspector
+              document={document}
+              selection={selection}
+              onUpdate={updateTarget}
+              onUpdateMany={updateTargetMany}
+              onDelete={deleteSelection}
+              onDuplicate={duplicateSelection}
+              onOpenTemplateDesigner={onOpenTemplateDesigner}
+            />
+          ) : null}
+          {rightTab === "ai" ? (
+            <AiPanel
+              key={`${selection.kind}:${selection.id ?? "document"}`}
+              document={document}
+              selection={selection}
+              provider={provider}
+              proposal={proposal}
+              setProposal={setProposal}
+              onApply={applyProposal}
+              onNotify={onNotify}
+              externalLoading={externalAiLoading}
+            />
+          ) : null}
+          {rightTab === "qa" ? (
+            <QaPanel
+              report={qa}
+              onSelectIssue={selectQaIssue}
+              onAskFix={() => void askQaFix()}
+              loading={externalAiLoading}
+            />
+          ) : null}
+        </aside>
+      ) : null}
+    </main>
+  );
+}

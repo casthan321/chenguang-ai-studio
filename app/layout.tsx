@@ -2,21 +2,29 @@ import type { Metadata } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "呈光 AI｜一句话生成一份好演示",
-  description: "选择模板、连接 AI、导入资料，一键生成可编辑的精美 PowerPoint。",
+  metadataBase: new URL("https://chenguang-ai-ppt.casterh35.chatgpt.site"),
+  title: "呈光 AI Studio｜每个细节都可控的 AI 演示工作台",
+  description: "从故事线、模板和品牌到页面、区块与元素，使用可审阅 AI 提案制作真正可编辑的专业 PowerPoint。",
   icons: {
     icon: "/favicon.svg",
     shortcut: "/favicon.svg",
   },
   openGraph: {
-    title: "呈光 AI｜一句话生成一份好演示",
-    description: "AI 驱动的开放式 PPT 创作工作台。",
-    images: [{ url: "/og.png", width: 1660, height: 948 }],
+    title: "呈光 AI Studio｜专业 AI 演示工作台",
+    description: "对象级编辑、可视化模板设计、上下文 AI 导演与真实可编辑 PPTX 导出。",
+    images: [
+      {
+        url: "/og.png",
+        width: 1728,
+        height: 910,
+        alt: "呈光 AI 对象级演示编辑器与 AI 差异预览",
+      },
+    ],
   },
   twitter: {
     card: "summary_large_image",
-    title: "呈光 AI｜一句话生成一份好演示",
-    description: "AI 驱动的开放式 PPT 创作工作台。",
+    title: "呈光 AI Studio｜专业 AI 演示工作台",
+    description: "对象级编辑、可视化模板设计、上下文 AI 导演与真实可编辑 PPTX 导出。",
     images: ["/og.png"],
   },
 };

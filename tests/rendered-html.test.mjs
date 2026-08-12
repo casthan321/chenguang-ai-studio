@@ -17,10 +17,10 @@ test("server-renders the finished Chenguang product", async () => {
   assert.equal(response.status, 200);
   assert.match(response.headers.get("content-type") ?? "", /^text\/html\b/i);
   const html = await response.text();
-  assert.match(html, /<title>呈光 AI｜一句话生成一份好演示<\/title>/);
-  assert.match(html, /把想法说出来/);
-  assert.match(html, /一键生成/);
-  assert.match(html, /模板市场/);
+  assert.match(html, /<title>呈光 AI Studio｜每个细节都可控的 AI 演示工作台<\/title>/);
+  assert.match(html, /从故事线到每个元素/);
+  assert.match(html, /打开专业向导/);
+  assert.match(html, /模板与版式/);
   assert.doesNotMatch(html, /codex-preview|Your site is taking shape|react-loading-skeleton/i);
 });
 

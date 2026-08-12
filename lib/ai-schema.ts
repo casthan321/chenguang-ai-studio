@@ -55,6 +55,50 @@ const providerSettingsShape = {
   timeoutMs: z.coerce.number().int().min(3_000).max(120_000).optional(),
 };
 
+export const generationProfileIdSchema = z.enum([
+  "speed",
+  "balanced",
+  "professional",
+  "high-fidelity",
+]);
+
+export const imageStrategySchema = z.enum(["placeholder", "provided", "ai"]);
+export const sourcePolicySchema = z.enum([
+  "provided-only",
+  "verified-web",
+  "model-knowledge",
+]);
+export const citationPolicySchema = z.enum(["speaker-notes", "footnote", "none"]);
+
+const reasoningEffortSchema = z.enum([
+  "none",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+]);
+
+export const generationReasoningSchema = z.union([
+  reasoningEffortSchema,
+  z
+    .object({
+      effort: reasoningEffortSchema.default("medium"),
+      mode: z.enum(["standard", "pro"]).default("standard"),
+    })
+    .strict(),
+]);
+
+export const generationDensitySchema = z.enum(["airy", "balanced", "dense"]);
+
+export const generationStoryArcStepSchema = z
+  .object({
+    id: z.string().trim().min(1).max(80),
+    label: z.string().trim().min(1).max(120),
+    purpose: z.string().trim().min(1).max(500),
+  })
+  .strict();
+
 export const providerConfigSchema = z
   .object(providerSettingsShape)
   .strict()
@@ -62,11 +106,26 @@ export const providerConfigSchema = z
 
 export const generateRequestSchema = z
   .object({
-    topic: z.string().trim().min(2).max(500),
+    topic: z.string().trim().min(2).max(160),
     audience: z.string().trim().min(1).max(160).default("通用受众"),
+    scenario: z.string().trim().min(1).max(160).optional(),
+    objective: z.string().trim().min(1).max(500).optional(),
+    desiredOutcome: z.string().trim().min(1).max(500).optional(),
+    durationMinutes: z.coerce.number().int().min(1).max(480).optional(),
+    tone: z.string().trim().min(1).max(240).optional(),
+    density: generationDensitySchema.optional(),
+    includeSpeakerNotes: z.boolean().optional(),
+    storyArc: z.array(generationStoryArcStepSchema).min(1).max(20).optional(),
     pageCount: z.coerce.number().int().min(3).max(40).default(10),
     language: z.enum(["zh", "en", "zh-CN", "en-US"]).default("zh"),
     theme: z.string().trim().min(1).max(120).optional(),
+    profileId: generationProfileIdSchema.optional(),
+    imageStrategy: imageStrategySchema.optional(),
+    sourcePolicy: sourcePolicySchema.optional(),
+    citationPolicy: citationPolicySchema.optional(),
+    qaThreshold: z.coerce.number().int().min(60).max(100).optional(),
+    customInstructions: z.string().trim().max(8_000).optional(),
+    reasoning: generationReasoningSchema.optional(),
     ...providerSettingsShape,
     provider: z
       .union([

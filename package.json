@@ -9,7 +9,7 @@
     "dev": "vinext dev",
     "build": "vinext build",
     "start": "vinext start",
-    "test": "pnpm run build && node --test tests/rendered-html.test.mjs tests/template-registry.test.mjs tests/pptx-engine.test.mjs tests/ai-backend.test.mjs",
+    "test": "pnpm run build && node --test tests/rendered-html.test.mjs tests/template-registry.test.mjs tests/pptx-engine.test.mjs tests/ai-backend.test.mjs && node --import tsx --test tests/studio-core.test.mjs tests/studio-catalog.test.mjs tests/ai-director.test.mjs tests/ai-studio-adapter.test.mjs tests/generation-pipeline.test.mjs tests/pptx-import.test.mjs tests/studio-image-layout.test.mjs tests/studio-presentation.test.mjs tests/studio-template.test.mjs tests/studio-editing.test.mjs tests/project-store.test.mjs",
     "test:pptx": "node --test tests/pptx-engine.test.mjs",
     "smoke:pptx": "tsx scripts/smoke-pptx.ts",
     "validate:templates": "node scripts/validate-templates.mjs",

@@ -2,6 +2,9 @@ import { XMLParser } from "fast-xml-parser";
 import JSZip from "jszip";
 import type {
   HexColor,
+  ImportedPptxElementType,
+  ImportedPptxLayoutRegion,
+  ImportedPptxLayoutSummary,
   ImportedTemplateResult,
   PptxImportWarning,
   Template,
@@ -45,16 +48,20 @@ function first(value: unknown): unknown {
 
 function hex(value: unknown): HexColor | undefined {
   const normalized = asString(value)?.replace(/^#/, "").toUpperCase();
-  return normalized && /^[0-9A-F]{6}$/.test(normalized) ? normalized : undefined;
+  return normalized && /^[0-9A-F]{6}$/.test(normalized)
+    ? normalized
+    : undefined;
 }
 
 function slug(value: string): string {
-  return value
-    .normalize("NFKD")
-    .replace(/[^a-zA-Z0-9\u4E00-\u9FFF]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .toLowerCase()
-    .slice(0, 60) || "imported";
+  return (
+    value
+      .normalize("NFKD")
+      .replace(/[^a-zA-Z0-9\u4E00-\u9FFF]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .toLowerCase()
+      .slice(0, 60) || "imported"
+  );
 }
 
 function baseName(fileName: string): string {
@@ -71,7 +78,9 @@ function validateInput(file: File): void {
   }
   if (file.size <= 0) throw new Error("文件为空或无法读取。");
   if (file.size > MAX_FILE_BYTES) {
-    throw new Error(`文件过大，当前上限为 ${MAX_FILE_BYTES / 1024 / 1024} MB。`);
+    throw new Error(
+      `文件过大，当前上限为 ${MAX_FILE_BYTES / 1024 / 1024} MB。`,
+    );
   }
 }
 
@@ -94,18 +103,23 @@ function containsForbiddenPart(entries: JSZip.JSZipObject[]): boolean {
     /(^|\/)oleObject/i,
     /(^|\/)customXml(\/|$)/i,
   ];
-  return entries.some((entry) => forbidden.some((pattern) => pattern.test(entry.name)));
+  return entries.some((entry) =>
+    forbidden.some((pattern) => pattern.test(entry.name)),
+  );
 }
 
 async function assertSafeContentTypes(zip: JSZip): Promise<void> {
   const entry = zip.file("[Content_Types].xml");
   if (!entry) throw new Error("PPTX 缺少内容类型清单，已拒绝导入。");
   const text = await entry.async("string");
-  if (/<!DOCTYPE|<!ENTITY/i.test(text)) throw new Error("PPTX 包含不安全的 XML 实体声明。");
+  if (/<!DOCTYPE|<!ENTITY/i.test(text))
+    throw new Error("PPTX 包含不安全的 XML 实体声明。");
   if (
     /macroEnabled|vbaProject|activeX|oleObject/i.test(text) ||
     /application\/vnd\.openxmlformats-officedocument\.package/i.test(text) ||
-    /application\/vnd\.ms-(?:powerpoint|office)\.[^"']*(?:macro|activeX|oleObject)/i.test(text)
+    /application\/vnd\.ms-(?:powerpoint|office)\.[^"']*(?:macro|activeX|oleObject)/i.test(
+      text,
+    )
   ) {
     throw new Error("PPTX 声明了宏、ActiveX 或嵌入对象，已拒绝导入。");
   }
@@ -148,27 +162,39 @@ function relationshipIsExternal(rel: XmlNode): boolean {
   const target = relationTarget(rel);
   return (
     relationTargetMode(rel) === "external" ||
-    /^(?:https?|ftp|file|mailto|data|javascript|ms-powerpoint):/i.test(target) ||
+    /^(?:https?|ftp|file|mailto|data|javascript|ms-powerpoint):/i.test(
+      target,
+    ) ||
     /^\/\//.test(target) ||
     /^[a-zA-Z]:[\\/]/.test(target)
   );
 }
 
-async function readXml(entry: JSZip.JSZipObject, maxBytes = MAX_ENTRY_BYTES): Promise<unknown> {
+async function readXml(
+  entry: JSZip.JSZipObject,
+  maxBytes = MAX_ENTRY_BYTES,
+): Promise<unknown> {
   let loadedBytes = 0;
   const text = await entry.async("string", (metadata) => {
     // JSZip does not expose the inflated byte count in its public typings. A
     // rough proportional guard still prevents a single huge XML part from
     // finishing unnoticed; the explicit string-size check below is decisive.
-    loadedBytes = Math.max(loadedBytes, Math.round(metadata.percent * maxBytes / 100));
+    loadedBytes = Math.max(
+      loadedBytes,
+      Math.round((metadata.percent * maxBytes) / 100),
+    );
     if (loadedBytes > maxBytes) throw new Error("PPTX 内部 XML 超出安全上限。");
   });
-  if (new TextEncoder().encode(text).byteLength > maxBytes) throw new Error("PPTX 内部 XML 超出安全上限。");
-  if (/<!DOCTYPE|<!ENTITY/i.test(text)) throw new Error("PPTX 包含不安全的 XML 实体声明。");
+  if (new TextEncoder().encode(text).byteLength > maxBytes)
+    throw new Error("PPTX 内部 XML 超出安全上限。");
+  if (/<!DOCTYPE|<!ENTITY/i.test(text))
+    throw new Error("PPTX 包含不安全的 XML 实体声明。");
   return parser.parse(text) as unknown;
 }
 
-async function assertSafeRelationships(entries: JSZip.JSZipObject[]): Promise<boolean> {
+async function assertSafeRelationships(
+  entries: JSZip.JSZipObject[],
+): Promise<boolean> {
   let ignoredExternalLinks = false;
   for (const entry of entries) {
     if (!entry.name.endsWith(".rels")) continue;
@@ -178,12 +204,15 @@ async function assertSafeRelationships(entries: JSZip.JSZipObject[]): Promise<bo
       if (!relationshipIsExternal(relationship)) continue;
       const type = asString(relationship["@_Type"])?.toLowerCase() ?? "";
       const target = relationTarget(relationship);
-      const benignHyperlink = type.endsWith("/hyperlink") && /^(?:https?|mailto):/i.test(target);
+      const benignHyperlink =
+        type.endsWith("/hyperlink") && /^(?:https?|mailto):/i.test(target);
       if (benignHyperlink) {
         ignoredExternalLinks = true;
         continue;
       }
-      throw new Error("PPTX 含危险的外部关系（文件、远程媒体或外部对象），已拒绝导入。");
+      throw new Error(
+        "PPTX 含危险的外部关系（文件、远程媒体或外部对象），已拒绝导入。",
+      );
     }
   }
   return ignoredExternalLinks;
@@ -208,7 +237,20 @@ function extractTheme(themeXml: unknown): {
   const scheme = asRecord(first(elements?.clrScheme));
   const colors: Record<string, string> = {};
   if (scheme) {
-    for (const key of ["dk1", "lt1", "dk2", "lt2", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6", "hlink", "folHlink"]) {
+    for (const key of [
+      "dk1",
+      "lt1",
+      "dk2",
+      "lt2",
+      "accent1",
+      "accent2",
+      "accent3",
+      "accent4",
+      "accent5",
+      "accent6",
+      "hlink",
+      "folHlink",
+    ]) {
       const resolved = extractColor(scheme[key]);
       if (resolved) colors[key] = resolved;
     }
@@ -241,6 +283,257 @@ function extractPageSize(presentationXml: unknown): TemplatePageSize {
   };
 }
 
+const ALL_ELEMENT_TYPES: ImportedPptxElementType[] = [
+  "text",
+  "shape",
+  "image",
+  "icon",
+  "chart",
+  "table",
+  "timeline",
+  "metric",
+  "quote",
+];
+
+function placeholderContract(
+  type: string,
+): Pick<ImportedPptxLayoutRegion, "role" | "accepts" | "required"> {
+  switch (type) {
+    case "title":
+    case "ctrTitle":
+      return { role: "title", accepts: ["text"], required: true };
+    case "subTitle":
+    case "body":
+    case "obj":
+      return {
+        role: "body",
+        accepts: [
+          "text",
+          "shape",
+          "image",
+          "chart",
+          "table",
+          "timeline",
+          "metric",
+          "quote",
+        ],
+        required: false,
+      };
+    case "pic":
+    case "media":
+      return {
+        role: "media",
+        accepts: ["image", "icon", "shape"],
+        required: false,
+      };
+    case "chart":
+    case "tbl":
+      return {
+        role: "data",
+        accepts: ["chart", "table", "metric"],
+        required: false,
+      };
+    case "dt":
+    case "ftr":
+    case "sldNum":
+      return {
+        role: "footer",
+        accepts: ["text", "icon"],
+        required: false,
+      };
+    default:
+      return {
+        role: "custom",
+        accepts: ALL_ELEMENT_TYPES,
+        required: false,
+      };
+  }
+}
+
+function fallbackRegionFrame(
+  role: ImportedPptxLayoutRegion["role"],
+  pageSize: TemplatePageSize,
+  index: number,
+): ImportedPptxLayoutRegion["frame"] {
+  const margin = Math.min(0.7, pageSize.width * 0.055);
+  if (role === "title") {
+    return {
+      x: margin,
+      y: margin,
+      width: pageSize.width - 2 * margin,
+      height: Math.min(1.2, pageSize.height * 0.18),
+    };
+  }
+  if (role === "footer") {
+    return {
+      x: margin,
+      y: Math.max(0, pageSize.height - 0.55),
+      width: pageSize.width - 2 * margin,
+      height: 0.3,
+    };
+  }
+  const top = Math.min(1.7, pageSize.height * 0.24);
+  const available = Math.max(0.8, pageSize.height - top - margin);
+  const width = pageSize.width - 2 * margin;
+  if (role === "media" || role === "data") {
+    const column = index % 2;
+    return {
+      x: margin + column * width * 0.52,
+      y: top,
+      width: width * 0.48,
+      height: available,
+    };
+  }
+  return { x: margin, y: top, width, height: available };
+}
+
+function extractFrame(
+  shape: XmlNode,
+  role: ImportedPptxLayoutRegion["role"],
+  pageSize: TemplatePageSize,
+  index: number,
+): ImportedPptxLayoutRegion["frame"] {
+  const shapeProperties = asRecord(first(shape.spPr));
+  const transform =
+    asRecord(first(shapeProperties?.xfrm)) ?? asRecord(first(shape.xfrm));
+  const offset = asRecord(first(transform?.off));
+  const extent = asRecord(first(transform?.ext));
+  const x = Number(asString(offset?.["@_x"]));
+  const y = Number(asString(offset?.["@_y"]));
+  const width = Number(asString(extent?.["@_cx"]));
+  const height = Number(asString(extent?.["@_cy"]));
+  if (
+    ![x, y, width, height].every(Number.isFinite) ||
+    width <= 0 ||
+    height <= 0
+  ) {
+    return fallbackRegionFrame(role, pageSize, index);
+  }
+  const normalizedX = Math.max(
+    0,
+    Math.min(pageSize.width - 0.05, x / EMUS_PER_INCH),
+  );
+  const normalizedY = Math.max(
+    0,
+    Math.min(pageSize.height - 0.05, y / EMUS_PER_INCH),
+  );
+  return {
+    x: Number(normalizedX.toFixed(3)),
+    y: Number(normalizedY.toFixed(3)),
+    width: Number(
+      Math.max(
+        0.05,
+        Math.min(pageSize.width - normalizedX, width / EMUS_PER_INCH),
+      ).toFixed(3),
+    ),
+    height: Number(
+      Math.max(
+        0.05,
+        Math.min(pageSize.height - normalizedY, height / EMUS_PER_INCH),
+      ).toFixed(3),
+    ),
+  };
+}
+
+function layoutCategory(type: string): string {
+  if (["title", "tx"].includes(type)) return "cover";
+  if (["titleOnly", "secHead"].includes(type)) return "section";
+  if (["chart", "tbl"].includes(type)) return "data";
+  if (["pic", "clipArt"].includes(type)) return "media";
+  if (type === "blank") return "blank";
+  if (
+    [
+      "obj",
+      "twoObj",
+      "twoTxTwoObj",
+      "txAndObj",
+      "objAndTx",
+      "twoColTx",
+    ].includes(type)
+  ) {
+    return "content";
+  }
+  return "custom";
+}
+
+function extractLayoutSummary(
+  layoutXml: unknown,
+  entryName: string,
+  pageSize: TemplatePageSize,
+  ordinal: number,
+): ImportedPptxLayoutSummary | undefined {
+  const layout = asRecord(first(asRecord(layoutXml)?.sldLayout));
+  if (!layout) return undefined;
+  const commonSlideData = asRecord(first(layout.cSld));
+  const type = asString(layout["@_type"])?.trim() || "custom";
+  const name =
+    asString(commonSlideData?.["@_name"])?.trim() ||
+    asString(layout["@_matchingName"])?.trim() ||
+    `Imported layout ${ordinal + 1}`;
+  const layoutKey = `${entryName
+    .replace(/^.*\//, "")
+    .replace(/\.xml$/i, "")}-${slug(name)}`;
+  const shapes = [
+    ...allNodes(commonSlideData, "sp"),
+    ...allNodes(commonSlideData, "graphicFrame"),
+    ...allNodes(commonSlideData, "pic"),
+  ];
+  const regions: ImportedPptxLayoutRegion[] = [];
+  shapes.slice(0, 100).forEach((shape, index) => {
+    const nonVisual =
+      asRecord(first(shape.nvSpPr)) ??
+      asRecord(first(shape.nvGraphicFramePr)) ??
+      asRecord(first(shape.nvPicPr));
+    const applicationProperties = asRecord(first(nonVisual?.nvPr));
+    const placeholder = asRecord(first(applicationProperties?.ph));
+    const drawingProperties = asRecord(first(nonVisual?.cNvPr));
+    const placeholderType =
+      asString(placeholder?.["@_type"])?.trim() || "custom";
+    const contract = placeholderContract(placeholderType);
+    const shapeName = asString(drawingProperties?.["@_name"])?.trim();
+    const regionName = shapeName || `${contract.role} ${index + 1}`;
+    regions.push({
+      id: `${layoutKey}-region-${index + 1}`,
+      name: regionName.slice(0, 160),
+      role: contract.role,
+      frame: extractFrame(shape, contract.role, pageSize, index),
+      accepts: [...contract.accepts],
+      required: contract.required,
+      placeholderType: placeholder ? placeholderType.slice(0, 40) : undefined,
+    });
+  });
+  return {
+    id: `pptx-${layoutKey}`.slice(0, 160),
+    name: name.slice(0, 160),
+    category: layoutCategory(type),
+    regions,
+    minElements: regions.filter((region) => region.required).length,
+    maxElements: Math.max(regions.length, 1) * 4,
+  };
+}
+
+async function extractLayoutSummaries(
+  entries: JSZip.JSZipObject[],
+  pageSize: TemplatePageSize,
+): Promise<ImportedPptxLayoutSummary[]> {
+  const layoutEntries = entries
+    .filter((entry) =>
+      /^ppt\/slideLayouts\/slideLayout\d+\.xml$/i.test(entry.name),
+    )
+    .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+  const summaries: ImportedPptxLayoutSummary[] = [];
+  for (const [index, entry] of layoutEntries.slice(0, 200).entries()) {
+    const summary = extractLayoutSummary(
+      await readXml(entry),
+      entry.name,
+      pageSize,
+      index,
+    );
+    if (summary) summaries.push(summary);
+  }
+  return summaries;
+}
+
 function fallbackColors(colors: Record<string, string>) {
   const primary = colors.accent1 ?? "5B5CF0";
   const accent = colors.accent2 ?? colors.accent3 ?? "23C9B8";
@@ -257,7 +550,10 @@ async function inflateBudgetCheck(entries: JSZip.JSZipObject[]): Promise<void> {
     // Reading as uint8array is intentional: it gives an exact inflated size,
     // catches malformed archives early, and stays entirely inside the browser.
     const data = await entry.async("uint8array");
-    if (data.byteLength > MAX_ENTRY_BYTES && /\.(?:xml|rels)$/i.test(entry.name)) {
+    if (
+      data.byteLength > MAX_ENTRY_BYTES &&
+      /\.(?:xml|rels)$/i.test(entry.name)
+    ) {
       throw new Error("PPTX 内部单个 XML 文件过大，可能是异常压缩包。");
     }
     total += data.byteLength;
@@ -271,18 +567,27 @@ async function inflateBudgetCheck(entries: JSZip.JSZipObject[]): Promise<void> {
  * Extract a reusable colour/font template from a normal .pptx. It never
  * executes macros, follows links, fetches media, or copies active content.
  */
-export async function importPptxTemplate(file: File): Promise<ImportedTemplateResult> {
+export async function importPptxTemplate(
+  file: File,
+): Promise<ImportedTemplateResult> {
   validateInput(file);
   let zip: JSZip;
   try {
-    zip = await JSZip.loadAsync(file, { checkCRC32: true, createFolders: false });
+    zip = await JSZip.loadAsync(await file.arrayBuffer(), {
+      checkCRC32: true,
+      createFolders: false,
+    });
   } catch {
-    throw new Error("无法打开此 PPTX：文件可能损坏、加密或不是有效的 PowerPoint 包。");
+    throw new Error(
+      "无法打开此 PPTX：文件可能损坏、加密或不是有效的 PowerPoint 包。",
+    );
   }
 
   const entries = Object.values(zip.files);
-  if (entries.length > MAX_ZIP_ENTRIES) throw new Error("PPTX 内部文件数量异常，已拒绝导入。");
-  if (entries.some(isUnsafePath)) throw new Error("PPTX 包含不安全的路径，已拒绝导入。");
+  if (entries.length > MAX_ZIP_ENTRIES)
+    throw new Error("PPTX 内部文件数量异常，已拒绝导入。");
+  if (entries.some(isUnsafePath))
+    throw new Error("PPTX 包含不安全的路径，已拒绝导入。");
   if (containsForbiddenPart(entries)) {
     throw new Error("PPTX 包含宏、ActiveX、嵌入对象或自定义 XML，已拒绝导入。");
   }
@@ -291,27 +596,44 @@ export async function importPptxTemplate(file: File): Promise<ImportedTemplateRe
   const ignoredExternalLinks = await assertSafeRelationships(entries);
 
   const presentationEntry = zip.file("ppt/presentation.xml");
-  if (!presentationEntry) throw new Error("文件缺少 ppt/presentation.xml，不是有效的 PPTX。");
+  if (!presentationEntry)
+    throw new Error("文件缺少 ppt/presentation.xml，不是有效的 PPTX。");
   const presentationXml = await readXml(presentationEntry);
   const pageSize = extractPageSize(presentationXml);
-  const slideCount = entries.filter((entry) => /^ppt\/slides\/slide\d+\.xml$/i.test(entry.name)).length;
+  const inferredLayouts = await extractLayoutSummaries(entries, pageSize);
+  const slideCount = entries.filter((entry) =>
+    /^ppt\/slides\/slide\d+\.xml$/i.test(entry.name),
+  ).length;
   if (!slideCount) throw new Error("演示文稿中没有可读取的幻灯片。");
 
   const warnings: PptxImportWarning[] = [];
   const themeEntry = entries
     .filter((entry) => /^ppt\/theme\/theme\d+\.xml$/i.test(entry.name))
-    .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }))[0];
-  let extracted = { colors: {} as Record<string, string> } as ReturnType<typeof extractTheme>;
+    .sort((a, b) =>
+      a.name.localeCompare(b.name, undefined, { numeric: true }),
+    )[0];
+  let extracted = { colors: {} as Record<string, string> } as ReturnType<
+    typeof extractTheme
+  >;
   if (themeEntry) {
     extracted = extractTheme(await readXml(themeEntry));
   } else {
-    warnings.push({ code: "NO_THEME", message: "未找到 Office 主题，已使用安全默认配色。" });
+    warnings.push({
+      code: "NO_THEME",
+      message: "未找到 Office 主题，已使用安全默认配色。",
+    });
   }
   if (Object.keys(extracted.colors).length < 4) {
-    warnings.push({ code: "MISSING_COLORS", message: "主题色信息不完整，缺失颜色已自动补齐。" });
+    warnings.push({
+      code: "MISSING_COLORS",
+      message: "主题色信息不完整，缺失颜色已自动补齐。",
+    });
   }
   if (!extracted.headingFont || !extracted.bodyFont) {
-    warnings.push({ code: "MISSING_FONTS", message: "字体信息不完整，缺失字体已回退到 Aptos。" });
+    warnings.push({
+      code: "MISSING_FONTS",
+      message: "字体信息不完整，缺失字体已回退到 Aptos。",
+    });
   }
   const aspectRatio = pageSize.width / pageSize.height;
   if (Math.abs(aspectRatio - 16 / 9) > 0.035) {
@@ -321,12 +643,28 @@ export async function importPptxTemplate(file: File): Promise<ImportedTemplateRe
     });
   }
   if (ignoredExternalLinks) {
-    warnings.push({ code: "EXTERNAL_LINKS_IGNORED", message: "原文件中的网页超链接未被复制到模板。" });
+    warnings.push({
+      code: "EXTERNAL_LINKS_IGNORED",
+      message: "原文件中的网页超链接未被复制到模板。",
+    });
   }
-  warnings.push({
-    code: "LAYOUTS_NOT_COPIED",
-    message: "仅提取安全的主题色、字体与页面信息；原始版式、媒体和动画不会执行或复制。",
-  });
+  if (inferredLayouts.length) {
+    warnings.push({
+      code: "LAYOUTS_STRUCTURALLY_INFERRED",
+      message: `已从 ${inferredLayouts.length} 套原始版式中安全推断占位区域与几何结构，可继续在 Studio 中编辑。`,
+    });
+    warnings.push({
+      code: "MEDIA_ANIMATIONS_IGNORED",
+      message:
+        "媒体、动画、宏、外部关系与原生母版行为不会执行或复制；版式结构为安全推断结果。",
+    });
+  } else {
+    warnings.push({
+      code: "LAYOUTS_NOT_COPIED",
+      message:
+        "未找到可识别的版式结构；媒体、动画、宏与外部关系不会执行或复制。",
+    });
+  }
 
   const resolved = fallbackColors(extracted.colors);
   const importedAt = new Date().toISOString();
@@ -372,6 +710,11 @@ export async function importPptxTemplate(file: File): Promise<ImportedTemplateRe
       foreground: resolved.text,
       accent: resolved.primary,
     },
+    studioDesignSystem: {
+      source: "pptx-inferred",
+      inferenceVersion: "1.0",
+      layouts: inferredLayouts,
+    },
   };
 
   return {
@@ -385,6 +728,7 @@ export async function importPptxTemplate(file: File): Promise<ImportedTemplateRe
       themeColors: extracted.colors,
       headingFont: extracted.headingFont,
       bodyFont: extracted.bodyFont,
+      inferredLayouts,
     },
     warnings: warnings.map((warning) => warning.message),
     warningDetails: warnings,

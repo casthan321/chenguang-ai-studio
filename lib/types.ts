@@ -4,6 +4,8 @@
  * types so it can also be used by a Worker or stored as JSON.
  */
 
+import type { StudioBrandAssets, StudioTheme } from "./studio-types";
+
 export type HexColor = string;
 
 export type TemplateStyle =
@@ -48,6 +50,52 @@ export interface TemplateSource {
   originalSlideCount?: number;
 }
 
+export type ImportedPptxElementType =
+  | "text"
+  | "shape"
+  | "image"
+  | "icon"
+  | "chart"
+  | "table"
+  | "timeline"
+  | "metric"
+  | "quote";
+
+export interface ImportedPptxLayoutRegion {
+  id: string;
+  name: string;
+  role: "title" | "body" | "media" | "data" | "footer" | "custom";
+  /** Geometry is normalized to inches on the imported page size. */
+  frame: { x: number; y: number; width: number; height: number };
+  accepts: ImportedPptxElementType[];
+  /** PPTX inference always writes a boolean; native Studio layouts may omit it. */
+  required?: boolean;
+  /** Original OOXML placeholder type, retained only as inert metadata. */
+  placeholderType?: string;
+}
+
+export interface ImportedPptxLayoutSummary {
+  id: string;
+  name: string;
+  category: string;
+  regions: ImportedPptxLayoutRegion[];
+  minElements?: number;
+  maxElements?: number;
+}
+
+/**
+ * Optional lossless Studio payload. `layouts` is intentionally also available
+ * without a full Studio theme so a safely inferred PPTX can become editable
+ * without pretending that its native masters, media or animations were copied.
+ */
+export interface TemplateStudioDesignSystem {
+  source?: "native" | "pptx-inferred";
+  inferenceVersion?: string;
+  theme?: StudioTheme;
+  brand?: StudioBrandAssets;
+  layouts?: ImportedPptxLayoutSummary[];
+}
+
 export interface Template {
   id: string;
   name: string;
@@ -76,6 +124,7 @@ export interface Template {
     foreground: HexColor;
     accent: HexColor;
   };
+  studioDesignSystem?: TemplateStudioDesignSystem;
 }
 
 export interface DeckMetric {
@@ -142,7 +191,9 @@ export interface DeckSlide {
 }
 
 export type CoverSlide = DeckSlide & { type: "cover" };
-export type ContentSlide = DeckSlide & { type: "section" | "content" | "quote" };
+export type ContentSlide = DeckSlide & {
+  type: "section" | "content" | "quote";
+};
 export type DataSlide = DeckSlide & { type: "data" | "metrics" };
 export type EndSlide = DeckSlide & { type: "end" | "closing" };
 
@@ -164,6 +215,8 @@ export type PptxImportWarningCode =
   | "MISSING_FONTS"
   | "NON_WIDESCREEN"
   | "EXTERNAL_LINKS_IGNORED"
+  | "LAYOUTS_STRUCTURALLY_INFERRED"
+  | "MEDIA_ANIMATIONS_IGNORED"
   | "LAYOUTS_NOT_COPIED";
 
 export interface PptxImportWarning {
@@ -180,6 +233,7 @@ export interface ImportedPptxMetadata {
   themeColors: Record<string, HexColor>;
   headingFont?: string;
   bodyFont?: string;
+  inferredLayouts: ImportedPptxLayoutSummary[];
 }
 
 export interface ImportedTemplateResult {
@@ -195,4 +249,6 @@ export interface GeneratePptxOptions {
   fileName?: string;
   /** Override the default document creator metadata. */
   author?: string;
+  /** Include speaker notes in the exported package. Defaults to true. */
+  includeSpeakerNotes?: boolean;
 }

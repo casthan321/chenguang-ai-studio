@@ -1,7 +1,6 @@
 "use client";
 
 import {
-  ArrowLeft,
   ArrowRight,
   Bot,
   Check,
@@ -12,72 +11,157 @@ import {
   FilePlus2,
   FileText,
   Github,
+  Grid3X3,
   LayoutGrid,
+  ListTree,
   LoaderCircle,
-  LockKeyhole,
   Menu,
   MonitorPlay,
   Palette,
-  PanelRightClose,
   Plus,
   Search,
   Settings2,
-  Share2,
   ShieldCheck,
   Sparkles,
+  Trash2,
   Upload,
-  Undo2,
   WandSparkles,
   X,
   Zap,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
-import { generatePptx } from "@/lib/presentation";
-import { importPptxTemplate } from "@/lib/pptx-import";
+import type { GenerationPipelineReport } from "@/lib/generation-pipeline";
+import {
+  createProjectStore,
+  type ProjectSummary,
+  type StoredProject,
+} from "@/lib/project-store";
+import {
+  createStudioPublicTemplateManifest,
+  studioDocumentToTemplate,
+} from "@/lib/studio-template";
+import {
+  runStudioQa,
+  createStudioDocument,
+  normalizeStudioDocument,
+} from "@/lib/studio-core";
+import {
+  SCENE_CATEGORIES,
+  searchCatalog,
+  STYLE_FACETS,
+  type StudioCatalogSearchResult,
+} from "@/lib/studio-catalog";
+import {
+  applyStyleFacetToTemplate,
+  resolveTemplatePreset,
+  TEMPLATE_CATALOG_PROFILES,
+} from "@/lib/studio-presets";
 import { createPublicTemplateManifest } from "@/lib/template-manifest";
 import { BUILT_IN_TEMPLATES } from "@/lib/templates";
-import type { DeckSlide, DeckSpec, Template } from "@/lib/types";
+import type { StudioDocument, StudioQaReport } from "@/lib/studio-types";
+import type { DeckSpec, Template } from "@/lib/types";
+import { CreationWizard, type CreationBrief } from "./CreationWizard";
+import {
+  StudioEditor,
+  type StudioProviderSettings,
+  type StudioToast,
+} from "./StudioEditor";
+import { TemplateDesigner } from "./TemplateDesigner";
 
-type View = "home" | "templates" | "library" | "settings" | "editor";
-type Toast = { title: string; message: string; tone?: "success" | "warning" | "error" };
+type View =
+  | "home"
+  | "templates"
+  | "library"
+  | "settings"
+  | "editor"
+  | "template-designer";
+type Toast = StudioToast;
 
-type ProviderSettings = {
-  provider: "local" | "deepseek" | "openai" | "compatible" | "codex-bridge";
-  apiKey: string;
-  baseUrl: string;
-  model: string;
+type ProviderSettings = StudioProviderSettings & {
+  timeoutMs: number;
+  reasoningEffort: "none" | "low" | "medium" | "high" | "xhigh" | "max";
+  reasoningMode: "standard" | "pro";
+  privacyMode: "session" | "strict";
+  autoSave: boolean;
+  reducedMotion: boolean;
+  defaultLanguage: "zh" | "en";
+  exportNotes: boolean;
+  blockExportOnQa: boolean;
+  experimentalWorkbook: boolean;
 };
-
-const quickPrompts = ["产品发布", "季度复盘", "毕业答辩", "项目方案", "培训课件"];
 
 const initialProvider: ProviderSettings = {
   provider: "local",
   apiKey: "",
   baseUrl: "",
   model: "",
+  timeoutMs: 45_000,
+  reasoningEffort: "medium",
+  reasoningMode: "standard",
+  privacyMode: "session",
+  autoSave: true,
+  reducedMotion: false,
+  defaultLanguage: "zh",
+  exportNotes: true,
+  blockExportOnQa: true,
+  experimentalWorkbook: false,
 };
 
-const previewSlides = [
-  { eyebrow: "FY 2026", title: "让增长变得可复制", metric: "+38%", caption: "核心业务同比增长" },
-  { eyebrow: "MARKET", title: "一个更清晰的机会窗口", metric: "4.2×", caption: "重点市场增速" },
-  { eyebrow: "ROADMAP", title: "把洞察变成行动", metric: "90 天", caption: "完成关键落地" },
+const quickPrompts = [
+  "产品发布",
+  "季度复盘",
+  "融资路演",
+  "毕业答辩",
+  "培训课件",
+];
+const homeSignals = [
+  { value: "对象级", label: "页面、区块与元素都可编辑" },
+  { value: "12 类", label: "AI 动作覆盖每个细节" },
+  { value: "18 项", label: "专业生成参数可逐项控制" },
+  { value: "开放", label: "GitHub 模板协议与匿名下载" },
 ];
 
-const normaliseImportedTemplate = (template: Template, index: number): Template => ({
-  ...template,
-  id: template.id || `imported-${Date.now()}-${index}`,
-  name: template.name || "我的 PPT 模板",
-  description: template.description || "从现有演示中提取的主题与版式",
-  author: template.author || "我的模板",
-  tags: template.tags?.length ? template.tags : ["个人", "已提取"],
-});
+function safeParse<T>(key: string, fallback: T): T {
+  if (typeof window === "undefined") return fallback;
+  try {
+    return JSON.parse(localStorage.getItem(key) || "") as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function persistPersonalTemplates(templates: Template[]): string | undefined {
+  try {
+    localStorage.setItem("chenguang-templates", JSON.stringify(templates));
+    return undefined;
+  } catch {
+    return "模板包含较大的品牌素材，已保留在当前会话但未能写入浏览器模板库；请立即下载投稿包备份。";
+  }
+}
+
+function normalizeImportedTemplate(
+  template: Template,
+  index: number,
+): Template {
+  return {
+    ...template,
+    id: template.id || `imported-${Date.now()}-${index}`,
+    name: template.name || "我的 PPT 模板",
+    description: template.description || "从现有演示中提取的主题与版式",
+    author: template.author || "我的模板",
+    tags: template.tags?.length ? template.tags : ["个人", "已提取"],
+  };
+}
 
 function Logo() {
   return (
     <span className="brand" aria-label="呈光 AI">
-      <span className="brand-mark" aria-hidden="true"><Sparkles size={18} /></span>
-      <span>呈光</span><span className="brand-ai">AI</span>
+      <span className="brand-mark" aria-hidden="true">
+        <Sparkles size={18} />
+      </span>
+      <span>呈光</span>
+      <span className="brand-ai">AI</span>
     </span>
   );
 }
@@ -100,23 +184,32 @@ function Button({
   );
 }
 
-function TemplateArtwork({ template, large = false }: { template: Template; large?: boolean }) {
-  const colors = template.colors;
+function TemplateArtwork({
+  template,
+  large = false,
+}: {
+  template: Template;
+  large?: boolean;
+}) {
   return (
     <div
       className={`template-art ${large ? "template-art-large" : ""}`}
       style={{
-        background: colors.background,
-        color: colors.text,
-        ["--template-primary" as string]: colors.primary,
-        ["--template-accent" as string]: colors.accent,
+        background: `#${template.colors.background.replace(/^#/, "")}`,
+        color: `#${template.colors.text.replace(/^#/, "")}`,
+        ["--template-primary" as string]: `#${template.colors.primary.replace(/^#/, "")}`,
+        ["--template-accent" as string]: `#${template.colors.accent.replace(/^#/, "")}`,
       }}
       aria-label={`${template.name} 模板预览`}
     >
       <div className="template-kicker">PRESENTATION / 01</div>
       <div className="template-art-main">
         <span className="template-rule" />
-        <strong>让想法<br />被看见</strong>
+        <strong>
+          让想法
+          <br />
+          被看见
+        </strong>
         <p>Beautiful ideas, beautifully told.</p>
       </div>
       <div className="template-orbit" />
@@ -125,23 +218,75 @@ function TemplateArtwork({ template, large = false }: { template: Template; larg
   );
 }
 
-function Header({ view, onView, onSettings }: { view: View; onView: (view: View) => void; onSettings: () => void }) {
+function Header({
+  view,
+  onView,
+  onSettings,
+}: {
+  view: View;
+  onView: (view: View) => void;
+  onSettings: () => void;
+}) {
   const [mobileOpen, setMobileOpen] = useState(false);
   return (
     <header className="app-header">
-      <button className="brand-button" onClick={() => onView("home")}><Logo /></button>
-      <nav className={mobileOpen ? "main-nav main-nav-open" : "main-nav"} aria-label="主导航">
-        <button className={view === "home" ? "active" : ""} onClick={() => { onView("home"); setMobileOpen(false); }}>开始创作</button>
-        <button className={view === "templates" ? "active" : ""} onClick={() => { onView("templates"); setMobileOpen(false); }}>模板市场</button>
-        <button className={view === "library" ? "active" : ""} onClick={() => { onView("library"); setMobileOpen(false); }}>我的演示</button>
+      <button className="brand-button" onClick={() => onView("home")}>
+        <Logo />
+      </button>
+      <nav
+        className={mobileOpen ? "main-nav main-nav-open" : "main-nav"}
+        aria-label="主导航"
+      >
+        <button
+          className={view === "home" ? "active" : ""}
+          onClick={() => {
+            onView("home");
+            setMobileOpen(false);
+          }}
+        >
+          创作中心
+        </button>
+        <button
+          className={view === "templates" ? "active" : ""}
+          onClick={() => {
+            onView("templates");
+            setMobileOpen(false);
+          }}
+        >
+          模板与版式
+        </button>
+        <button
+          className={view === "library" ? "active" : ""}
+          onClick={() => {
+            onView("library");
+            setMobileOpen(false);
+          }}
+        >
+          我的演示
+        </button>
       </nav>
       <div className="header-actions">
-        <button className="provider-chip" onClick={onSettings} aria-label="打开 AI 设置">
-          <span className="status-dot" /> AI 已就绪
+        <button
+          className="provider-chip"
+          onClick={onSettings}
+          aria-label="打开 AI 设置"
+        >
+          <span className="status-dot" />
+          AI 导演已就绪
         </button>
-        <button className="icon-button" onClick={onSettings} aria-label="设置"><Settings2 size={19} /></button>
-        <button className="avatar" aria-label="个人账户">光</button>
-        <button className="mobile-menu icon-button" onClick={() => setMobileOpen(!mobileOpen)} aria-label="打开菜单"><Menu size={20} /></button>
+        <button className="icon-button" onClick={onSettings} aria-label="设置">
+          <Settings2 size={19} />
+        </button>
+        <button className="avatar" aria-label="个人账户">
+          光
+        </button>
+        <button
+          className="mobile-menu icon-button"
+          onClick={() => setMobileOpen(!mobileOpen)}
+          aria-label="打开菜单"
+        >
+          <Menu size={20} />
+        </button>
       </div>
     </header>
   );
@@ -150,107 +295,234 @@ function Header({ view, onView, onSettings }: { view: View; onView: (view: View)
 function HomeView({
   topic,
   setTopic,
-  onGenerate,
+  selectedScenario,
+  setSelectedScenario,
+  onCreate,
   onTemplates,
   onImport,
-  generating,
   importedName,
 }: {
   topic: string;
   setTopic: (value: string) => void;
-  onGenerate: () => void;
+  selectedScenario: string;
+  setSelectedScenario: (value: string) => void;
+  onCreate: () => void;
   onTemplates: () => void;
   onImport: () => void;
-  generating: boolean;
   importedName?: string;
 }) {
-  const [slideIndex, setSlideIndex] = useState(0);
-  const fileRef = useRef<HTMLInputElement>(null);
-  const current = previewSlides[slideIndex];
   return (
-    <main className="home-view">
-      <section className="hero">
-        <div className="hero-copy">
-          <div className="eyebrow"><span><Sparkles size={14} /></span> 从一句话到可交付演示稿</div>
-          <h1>把想法说出来，<br /><span>演示稿就做好了</span></h1>
-          <p className="hero-description">写主题、传材料或导入现有 PPT。AI 会完成故事线、文案、排版和校对，你只需做决定。</p>
-          <div className="composer">
+    <main className="home-view home-pro">
+      <section className="hero-pro">
+        <div className="hero-pro-copy">
+          <div className="eyebrow">
+            <span>
+              <Sparkles size={14} />
+            </span>
+            AI 原生专业演示创作平台
+          </div>
+          <h1>
+            <span className="hero-title-line">从故事线到每个元素，</span>
+            <span className="hero-title-line hero-title-accent">
+              都由你和 AI 共同决定
+            </span>
+          </h1>
+          <p>
+            不是再做一个“一键生成器”。先确定受众、目标与证据，再在对象级画布里编辑文字、数据、图表、版式和品牌。
+          </p>
+          <div className="home-create-card">
+            <div className="home-create-tabs">
+              <button className="active">
+                <WandSparkles size={15} />
+                AI 创建
+              </button>
+              <button onClick={onTemplates}>
+                <LayoutGrid size={15} />
+                从模板开始
+              </button>
+              <button onClick={onImport}>
+                <Upload size={15} />
+                导入 PPTX
+              </button>
+            </div>
             <textarea
               value={topic}
               onChange={(event) => setTopic(event.target.value)}
-              placeholder="例如：为下周董事会制作一份 12 页的 Q3 业务复盘，稳重、数据驱动，重点讲增长与利润。"
-              aria-label="描述你想制作的演示稿"
+              placeholder="例如：为董事会制作一份 12 分钟的 Q3 业务复盘，受众关心利润，现有事实是收入增长 18%……"
               rows={4}
               onKeyDown={(event) => {
-                if ((event.metaKey || event.ctrlKey) && event.key === "Enter") onGenerate();
+                if ((event.metaKey || event.ctrlKey) && event.key === "Enter")
+                  onCreate();
               }}
             />
-            <div className="composer-tools">
+            <div className="home-create-footer">
               <div>
-                <button onClick={() => fileRef.current?.click()}><FilePlus2 size={17} />添加材料</button>
-                <button onClick={onImport}><Upload size={17} />导入 PPT</button>
-                <button onClick={onTemplates}><Palette size={17} />选择模板</button>
+                <span>场景</span>
+                <select
+                  value={selectedScenario}
+                  onChange={(event) => setSelectedScenario(event.target.value)}
+                >
+                  {SCENE_CATEGORIES.map((item) => (
+                    <option key={item.id} value={item.id}>
+                      {item.name}
+                    </option>
+                  ))}
+                </select>
               </div>
-              <Button variant="primary" onClick={onGenerate} loading={generating} disabled={generating}>
-                {generating ? "正在创作" : "一键生成"}<ArrowRight size={17} />
+              <Button variant="primary" onClick={onCreate}>
+                打开专业向导
+                <ArrowRight size={17} />
               </Button>
             </div>
-            <input ref={fileRef} type="file" hidden multiple accept=".pdf,.docx,.txt,.md,.csv,.xlsx" onChange={(event) => event.target.files?.length && alert(`已添加 ${event.target.files.length} 份材料。首版会以文件名作为创作上下文。`)} />
           </div>
           <div className="suggestions">
-            <span>试试：</span>
-            {quickPrompts.map((prompt) => <button key={prompt} onClick={() => setTopic(`${prompt}：`)}>{prompt}</button>)}
+            <span>快速开始：</span>
+            {quickPrompts.map((prompt) => (
+              <button key={prompt} onClick={() => setTopic(`${prompt}：`)}>
+                {prompt}
+              </button>
+            ))}
           </div>
-          <div className="privacy-note"><ShieldCheck size={16} />你的材料默认保持私有，只有主动发布的模板才会进入公开仓库。{importedName ? ` 已载入「${importedName}」。` : ""}</div>
+          <div className="privacy-note">
+            <ShieldCheck size={16} />
+            默认仅保存在当前设备；AI 修改先显示差异，确认后才写入。
+            {importedName ? ` 已载入「${importedName}」。` : ""}
+          </div>
         </div>
-        <div className="hero-stage" aria-label="模板效果预览">
-          <div className="stage-glow stage-glow-one" />
-          <div className="stage-glow stage-glow-two" />
-          <div className="preview-deck">
-            <div className="preview-paper paper-back-two" />
-            <div className="preview-paper paper-back-one" />
-            <div className="preview-paper paper-main">
-              <div className="preview-topline"><span>{current.eyebrow}</span><span>呈光 AI</span></div>
-              <div className="preview-content">
-                <div>
-                  <span className="mini-label">EXECUTIVE STORY</span>
-                  <h2>{current.title}</h2>
-                  <p>让每一页都服务于同一个清晰结论。</p>
+        <div className="hero-pro-stage">
+          <div className="studio-preview-shell">
+            <div className="studio-preview-top">
+              <i />
+              <i />
+              <i />
+              <span>呈光 Studio</span>
+              <b>QA 92</b>
+            </div>
+            <div className="studio-preview-grid">
+              <aside>
+                <small>故事线</small>
+                {["结论", "市场", "洞察", "策略", "行动"].map((item, index) => (
+                  <div className={index === 2 ? "active" : ""} key={item}>
+                    <span>{index + 1}</span>
+                    <b>{item}</b>
+                  </div>
+                ))}
+              </aside>
+              <main>
+                <div className="preview-canvas-pro">
+                  <span className="preview-label">KEY INSIGHT</span>
+                  <h2>增长来自更清晰的选择</h2>
+                  <p>把复杂信息转化为一个可执行的结论。</p>
+                  <div className="preview-metric">
+                    <strong>38%</strong>
+                    <small>核心业务增幅</small>
+                  </div>
+                  <div className="preview-bars">
+                    {[44, 58, 52, 72, 81, 94].map((height, index) => (
+                      <i style={{ height: `${height}%` }} key={index} />
+                    ))}
+                  </div>
+                  <div className="preview-selected">
+                    <span>图表 · 可编辑</span>
+                    <i />
+                    <i />
+                    <i />
+                    <i />
+                  </div>
                 </div>
-                <div className="metric-card"><strong>{current.metric}</strong><span>{current.caption}</span></div>
-              </div>
-              <div className="preview-chart"><i /><i /><i /><i /><i /><i /></div>
-              <div className="preview-footer"><span>内容、数据与图表均可编辑</span><b>01</b></div>
+              </main>
+              <aside className="preview-inspector">
+                <small>元素属性</small>
+                <div className="preview-inspector-field">
+                  位置
+                  <div>
+                    <span>X 0.85</span>
+                    <span>Y 1.72</span>
+                  </div>
+                </div>
+                <div className="preview-inspector-field">
+                  数据颜色
+                  <i style={{ background: "#655ceb" }} />
+                  <i style={{ background: "#19b8aa" }} />
+                </div>
+                <button>
+                  <Sparkles size={13} />让 AI 优化此图表
+                </button>
+              </aside>
             </div>
           </div>
-          <div className="template-match"><Check size={15} />已为你匹配「曜石商务」模板 · 16:9</div>
-          <div className="preview-dots" role="tablist" aria-label="预览页面">
-            {previewSlides.map((_, index) => <button key={index} className={index === slideIndex ? "active" : ""} onClick={() => setSlideIndex(index)} aria-label={`查看第 ${index + 1} 张预览`} />)}
+          <div className="preview-float-card float-ai">
+            <Sparkles size={16} />
+            <span>
+              <b>AI 提案已准备</b>
+              <small>3 项变更 · 应用前预览</small>
+            </span>
+          </div>
+          <div className="preview-float-card float-qa">
+            <Check size={16} />
+            <span>
+              <b>导出 QA 通过</b>
+              <small>无越界 · 无低对比度</small>
+            </span>
           </div>
         </div>
       </section>
-      <section className="proof-strip">
-        <article><strong>3 步</strong><span>从主题到 PPTX</span></article>
-        <article><strong>100%</strong><span>元素保持可编辑</span></article>
-        <article><strong>本地</strong><span>模板提取更安心</span></article>
-        <article><strong>开放</strong><span>GitHub 模板生态</span></article>
+      <section className="proof-strip proof-pro">
+        {homeSignals.map((signal) => (
+          <article key={signal.value}>
+            <strong>{signal.value}</strong>
+            <span>{signal.label}</span>
+          </article>
+        ))}
       </section>
-      <section className="home-section">
+      <section className="feature-system">
         <div className="section-heading">
-          <div><span className="section-kicker">CURATED FOR YOU</span><h2>从一套好模板开始</h2></div>
-          <button onClick={onTemplates}>查看全部模板 <ArrowRight size={16} /></button>
+          <div>
+            <span className="section-kicker">ONE SYSTEM, EVERY DETAIL</span>
+            <h2>新手够简单，专家够深入</h2>
+          </div>
         </div>
-        <div className="template-row">
-          {BUILT_IN_TEMPLATES.slice(0, 4).map((template) => (
-            <button className="mini-template-card" key={template.id} onClick={onTemplates}>
-              <TemplateArtwork template={template} />
-        <span><b>{template.name}</b><small>{(template.tags || []).slice(0, 2).join(" · ")}</small></span>
-            </button>
-          ))}
+        <div className="feature-system-grid">
+          <article>
+            <span>
+              <ListTree />
+            </span>
+            <b>故事与页面系统</b>
+            <p>先构建目标、受众、故事弧和页面角色，再进入设计。</p>
+            <em>章节 · 页面 · 讲者备注</em>
+          </article>
+          <article>
+            <span>
+              <Layers3Icon />
+            </span>
+            <b>对象级专业画布</b>
+            <p>从区块到文本、形状、图表和表格，每个细节都能选择与精调。</p>
+            <em>拖拽 · 属性 · 撤销/重做</em>
+          </article>
+          <article>
+            <span>
+              <Bot />
+            </span>
+            <b>上下文 AI 导演</b>
+            <p>整稿、页面、区块或元素都能请求 AI，变更先显示差异与风险。</p>
+            <em>12 类动作 · 结构化提案</em>
+          </article>
+          <article>
+            <span>
+              <Palette />
+            </span>
+            <b>模板设计系统</b>
+            <p>编辑主题令牌、母版、版式、组件、品牌和约束。</p>
+            <em>可复用 · 可导出 · 可投稿</em>
+          </article>
         </div>
       </section>
     </main>
   );
+}
+
+function Layers3Icon() {
+  return <Grid3X3 />;
 }
 
 function TemplateMarket({
@@ -271,207 +543,758 @@ function TemplateMarket({
   onGithub: () => void;
 }) {
   const [query, setQuery] = useState("");
+  const [kind, setKind] = useState<
+    "templates" | "scenes" | "layouts" | "styles"
+  >("templates");
   const [filter, setFilter] = useState("全部");
-  const filtered = templates.filter((template) => {
-    const matchesQuery = `${template.name} ${template.description} ${(template.tags || []).join(" ")}`.toLowerCase().includes(query.toLowerCase());
-    const matchesFilter = filter === "全部" || (template.tags || []).includes(filter) || (filter === "我的" && template.source.kind !== "built-in");
-    return matchesQuery && matchesFilter;
-  });
+  const catalogResults = useMemo(
+    () => searchCatalog(query).slice(0, 48),
+    [query],
+  );
+  const filteredTemplates = templates.filter(
+    (template) =>
+      `${template.name} ${template.description} ${template.category} ${(template.tags || []).join(" ")}`
+        .toLowerCase()
+        .includes(query.toLowerCase()) &&
+      (filter === "全部" ||
+        template.category === filter ||
+        template.tags.includes(filter) ||
+        (filter === "我的" && template.source.kind !== "built-in")),
+  );
+  const categories = [
+    "全部",
+    ...new Set(templates.map((template) => template.category)),
+    "我的",
+  ];
+  const renderCatalogCard = (result: StudioCatalogSearchResult) => (
+    <article className="catalog-meta-card" key={result.item.id}>
+      <span>
+        {result.item.kind === "scenario"
+          ? "场景"
+          : result.item.kind === "recipe"
+            ? "版式"
+            : result.item.kind === "style"
+              ? "风格"
+              : result.item.kind}
+      </span>
+      <h3>{result.item.name}</h3>
+      <p>{result.item.description}</p>
+      <div>
+        {result.item.tags.slice(0, 4).map((tag) => (
+          <em key={tag}>{tag}</em>
+        ))}
+      </div>
+      <button onClick={() => setQuery(result.item.name)}>
+        查看匹配内容
+        <ArrowRight size={14} />
+      </button>
+    </article>
+  );
+  const visibleCatalog = catalogResults.filter((result) =>
+    kind === "scenes"
+      ? result.item.kind === "scenario"
+      : kind === "styles"
+        ? result.item.kind === "style"
+        : result.item.kind === "recipe",
+  );
   return (
     <main className="market-view page-shell">
       <div className="page-title-row">
-        <div><div className="eyebrow"><LayoutGrid size={14} /> 开放模板生态</div><h1>找到与你的内容<br />真正匹配的模板</h1><p>官方与 GitHub 社区模板均可免费预览、下载和继续创作。</p></div>
-        <div className="page-actions"><Button onClick={onImportClick}><Upload size={17} />创建我的模板</Button><Button variant="dark" onClick={onGithub}><Github size={17} />从 GitHub 导入</Button></div>
+        <div>
+          <div className="eyebrow">
+            <LayoutGrid size={14} />
+            分类、模板、版式与组件
+          </div>
+          <h1>
+            按内容关系选择设计，
+            <br />
+            而不是只挑一张封面
+          </h1>
+          <p>10 类场景、8 种风格、16 套专业版式和开放 GitHub 模板生态。</p>
+        </div>
+        <div className="page-actions">
+          <Button onClick={onImportClick}>
+            <Upload size={17} />
+            提取我的模板
+          </Button>
+          <Button variant="dark" onClick={onGithub}>
+            <Github size={17} />从 GitHub 导入
+          </Button>
+        </div>
+      </div>
+      <div className="catalog-kind-tabs">
+        <button
+          className={kind === "templates" ? "active" : ""}
+          onClick={() => setKind("templates")}
+        >
+          模板
+        </button>
+        <button
+          className={kind === "scenes" ? "active" : ""}
+          onClick={() => setKind("scenes")}
+        >
+          场景
+        </button>
+        <button
+          className={kind === "layouts" ? "active" : ""}
+          onClick={() => setKind("layouts")}
+        >
+          版式与组件
+        </button>
+        <button
+          className={kind === "styles" ? "active" : ""}
+          onClick={() => setKind("styles")}
+        >
+          视觉风格
+        </button>
       </div>
       <div className="market-toolbar">
-        <label className="search-box"><Search size={18} /><input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜索场景、风格或作者" /></label>
-        <div className="filter-pills">{["全部", "商务", "创意", "简约", "我的"].map(item => <button className={filter === item ? "active" : ""} key={item} onClick={() => setFilter(item)}>{item}</button>)}</div>
+        <label className="search-box">
+          <Search size={18} />
+          <input
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            placeholder="搜索中文、英文、拼音、行业或用途"
+          />
+        </label>
+        {kind === "templates" ? (
+          <div className="filter-pills">
+            {categories.map((item) => (
+              <button
+                className={filter === item ? "active" : ""}
+                key={item}
+                onClick={() => setFilter(item)}
+              >
+                {item}
+              </button>
+            ))}
+          </div>
+        ) : (
+          <span className="catalog-result-count">
+            {visibleCatalog.length} 个匹配结果
+          </span>
+        )}
       </div>
-      <div className="market-grid">
-        {filtered.map((template) => (
-          <article className={`market-card ${selectedId === template.id ? "selected" : ""}`} key={template.id}>
-            <button className="art-button" onClick={() => onSelect(template.id)}><TemplateArtwork template={template} large /></button>
-            <div className="market-card-body">
-              <div><h3>{template.name}</h3><p>{template.description}</p></div>
-              <div className="template-meta"><span>by {template.author}</span><span>16:9</span></div>
-              <div className="tag-row">{(template.tags || []).slice(0, 3).map(tag => <span key={tag}>{tag}</span>)}</div>
-              <div className="card-actions"><Button onClick={() => onSelect(template.id)}>{selectedId === template.id ? <><Check size={16} />已选择</> : "预览"}</Button><Button onClick={() => onDownload(template)}><Download size={15} />免费下载</Button><Button variant="primary" onClick={() => onUse(template.id)}>用它生成</Button></div>
-            </div>
-          </article>
-        ))}
-      </div>
+      {kind === "templates" ? (
+        <div className="market-grid">
+          {filteredTemplates.map((template) => (
+            <article
+              className={`market-card ${selectedId === template.id ? "selected" : ""}`}
+              key={template.id}
+            >
+              <button
+                className="art-button"
+                onClick={() => onSelect(template.id)}
+              >
+                <TemplateArtwork template={template} large />
+              </button>
+              <div className="market-card-body">
+                <div>
+                  <h3>{template.name}</h3>
+                  <p>{template.description}</p>
+                </div>
+                <div className="template-meta">
+                  <span>by {template.author}</span>
+                  <span>16:9 · {template.category}</span>
+                </div>
+                <div className="tag-row">
+                  {template.tags.slice(0, 4).map((tag) => (
+                    <span key={tag}>{tag}</span>
+                  ))}
+                </div>
+                <div className="card-actions">
+                  <Button onClick={() => onSelect(template.id)}>
+                    {selectedId === template.id ? (
+                      <>
+                        <Check size={16} />
+                        已选择
+                      </>
+                    ) : (
+                      "预览"
+                    )}
+                  </Button>
+                  <Button onClick={() => onDownload(template)}>
+                    <Download size={15} />
+                    模板包
+                  </Button>
+                  <Button variant="primary" onClick={() => onUse(template.id)}>
+                    用它创作
+                  </Button>
+                </div>
+              </div>
+            </article>
+          ))}
+        </div>
+      ) : (
+        <div className="catalog-meta-grid">
+          {visibleCatalog.map(renderCatalogCard)}
+        </div>
+      )}
     </main>
   );
 }
 
-function Library({ projects, onOpen, onCreate }: { projects: DeckSpec[]; onOpen: (deck: DeckSpec) => void; onCreate: () => void }) {
+function Library({
+  projects,
+  onOpen,
+  onDelete,
+  onCreate,
+}: {
+  projects: ProjectSummary[];
+  onOpen: (project: ProjectSummary) => void;
+  onDelete: (project: ProjectSummary) => void;
+  onCreate: () => void;
+}) {
   return (
     <main className="library-view page-shell">
       <div className="page-title-row compact">
-        <div><div className="eyebrow"><Cloud size={14} /> 自动保存在此设备</div><h1>我的演示</h1><p>继续编辑最近的作品，或从一个新想法开始。</p></div>
-        <Button variant="primary" onClick={onCreate}><Plus size={17} />新建演示</Button>
+        <div>
+          <div className="eyebrow">
+            <Cloud size={14} />
+            自动保存在此设备
+          </div>
+          <h1>我的演示</h1>
+          <p>每个项目保留对象模型、模板、品牌、AI 上下文和修改历史。</p>
+        </div>
+        <Button variant="primary" onClick={onCreate}>
+          <Plus size={17} />
+          新建演示
+        </Button>
       </div>
-      {projects.length ? <div className="project-grid">{projects.map((deck, index) => (
-        <button key={`${deck.title}-${index}`} className="project-card" onClick={() => onOpen(deck)}>
-          <div className="project-cover"><span>呈光 AI</span><h3>{deck.title}</h3><small>{deck.subtitle}</small></div>
-          <div className="project-details"><div><b>{deck.title}</b><span>{deck.slides.length} 页 · 刚刚更新</span></div><ArrowRight size={18} /></div>
-        </button>
-      ))}</div> : <div className="empty-state"><div><FileText size={28} /></div><h2>还没有演示稿</h2><p>输入一句话，第一份作品很快就会出现在这里。</p><Button variant="primary" onClick={onCreate}>开始创作</Button></div>}
-    </main>
-  );
-}
-
-function SettingsView({ settings, onChange, onSave }: { settings: ProviderSettings; onChange: (settings: ProviderSettings) => void; onSave: () => void }) {
-  const providers: Array<{ id: ProviderSettings["provider"]; name: string; description: string; icon: React.ReactNode }> = [
-    { id: "local", name: "本地智能模式", description: "无需密钥，立即生成结构完整的演示稿", icon: <Sparkles size={22} /> },
-    { id: "deepseek", name: "DeepSeek", description: "连接 DeepSeek 的 OpenAI 兼容接口", icon: <Zap size={22} /> },
-    { id: "openai", name: "OpenAI", description: "使用 Responses API 与结构化输出", icon: <Bot size={22} /> },
-    { id: "compatible", name: "兼容接口", description: "连接任意 OpenAI-compatible 服务", icon: <Code2 size={22} /> },
-    { id: "codex-bridge", name: "Codex 本地桥接", description: "面向高级模板工程与自动化工作流", icon: <MonitorPlay size={22} /> },
-  ];
-  return (
-    <main className="settings-view page-shell narrow-shell">
-      <div className="page-title-row compact"><div><div className="eyebrow"><Bot size={14} /> BYO AI</div><h1>连接你的 AI</h1><p>使用内置模式，或连接 DeepSeek、OpenAI、Codex 与兼容接口。</p></div></div>
-      <div className="settings-panel">
-        <div className="provider-list">
-          {providers.map(provider => (
-            <button key={provider.id} className={settings.provider === provider.id ? "provider-card active" : "provider-card"} onClick={() => onChange({ ...settings, provider: provider.id, baseUrl: provider.id === "deepseek" ? "https://api.deepseek.com" : provider.id === "openai" ? "https://api.openai.com" : provider.id === "codex-bridge" ? "http://localhost:8788" : "", model: provider.id === "deepseek" ? "deepseek-v4-flash" : provider.id === "openai" ? "gpt-5.6-terra" : "" })}>
-              <span className="provider-icon">{provider.icon}</span><span><b>{provider.name}</b><small>{provider.description}</small></span>{settings.provider === provider.id ? <Check size={19} /> : null}
-            </button>
+      {projects.length ? (
+        <div className="project-grid">
+          {projects.map((project) => (
+            <article key={project.id} className="project-card">
+              <button className="project-open" onClick={() => onOpen(project)}>
+                <div className="project-cover">
+                  <span>呈光 STUDIO</span>
+                  <h3>{project.title}</h3>
+                  <small>{project.centralTakeaway}</small>
+                  <em>QA {project.qaScore}</em>
+                </div>
+                <div className="project-details">
+                  <div>
+                    <b>{project.title}</b>
+                    <span>
+                      {project.slideCount} 页 ·{" "}
+                      {new Date(project.updatedAt).toLocaleString("zh-CN", {
+                        month: "short",
+                        day: "numeric",
+                        hour: "2-digit",
+                        minute: "2-digit",
+                      })}
+                    </span>
+                  </div>
+                  <ArrowRight size={18} />
+                </div>
+              </button>
+              <button
+                className="project-delete"
+                aria-label={`删除${project.title}`}
+                title="删除设备项目"
+                onClick={() => onDelete(project)}
+              >
+                <Trash2 size={15} />
+              </button>
+            </article>
           ))}
         </div>
-        <div className="connection-form">
-          <div className="connection-heading"><span><LockKeyhole size={19} /></span><div><h2>{settings.provider === "local" ? "无需配置" : "连接设置"}</h2><p>{settings.provider === "local" ? "内容留在当前流程中，可随时切换云端模型。" : "密钥仅用于当前设备上的请求，不写入项目或模板。"}</p></div></div>
-          {settings.provider !== "local" ? <>
-            <label>API Key<input type="password" value={settings.apiKey} onChange={e => onChange({ ...settings, apiKey: e.target.value })} placeholder="sk-••••••••••••" autoComplete="off" /></label>
-            <label>Base URL<input value={settings.baseUrl} onChange={e => onChange({ ...settings, baseUrl: e.target.value })} placeholder="https://api.example.com" /></label>
-            <label>模型<input value={settings.model} onChange={e => onChange({ ...settings, model: e.target.value })} placeholder="模型名称" /></label>
-          </> : <div className="local-mode-note"><ShieldCheck size={22} /><div><b>开箱即用</b><p>本地模式会根据主题、受众和页数构建专业故事线；接入模型后可获得更细致的行业文案。</p></div></div>}
-          <Button variant="primary" onClick={onSave}><Check size={17} />保存并测试</Button>
+      ) : (
+        <div className="empty-state">
+          <div>
+            <FileText size={28} />
+          </div>
+          <h2>还没有演示稿</h2>
+          <p>使用专业向导创建第一份作品，或导入现有 PPTX 提取模板。</p>
+          <Button variant="primary" onClick={onCreate}>
+            开始创作
+          </Button>
         </div>
-      </div>
+      )}
     </main>
   );
 }
 
-function SlideCanvas({ slide, template }: { slide: DeckSlide; template: Template }) {
-  const colors = template.colors;
-  if (slide.type === "cover") {
-    return <div className="slide-canvas slide-cover" style={{ background: colors.background, color: colors.text, ["--p" as string]: colors.primary, ["--a" as string]: colors.accent }}><div className="canvas-mark">呈光 AI</div><div className="canvas-cover-copy"><span>PRESENTATION / 2026</span><h1>{slide.title}</h1><p>{slide.subtitle}</p></div><div className="canvas-orbit" /><div className="canvas-page">01</div></div>;
-  }
-  if (slide.type === "data" || slide.type === "metrics") {
-    const metric = slide.metrics?.[0];
-    return <div className="slide-canvas slide-data" style={{ background: colors.background, color: colors.text, ["--p" as string]: colors.primary, ["--a" as string]: colors.accent }}><div className="canvas-mark">呈光 AI</div><div className="canvas-section-label">KEY METRIC</div><h2>{slide.title}</h2><div className="data-layout"><div className="data-metric"><strong>{metric?.value || "38%"}</strong><span>{metric?.label || slide.subtitle || "关键指标"}</span></div><div className="canvas-bars">{[44, 57, 50, 72, 78, 92].map((h, i) => <i key={i} style={{ height: `${h}%` }} />)}</div></div><div className="canvas-bottom-rule" /></div>;
-  }
-  if (slide.type === "end" || slide.type === "closing") {
-    return <div className="slide-canvas slide-closing" style={{ background: colors.primary, color: colors.background, ["--p" as string]: colors.primary, ["--a" as string]: colors.accent }}><div className="canvas-mark">呈光 AI</div><span className="large-quote">“</span><h2>{slide.title}</h2><p>{slide.subtitle || slide.callToAction}</p><div className="closing-orbit" /></div>;
-  }
-  const points = slide.type === "content" || slide.type === "section" || slide.type === "quote" ? (slide.content || slide.bullets || slide.columns?.flatMap(column => column.bullets || []) || []) : [];
-  return <div className="slide-canvas slide-content" style={{ background: colors.background, color: colors.text, ["--p" as string]: colors.primary, ["--a" as string]: colors.accent }}><div className="canvas-mark">呈光 AI</div><div className="canvas-section-label">INSIGHT</div><h2>{slide.title}</h2>{slide.subtitle ? <p className="canvas-subtitle">{slide.subtitle}</p> : null}<div className="content-points">{points.slice(0, 4).map((item, index) => <div key={index}><span>0{index + 1}</span><p>{item}</p></div>)}</div><div className="canvas-page">{(slide.id || "02").replace(/\D/g, "") || "02"}</div></div>;
-}
-
-function Editor({
-  deck,
-  setDeck,
-  template,
-  onBack,
-  onExport,
-  exporting,
-  onNotify,
+function SettingsView({
+  settings,
+  onChange,
+  onSave,
 }: {
-  deck: DeckSpec;
-  setDeck: (deck: DeckSpec) => void;
-  template: Template;
-  onBack: () => void;
-  onExport: () => void;
-  exporting: boolean;
-  onNotify: (toast: Toast) => void;
+  settings: ProviderSettings;
+  onChange: (settings: ProviderSettings) => void;
+  onSave: () => void;
 }) {
-  const [selected, setSelected] = useState(0);
-  const [aiPanel, setAiPanel] = useState(true);
-  const [aiInput, setAiInput] = useState("");
-  const [history, setHistory] = useState<DeckSpec[]>([]);
-  const slide = deck.slides[selected] || deck.slides[0];
-  const updateSlide = (patch: Partial<DeckSlide>) => {
-    const slides = deck.slides.map((item, index) => index === selected ? { ...item, ...patch } : item);
-    setDeck({ ...deck, slides });
-  };
-  const applyAI = (action?: string) => {
-    const instruction = action || aiInput;
-    if (!instruction.trim()) return;
-    let next = { ...slide };
-    if (instruction.includes("精简") && slide.type === "content") next = { ...slide, bullets: (slide.bullets || []).map(item => item.length > 24 ? `${item.slice(0, 23)}…` : item).slice(0, 3) };
-    else if (instruction.includes("数据")) next = { ...next, type: "data", metrics: "metrics" in next && next.metrics?.length ? next.metrics : [{ value: "38%", label: "核心变化" }] } as DeckSlide;
-    else if (instruction.includes("总结")) {
-      const newSlide: DeckSlide = { id: `slide-${deck.slides.length + 1}`, type: "closing", title: "把共识带向行动", subtitle: "谢谢", callToAction: "聚焦关键目标，从今天开始执行。", notes: "用一句话重申本次演示的核心主张。" };
-      setHistory(current => [...current.slice(-19), deck]);
-      setDeck({ ...deck, slides: [...deck.slides, newSlide] });
-      setSelected(deck.slides.length);
-      setAiInput("");
-      onNotify({ title: "已补充总结页", message: "新页面已加入末尾，可继续修改。", tone: "success" });
-      return;
-    } else next.subtitle = `${slide.subtitle || ""} ${instruction}`.trim();
-    setHistory(current => [...current.slice(-19), deck]);
-    updateSlide(next);
-    setAiInput("");
-    onNotify({ title: "AI 修改已应用", message: "可随时点击顶部的撤销按钮恢复原稿。", tone: "success" });
-  };
-  const undoAIChange = () => {
-    const previous = history.at(-1);
-    if (!previous) return;
-    setDeck(previous);
-    setHistory(current => current.slice(0, -1));
-    setSelected(current => Math.min(current, previous.slides.length - 1));
-    onNotify({ title: "已恢复上一版", message: "刚才的 AI 修改已撤销。", tone: "success" });
-  };
+  const [tab, setTab] = useState<
+    "ai" | "generation" | "privacy" | "export" | "experimental"
+  >("ai");
+  const providers: Array<{
+    id: ProviderSettings["provider"];
+    name: string;
+    description: string;
+    icon: React.ReactNode;
+  }> = [
+    {
+      id: "local",
+      name: "本地智能模式",
+      description: "无需密钥；所有 AI 动作均有确定性提案",
+      icon: <Sparkles size={22} />,
+    },
+    {
+      id: "deepseek",
+      name: "DeepSeek",
+      description: "OpenAI 兼容接口，严格结构化响应",
+      icon: <Zap size={22} />,
+    },
+    {
+      id: "openai",
+      name: "OpenAI",
+      description: "Responses API、结构化输出与可选推理档位",
+      icon: <Bot size={22} />,
+    },
+    {
+      id: "compatible",
+      name: "兼容接口",
+      description: "连接任意安全的 OpenAI-compatible 服务",
+      icon: <Code2 size={22} />,
+    },
+    {
+      id: "codex-bridge",
+      name: "Codex 本地桥接",
+      description: "仅本地运行或自托管服务端可用；托管站无法访问你的电脑",
+      icon: <MonitorPlay size={22} />,
+    },
+  ];
+  const tabs = [
+    { id: "ai" as const, label: "AI 与模型" },
+    { id: "generation" as const, label: "生成偏好" },
+    { id: "privacy" as const, label: "隐私与保存" },
+    { id: "export" as const, label: "导出" },
+    { id: "experimental" as const, label: "扩展能力" },
+  ];
   return (
-    <main className={`editor-view ${aiPanel ? "" : "editor-no-ai"}`}>
-      <div className="editor-topbar">
-        <button className="editor-back" onClick={onBack}><ArrowLeft size={18} />返回</button>
-        <div className="document-name"><input value={deck.title} onChange={e => setDeck({ ...deck, title: e.target.value })} aria-label="演示稿名称" /><span><Cloud size={13} />已自动保存</span></div>
-        <div className="editor-actions"><button className="icon-button" onClick={undoAIChange} disabled={!history.length} aria-label="撤销上一次 AI 修改" title="撤销上一次 AI 修改"><Undo2 size={18} /></button><button className="icon-button" onClick={() => onNotify({ title: "分享链接已准备", message: "云端分享将在绑定存储后启用。", tone: "warning" })} aria-label="分享演示"><Share2 size={18} /></button><Button onClick={() => setAiPanel(!aiPanel)}><PanelRightClose size={17} />AI 助手</Button><Button variant="primary" onClick={onExport} loading={exporting}><Download size={17} />导出 PPTX</Button></div>
-      </div>
-      <aside className="slide-nav">
-        <div className="slide-nav-title"><b>{deck.slides.length} 页</b><button onClick={() => { const added: DeckSlide = { id: `slide-${deck.slides.length + 1}`, type: "content", title: "新页面", subtitle: "点击编辑标题与内容", bullets: ["第一条关键信息", "第二条关键信息"], notes: "" }; setDeck({ ...deck, slides: [...deck.slides, added] }); setSelected(deck.slides.length); }} aria-label="新建一页"><Plus size={16} /></button></div>
-        <div className="slide-thumbnails">{deck.slides.map((item, index) => <button key={item.id || index} className={index === selected ? "slide-thumb active" : "slide-thumb"} onClick={() => setSelected(index)}><span>{index + 1}</span><div style={{ background: template.colors.background, color: template.colors.text, borderTopColor: template.colors.primary }}><b>{item.title}</b><small>{item.type === "content" ? item.bullets?.[0] : item.subtitle}</small></div></button>)}</div>
-      </aside>
-      <section className="canvas-area">
-        <div className="canvas-toolbar"><span>页面 {selected + 1} / {deck.slides.length}</span><span>16:9 · {template.name}</span></div>
-        <div className="canvas-frame"><SlideCanvas slide={slide} template={template} /></div>
-        <div className="inline-editor">
-          <label>页面标题<input value={slide.title} onChange={e => updateSlide({ title: e.target.value })} /></label>
-          <label>副标题<input value={slide.subtitle || ""} onChange={e => updateSlide({ subtitle: e.target.value })} /></label>
+    <main className="settings-view page-shell settings-pro">
+      <div className="page-title-row compact">
+        <div>
+          <div className="eyebrow">
+            <Settings2 size={14} />
+            专业设置
+          </div>
+          <h1>工作台设置</h1>
+          <p>控制模型、质量、隐私、无障碍、导出和未来 Artifact。</p>
         </div>
-      </section>
-      {aiPanel ? <aside className="ai-panel">
-        <div className="ai-panel-title"><span><WandSparkles size={18} /></span><div><b>AI 助手</b><small>已带上当前页上下文</small></div><button onClick={() => setAiPanel(false)}><X size={17} /></button></div>
-        <div className="ai-message"><span><Sparkles size={15} /></span><p>这一页的层级很清晰。我可以帮你精简文字、突出数据，或把它换成新的表达方式。</p></div>
-        <div className="quick-actions">{["精简这一页", "让数据更突出", "补一张总结页"].map(action => <button key={action} onClick={() => applyAI(action)}>{action}<ArrowRight size={14} /></button>)}</div>
-        <div className="ai-spacer" />
-        <div className="ai-composer"><textarea value={aiInput} onChange={e => setAiInput(e.target.value)} placeholder="告诉 AI 想怎么改…" rows={3} /><button onClick={() => applyAI()} aria-label="发送修改"><ArrowRight size={18} /></button></div>
-        <p className="ai-safety"><ShieldCheck size={13} />每次修改都会保留你的原稿</p>
-      </aside> : null}
+        <Button variant="primary" onClick={onSave}>
+          <Check size={17} />
+          保存设置
+        </Button>
+      </div>
+      <div className="settings-pro-grid">
+        <nav>
+          {tabs.map((item) => (
+            <button
+              key={item.id}
+              className={tab === item.id ? "active" : ""}
+              onClick={() => setTab(item.id)}
+            >
+              {item.label}
+              <ArrowRight size={14} />
+            </button>
+          ))}
+        </nav>
+        <section>
+          {tab === "ai" ? (
+            <>
+              <div className="settings-section-title">
+                <h2>AI 提供商</h2>
+                <p>密钥不写入项目、模板或持久化设置。</p>
+              </div>
+              <div className="provider-grid-pro">
+                {providers.map((item) => (
+                  <button
+                    className={settings.provider === item.id ? "active" : ""}
+                    key={item.id}
+                    onClick={() =>
+                      onChange({
+                        ...settings,
+                        provider: item.id,
+                        baseUrl:
+                          item.id === "deepseek"
+                            ? "https://api.deepseek.com"
+                            : item.id === "openai"
+                              ? "https://api.openai.com/v1"
+                              : item.id === "codex-bridge"
+                                ? "http://127.0.0.1:8765/v1"
+                                : "",
+                        model:
+                          item.id === "deepseek"
+                            ? "deepseek-v4-flash"
+                            : item.id === "openai"
+                              ? "gpt-5.6-terra"
+                              : "",
+                      })
+                    }
+                  >
+                    <span>{item.icon}</span>
+                    <div>
+                      <b>{item.name}</b>
+                      <small>{item.description}</small>
+                    </div>
+                    {settings.provider === item.id ? <Check size={17} /> : null}
+                  </button>
+                ))}
+              </div>
+              {settings.provider !== "local" ? (
+                <div className="settings-form-grid">
+                  <label>
+                    API Key
+                    <input
+                      type="password"
+                      value={settings.apiKey}
+                      onChange={(event) =>
+                        onChange({ ...settings, apiKey: event.target.value })
+                      }
+                      placeholder="仅保留在当前页面会话"
+                      autoComplete="off"
+                    />
+                  </label>
+                  <label>
+                    Base URL
+                    <input
+                      value={settings.baseUrl}
+                      onChange={(event) =>
+                        onChange({ ...settings, baseUrl: event.target.value })
+                      }
+                    />
+                  </label>
+                  <label>
+                    模型
+                    <input
+                      value={settings.model}
+                      onChange={(event) =>
+                        onChange({ ...settings, model: event.target.value })
+                      }
+                    />
+                  </label>
+                  <label>
+                    超时（毫秒）
+                    <input
+                      type="number"
+                      min="3000"
+                      max="120000"
+                      value={settings.timeoutMs}
+                      onChange={(event) =>
+                        onChange({
+                          ...settings,
+                          timeoutMs: Number(event.target.value),
+                        })
+                      }
+                    />
+                  </label>
+                  {settings.provider === "openai" ? (
+                    <>
+                      <label>
+                        推理档位
+                        <select
+                          value={settings.reasoningEffort}
+                          onChange={(event) =>
+                            onChange({
+                              ...settings,
+                              reasoningEffort: event.target
+                                .value as ProviderSettings["reasoningEffort"],
+                            })
+                          }
+                        >
+                          {[
+                            "none",
+                            "low",
+                            "medium",
+                            "high",
+                            "xhigh",
+                            "max",
+                          ].map((item) => (
+                            <option key={item}>{item}</option>
+                          ))}
+                        </select>
+                      </label>
+                      <label>
+                        推理模式
+                        <select
+                          value={settings.reasoningMode}
+                          onChange={(event) =>
+                            onChange({
+                              ...settings,
+                              reasoningMode: event.target
+                                .value as ProviderSettings["reasoningMode"],
+                            })
+                          }
+                        >
+                          <option value="standard">标准</option>
+                          <option value="pro">Pro（质量优先）</option>
+                        </select>
+                      </label>
+                    </>
+                  ) : null}
+                </div>
+              ) : (
+                <div className="local-mode-note">
+                  <ShieldCheck size={22} />
+                  <div>
+                    <b>无需配置即可完整使用编辑器</b>
+                    <p>
+                      本地模式支持整稿、故事、页面、区块和元素层级的 12
+                      类结构化提案；连接模型后获得更深入的行业文案和设计判断。
+                    </p>
+                  </div>
+                </div>
+              )}
+            </>
+          ) : null}
+          {tab === "generation" ? (
+            <>
+              <div className="settings-section-title">
+                <h2>生成偏好</h2>
+                <p>专业向导会以这些值作为默认设置，你仍可逐次覆盖。</p>
+              </div>
+              <div className="settings-form-grid">
+                <label>
+                  默认语言
+                  <select
+                    value={settings.defaultLanguage}
+                    onChange={(event) =>
+                      onChange({
+                        ...settings,
+                        defaultLanguage: event.target
+                          .value as ProviderSettings["defaultLanguage"],
+                      })
+                    }
+                  >
+                    <option value="zh">简体中文</option>
+                    <option value="en">English</option>
+                  </select>
+                </label>
+                <label>
+                  减少动效
+                  <select
+                    value={settings.reducedMotion ? "yes" : "no"}
+                    onChange={(event) =>
+                      onChange({
+                        ...settings,
+                        reducedMotion: event.target.value === "yes",
+                      })
+                    }
+                  >
+                    <option value="no">跟随系统</option>
+                    <option value="yes">始终减少</option>
+                  </select>
+                </label>
+              </div>
+            </>
+          ) : null}
+          {tab === "privacy" ? (
+            <>
+              <div className="settings-section-title">
+                <h2>隐私与保存</h2>
+                <p>当前版本不绑定云存储，项目保存在浏览器本地。</p>
+              </div>
+              <div className="settings-options">
+                <label aria-label="本地自动保存">
+                  <input
+                    type="checkbox"
+                    checked={settings.autoSave}
+                    onChange={(event) =>
+                      onChange({ ...settings, autoSave: event.target.checked })
+                    }
+                  />
+                  <span>
+                    <b>本地自动保存</b>
+                    <small>在对象模型发生变化时写入本设备项目库</small>
+                  </span>
+                </label>
+                <label aria-label="严格隐私模式">
+                  <input
+                    type="checkbox"
+                    checked={settings.privacyMode === "strict"}
+                    onChange={(event) =>
+                      onChange({
+                        ...settings,
+                        privacyMode: event.target.checked
+                          ? "strict"
+                          : "session",
+                      })
+                    }
+                  />
+                  <span>
+                    <b>严格隐私模式</b>
+                    <small>只允许本地 AI；第三方提供商在此模式下不会调用</small>
+                  </span>
+                </label>
+              </div>
+            </>
+          ) : null}
+          {tab === "export" ? (
+            <>
+              <div className="settings-section-title">
+                <h2>导出默认值</h2>
+                <p>导出始终保留可编辑对象，并运行 QA。</p>
+              </div>
+              <div className="settings-options">
+                <label aria-label="保留讲者备注">
+                  <input
+                    type="checkbox"
+                    checked={settings.exportNotes}
+                    onChange={(event) =>
+                      onChange({
+                        ...settings,
+                        exportNotes: event.target.checked,
+                      })
+                    }
+                  />
+                  <span>
+                    <b>保留讲者备注</b>
+                    <small>写入每页 PowerPoint Notes</small>
+                  </span>
+                </label>
+                <label aria-label="阻断严重 QA 问题">
+                  <input
+                    type="checkbox"
+                    checked={settings.blockExportOnQa}
+                    onChange={(event) =>
+                      onChange({
+                        ...settings,
+                        blockExportOnQa: event.target.checked,
+                      })
+                    }
+                  />
+                  <span>
+                    <b>阻断严重 QA 问题</b>
+                    <small>存在越界、低对比度或空关键对象时要求确认</small>
+                  </span>
+                </label>
+              </div>
+            </>
+          ) : null}
+          {tab === "experimental" ? (
+            <>
+              <div className="settings-section-title">
+                <h2>Artifact 扩展</h2>
+                <p>稳定注册接口已预留；未实现的生成器不会伪装成可用。</p>
+              </div>
+              <div className="artifact-roadmap">
+                <article className="ready">
+                  <span>
+                    <FileText />
+                  </span>
+                  <div>
+                    <b>Presentation</b>
+                    <small>生成、校验与导出已启用；Studio 编辑器提供实时预览</small>
+                  </div>
+                  <em>已启用</em>
+                </article>
+                <article>
+                  <span>
+                    <Grid3X3 />
+                  </span>
+                  <div>
+                    <b>Workbook / Excel</b>
+                    <small>注册接口已预留；生成器尚未接入</small>
+                  </div>
+                  <em>未启用</em>
+                </article>
+              </div>
+            </>
+          ) : null}
+        </section>
+      </div>
     </main>
   );
 }
 
-function ImportDialog({ onClose, onImported }: { onClose: () => void; onImported: (template: Template | null, warnings: string[]) => void }) {
+function ImportDialog({
+  onClose,
+  onImported,
+}: {
+  onClose: () => void;
+  onImported: (template: Template | null, warnings: string[]) => void;
+}) {
   const inputRef = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState(false);
   const handleFile = async (file?: File) => {
     if (!file) return;
     setBusy(true);
     try {
+      const { importPptxTemplate } = await import("@/lib/pptx-import");
       const result = await importPptxTemplate(file);
-      onImported(normaliseImportedTemplate(result.template, 0), result.warnings);
+      onImported(
+        normalizeImportedTemplate(result.template, 0),
+        result.warnings,
+      );
     } catch (error) {
-      onImported(null, [error instanceof Error ? error.message : "模板读取失败"]);
-    } finally { setBusy(false); }
+      onImported(null, [
+        error instanceof Error ? error.message : "模板读取失败",
+      ]);
+    } finally {
+      setBusy(false);
+    }
   };
-  return <div className="modal-backdrop" role="presentation" onMouseDown={e => e.target === e.currentTarget && onClose()}><div className="modal" role="dialog" aria-modal="true" aria-labelledby="import-title"><button className="modal-close" onClick={onClose}><X size={19} /></button><div className="modal-icon"><Upload size={24} /></div><h2 id="import-title">从现有 PPT 提取模板</h2><p>系统会在本地读取版式、字体、配色和占位规则；正文与备注不会进入公开模板。</p><button className="dropzone" onClick={() => inputRef.current?.click()} disabled={busy}>{busy ? <LoaderCircle className="spin" size={26} /> : <FilePlus2 size={26} />}<b>{busy ? "正在安全分析…" : "选择 .pptx 文件"}</b><span>建议小于 15MB；暂不支持 PPTM、宏、OLE 和复杂动画</span></button><input ref={inputRef} hidden type="file" accept=".pptx" onChange={e => handleFile(e.target.files?.[0])} /><div className="modal-assurance"><ShieldCheck size={17} /><span>文件默认不上传，解析发生在你的浏览器中。</span></div></div></div>;
+  return (
+    <div
+      className="modal-backdrop"
+      role="presentation"
+      onMouseDown={(event) => event.target === event.currentTarget && onClose()}
+    >
+      <div
+        className="modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="import-title"
+      >
+        <button className="modal-close" onClick={onClose}>
+          <X size={19} />
+        </button>
+        <div className="modal-icon">
+          <Upload size={24} />
+        </div>
+        <h2 id="import-title">从普通 PPTX 提取设计系统</h2>
+        <p>
+          在浏览器中读取比例、主题色、字体和版式信号，生成可以继续详细调整的个人模板。正文和备注不会自动发布。
+        </p>
+        <button
+          className="dropzone"
+          onClick={() => inputRef.current?.click()}
+          disabled={busy}
+        >
+          {busy ? (
+            <LoaderCircle className="spin" size={26} />
+          ) : (
+            <FilePlus2 size={26} />
+          )}
+          <b>{busy ? "正在安全分析…" : "选择 .pptx 文件"}</b>
+          <span>拒绝 PPTM、宏、OLE、ActiveX、嵌入对象与异常压缩包</span>
+        </button>
+        <input
+          ref={inputRef}
+          hidden
+          type="file"
+          accept=".pptx"
+          onChange={(event) => handleFile(event.target.files?.[0])}
+        />
+        <div className="modal-assurance">
+          <ShieldCheck size={17} />
+          <span>解析发生在你的浏览器中，原始文件默认不上传。</span>
+        </div>
+      </div>
+    </div>
+  );
 }
 
-function GithubDialog({ onClose, onImported, onNotify }: { onClose: () => void; onImported: (templates: Template[]) => void; onNotify: (toast: Toast) => void }) {
+function GithubDialog({
+  onClose,
+  onImported,
+  onNotify,
+}: {
+  onClose: () => void;
+  onImported: (templates: Template[]) => void;
+  onNotify: (toast: Toast) => void;
+}) {
   const [url, setUrl] = useState("");
   const [busy, setBusy] = useState(false);
   const connect = async () => {
@@ -483,114 +1306,562 @@ function GithubDialog({ onClose, onImported, onNotify }: { onClose: () => void; 
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ url: url.trim() }),
       });
-      const payload = await response.json() as { templates?: Template[]; repository?: string; error?: string };
-      if (!response.ok || !payload.templates?.length) throw new Error(payload.error || "仓库中没有可用模板。");
+      const payload = (await response.json()) as {
+        templates?: Template[];
+        error?: string;
+      };
+      if (!response.ok || !payload.templates?.length)
+        throw new Error(payload.error || "仓库中没有可用模板。");
       onImported(payload.templates);
-      onNotify({ title: "GitHub 模板已导入", message: `已从公开仓库安全读取 ${payload.templates.length} 套模板。`, tone: "success" });
+      onNotify({
+        title: "GitHub 模板已导入",
+        message: `已从公开仓库安全读取 ${payload.templates.length} 套模板。`,
+        tone: "success",
+      });
       onClose();
     } catch (error) {
-      onNotify({ title: "无法导入这个仓库", message: error instanceof Error ? error.message : "请检查仓库地址和模板协议。", tone: "error" });
-    } finally { setBusy(false); }
+      onNotify({
+        title: "无法导入这个仓库",
+        message:
+          error instanceof Error ? error.message : "请检查仓库地址和模板协议。",
+        tone: "error",
+      });
+    } finally {
+      setBusy(false);
+    }
   };
-  return <div className="modal-backdrop" role="presentation" onMouseDown={e => e.target === e.currentTarget && onClose()}><div className="modal" role="dialog" aria-modal="true"><button className="modal-close" onClick={onClose}><X size={19} /></button><div className="modal-icon dark"><Github size={24} /></div><h2>连接 GitHub 模板仓库</h2><p>输入公开仓库地址即可读取并校验模板索引。发布模板时下载 PR-ready 包，不会直接改动主分支。</p><label className="modal-field">仓库地址<input value={url} onChange={e => setUrl(e.target.value)} placeholder="https://github.com/owner/ppt-templates" /></label><div className="repo-example"><FileText size={17} /><span>期望包含 <code>catalog/index.json</code> 与 <code>templates/</code></span></div><Button variant="dark" disabled={!url.trim() || busy} loading={busy} onClick={connect}><Github size={17} />连接公开仓库</Button></div></div>;
+  return (
+    <div
+      className="modal-backdrop"
+      role="presentation"
+      onMouseDown={(event) => event.target === event.currentTarget && onClose()}
+    >
+      <div className="modal" role="dialog" aria-modal="true">
+        <button className="modal-close" onClick={onClose}>
+          <X size={19} />
+        </button>
+        <div className="modal-icon dark">
+          <Github size={24} />
+        </div>
+        <h2>连接公开 GitHub 模板仓库</h2>
+        <p>
+          输入公开仓库地址即可匿名读取并校验模板索引。只有通过协议和安全检查的版本会出现在市场。
+        </p>
+        <label className="modal-field">
+          仓库地址
+          <input
+            value={url}
+            onChange={(event) => setUrl(event.target.value)}
+            placeholder="https://github.com/owner/ppt-templates"
+          />
+        </label>
+        <div className="repo-example">
+          <FileText size={17} />
+          <span>
+            期望包含 <code>catalog/index.json</code> 与 <code>templates/</code>
+          </span>
+        </div>
+        <Button
+          variant="dark"
+          disabled={!url.trim() || busy}
+          loading={busy}
+          onClick={connect}
+        >
+          <Github size={17} />
+          连接公开仓库
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+function ExportDialog({
+  report,
+  exporting,
+  blockOnErrors,
+  includeSpeakerNotes,
+  onClose,
+  onExport,
+}: {
+  report: StudioQaReport;
+  exporting: boolean;
+  blockOnErrors: boolean;
+  includeSpeakerNotes: boolean;
+  onClose: () => void;
+  onExport: () => void;
+}) {
+  return (
+    <div className="modal-backdrop">
+      <div className="modal export-dialog" role="dialog" aria-modal="true">
+        <button className="modal-close" onClick={onClose}>
+          <X size={19} />
+        </button>
+        <div className={`export-score ${report.passed ? "passed" : "warning"}`}>
+          <strong>{report.score}</strong>
+          <span>导出 QA</span>
+        </div>
+        <h2>{report.passed ? "演示稿可以交付" : "导出前建议处理问题"}</h2>
+        <p>
+          已检查边界、重叠风险、字号、密度、对比度、标题、空内容和图片替代文本。
+        </p>
+        <div className="export-summary">
+          <span>
+            <b>{report.summary.errors}</b>阻断项
+          </span>
+          <span>
+            <b>{report.summary.warnings}</b>警告
+          </span>
+          <span>
+            <b>{report.summary.info}</b>建议
+          </span>
+        </div>
+        {report.issues.length ? (
+          <div className="export-issue-list">
+            {report.issues.slice(0, 5).map((issue) => (
+              <div key={issue.id}>
+                <span className={issue.severity}>
+                  {issue.severity === "error" ? "!" : "△"}
+                </span>
+                <p>{issue.message}</p>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div className="export-clean">
+            <Check size={17} />
+            对象级 QA 未发现问题
+          </div>
+        )}
+        <div className="export-assurances">
+          <span>
+            <Check size={14} />
+            16:9 宽屏
+          </span>
+          <span>
+            <Check size={14} />
+            原生文本与图表
+          </span>
+          <span>
+            <Check size={14} />
+            {includeSpeakerNotes ? "讲者备注" : "已按设置省略备注"}
+          </span>
+          <span>
+            <Check size={14} />
+            无宏与 OLE
+          </span>
+        </div>
+        <Button
+          variant="primary"
+          loading={exporting}
+          disabled={exporting || (blockOnErrors && report.summary.errors > 0)}
+          onClick={onExport}
+        >
+          <Download size={17} />
+          {blockOnErrors && report.summary.errors
+            ? "请先修复阻断项"
+            : report.summary.errors
+              ? "了解风险并导出 PPTX"
+              : "导出可编辑 PPTX"}
+        </Button>
+      </div>
+    </div>
+  );
 }
 
 function ToastView({ toast, onClose }: { toast: Toast; onClose: () => void }) {
-  return <div className={`toast toast-${toast.tone || "success"}`} role="status"><span>{toast.tone === "warning" ? <CircleHelp size={18} /> : toast.tone === "error" ? <X size={18} /> : <Check size={18} />}</span><div><b>{toast.title}</b><p>{toast.message}</p></div><button onClick={onClose}><X size={16} /></button></div>;
+  return (
+    <div className={`toast toast-${toast.tone || "success"}`} role="status">
+      <span>
+        {toast.tone === "warning" ? (
+          <CircleHelp size={18} />
+        ) : toast.tone === "error" ? (
+          <X size={18} />
+        ) : (
+          <Check size={18} />
+        )}
+      </span>
+      <div>
+        <b>{toast.title}</b>
+        <p>{toast.message}</p>
+      </div>
+      <button onClick={onClose}>
+        <X size={16} />
+      </button>
+    </div>
+  );
 }
 
 export function ChenguangApp() {
   const [view, setView] = useState<View>("home");
   const [topic, setTopic] = useState("");
-  const [selectedTemplateId, setSelectedTemplateId] = useState(BUILT_IN_TEMPLATES[0]?.id || "");
-  const [customTemplates, setCustomTemplates] = useState<Template[]>(() => {
-    if (typeof window === "undefined") return [];
-    try { return JSON.parse(localStorage.getItem("chenguang-templates") || "[]") as Template[]; } catch { return []; }
-  });
-  const [deck, setDeck] = useState<DeckSpec | null>(null);
-  const [projects, setProjects] = useState<DeckSpec[]>(() => {
-    if (typeof window === "undefined") return [];
-    try { return JSON.parse(localStorage.getItem("chenguang-projects") || "[]") as DeckSpec[]; } catch { return []; }
-  });
-  const [provider, setProvider] = useState<ProviderSettings>(() => {
-    if (typeof window === "undefined") return initialProvider;
-    try { return { ...initialProvider, ...JSON.parse(localStorage.getItem("chenguang-provider") || "{}"), apiKey: "" }; } catch { return initialProvider; }
-  });
+  const [selectedScenario, setSelectedScenario] = useState("business-proposal");
+  const [selectedTemplateId, setSelectedTemplateId] = useState(
+    BUILT_IN_TEMPLATES[0]?.id || "",
+  );
+  const [customTemplates, setCustomTemplates] = useState<Template[]>(() =>
+    safeParse("chenguang-templates", []),
+  );
+  const [studioDocument, setStudioDocument] = useState<StudioDocument | null>(
+    null,
+  );
+  const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const [projectStoreReady, setProjectStoreReady] = useState(false);
+  const saveSequenceRef = useRef(0);
+  const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const lastStorageWarningRef = useRef("");
+  const [projectStore] = useState(() =>
+    createProjectStore({
+      summarize: (project) => ({
+        id: project.id,
+        title: project.title,
+        updatedAt: project.updatedAt,
+        templateId: project.templateId,
+        slideCount: project.document.slides.length,
+        centralTakeaway: project.document.generation.centralTakeaway,
+        qaScore: runStudioQa(project.document).score,
+      }),
+    }),
+  );
+  const [provider, setProvider] = useState<ProviderSettings>(() => ({
+    ...initialProvider,
+    ...safeParse<Partial<ProviderSettings>>("chenguang-provider-v2", {}),
+    apiKey: "",
+  }));
   const [generating, setGenerating] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [wizardOpen, setWizardOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [githubOpen, setGithubOpen] = useState(false);
+  const [exportReport, setExportReport] = useState<StudioQaReport | null>(null);
   const [toast, setToast] = useState<Toast | null>(null);
-  const templates = useMemo(() => [...customTemplates, ...BUILT_IN_TEMPLATES], [customTemplates]);
-  const selectedTemplate = templates.find(item => item.id === selectedTemplateId) || templates[0];
+  const templates = useMemo(() => {
+    const variants = TEMPLATE_CATALOG_PROFILES.flatMap((profile) =>
+      profile.variants.flatMap((variant) => {
+        const resolved = resolveTemplatePreset({
+          templateId: profile.templateId,
+          variantId: variant.id,
+        });
+        return resolved ? [resolved.template] : [];
+      }),
+    );
+    return [...customTemplates, ...BUILT_IN_TEMPLATES, ...variants];
+  }, [customTemplates]);
+  const selectedTemplate =
+    templates.find((item) => item.id === selectedTemplateId) || templates[0];
 
   useEffect(() => {
-    if (!deck) return;
-    const next = [deck, ...projects.filter(item => item.title !== deck.title)].slice(0, 12);
-    localStorage.setItem("chenguang-projects", JSON.stringify(next));
-    const timer = window.setTimeout(() => setProjects(next), 0);
+    let cancelled = false;
+    void projectStore
+      .initialize()
+      .then((result) => {
+        if (cancelled) return;
+        setProjects(result.summaries);
+        setProjectStoreReady(true);
+        if (result.warning) {
+          lastStorageWarningRef.current = result.warning;
+          setToast({
+            title: result.persistent ? "旧项目迁移提示" : "设备项目库不可用",
+            message: result.warning,
+            tone: "warning",
+          });
+        } else if (result.migrated) {
+          setToast({
+            title: "旧项目已安全迁移",
+            message: `已将 ${result.migrated} 个项目迁移到设备项目库，素材与完整对象结构均已保留。`,
+            tone: "success",
+          });
+        }
+      })
+      .catch((error) => {
+        if (cancelled) return;
+        setProjectStoreReady(true);
+        setToast({
+          title: "项目库初始化失败",
+          message:
+            error instanceof Error
+              ? error.message
+              : "项目仍可继续编辑，但本次会话可能无法自动保存。",
+          tone: "error",
+        });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [projectStore]);
+  useEffect(() => {
+    if (!studioDocument || !provider.autoSave || !projectStoreReady) return;
+    const sequence = ++saveSequenceRef.current;
+    const project: StoredProject = {
+      id: studioDocument.id,
+      title: studioDocument.title,
+      updatedAt: studioDocument.updatedAt,
+      document: studioDocument,
+      templateId: selectedTemplateId,
+    };
+    const timer = window.setTimeout(() => {
+      saveQueueRef.current = saveQueueRef.current
+        .catch(() => undefined)
+        .then(async () => {
+          try {
+            const result = await projectStore.save(project);
+            if (sequence !== saveSequenceRef.current) return;
+            setProjects(projectStore.list());
+            if (
+              result.warning &&
+              result.warning !== lastStorageWarningRef.current
+            ) {
+              lastStorageWarningRef.current = result.warning;
+              setToast({
+                title: "自动保存已降级",
+                message: result.warning,
+                tone: "warning",
+              });
+            }
+          } catch (error) {
+            if (sequence !== saveSequenceRef.current) return;
+            setToast({
+              title: "自动保存失败",
+              message:
+                error instanceof Error
+                  ? error.message
+                  : "请先导出 PPTX，避免本次会话中的修改丢失。",
+              tone: "error",
+            });
+          }
+        });
+    }, 800);
     return () => window.clearTimeout(timer);
-  }, [deck]); // eslint-disable-line react-hooks/exhaustive-deps
-
+  }, [
+    projectStoreReady,
+    projectStore,
+    provider.autoSave,
+    selectedTemplateId,
+    studioDocument,
+  ]);
   useEffect(() => {
     if (!toast) return;
-    const timer = window.setTimeout(() => setToast(null), 4200);
+    const timer = window.setTimeout(() => setToast(null), 4600);
     return () => window.clearTimeout(timer);
   }, [toast]);
+  useEffect(() => {
+    document.documentElement?.classList.toggle(
+      "force-reduced-motion",
+      provider.reducedMotion,
+    );
+  }, [provider.reducedMotion]);
 
-  const generate = async () => {
-    if (!topic.trim()) {
-      setToast({ title: "先说说你想讲什么", message: "一句话就够，例如“为董事会做一份 Q3 复盘”。", tone: "warning" });
-      return;
-    }
+  const generate = async (brief: CreationBrief) => {
+    if (!selectedTemplate) return;
     setGenerating(true);
     try {
+      const selectedScenarioCategory = SCENE_CATEGORIES.find(
+        (item) => item.id === brief.scenarioId,
+      );
+      const effectiveProvider =
+        provider.privacyMode === "strict" ? "local" : provider.provider;
       const response = await fetch("/api/generate", {
         method: "POST",
         headers: {
           "content-type": "application/json",
-          ...(provider.apiKey ? { "x-ai-api-key": provider.apiKey } : {}),
+          ...(provider.apiKey && effectiveProvider !== "local"
+            ? { "x-ai-api-key": provider.apiKey }
+            : {}),
         },
         body: JSON.stringify({
-          topic,
-          audience: "通用专业受众",
-          pageCount: 8,
-          language: "zh",
-          provider: provider.provider,
-          ...(provider.baseUrl || provider.model ? {
-            providerConfig: {
-              ...(provider.baseUrl ? { baseUrl: provider.baseUrl } : {}),
-              ...(provider.model ? { model: provider.model } : {}),
-            },
-          } : {}),
+          topic: brief.topic.trim(),
+          audience: brief.audience,
+          scenario: selectedScenarioCategory?.name || brief.scenarioId,
+          objective: brief.objective.trim() || undefined,
+          desiredOutcome: brief.desiredOutcome.trim() || undefined,
+          durationMinutes: brief.durationMinutes,
+          tone: brief.tone.trim() || undefined,
+          density: brief.density,
+          includeSpeakerNotes: brief.includeSpeakerNotes,
+          storyArc: selectedScenarioCategory?.recommendedStoryArc.map(
+            ({ id, label, purpose }) => ({ id, label, purpose }),
+          ),
+          pageCount: brief.slideCount,
+          language: brief.language,
+          theme: `${selectedTemplate.name} / ${STYLE_FACETS.find((item) => item.id === brief.styleId)?.name || brief.styleId}`,
+          profileId: brief.profileId,
+          imageStrategy: brief.imageStrategy,
+          sourcePolicy: brief.sourcePolicy,
+          citationPolicy: brief.citationPolicy,
+          qaThreshold: brief.qaThreshold,
+          customInstructions: brief.customInstructions || undefined,
+          reasoning: {
+            effort: provider.reasoningEffort,
+            mode: provider.reasoningMode,
+          },
+          provider: effectiveProvider,
+          ...(provider.baseUrl || provider.model || provider.timeoutMs
+            ? {
+                providerConfig: {
+                  ...(provider.baseUrl ? { baseUrl: provider.baseUrl } : {}),
+                  ...(provider.model ? { model: provider.model } : {}),
+                  timeoutMs: provider.timeoutMs,
+                },
+              }
+            : {}),
         }),
       });
-      const payload = await response.json() as DeckSpec | { deck?: DeckSpec; error?: string };
-      if (!response.ok) throw new Error("error" in payload && payload.error ? payload.error : "生成服务暂时不可用");
-      const rawDeck = "deck" in payload && payload.deck ? payload.deck : payload as DeckSpec;
-      const nextDeck: DeckSpec = rawDeck;
-      setDeck(nextDeck);
+      const payload = (await response.json()) as
+        | (DeckSpec & { pipeline?: GenerationPipelineReport })
+        | { deck?: DeckSpec; error?: string };
+      if (!response.ok)
+        throw new Error(
+          "error" in payload && payload.error
+            ? payload.error
+            : "生成服务暂时不可用",
+        );
+      const deck =
+        "deck" in payload && payload.deck
+          ? payload.deck
+          : (payload as DeckSpec);
+      const pipeline = "pipeline" in payload ? payload.pipeline : undefined;
+      const styledTemplate = applyStyleFacetToTemplate(
+        selectedTemplate,
+        brief.styleId,
+      );
+      const studio = createStudioDocument(deck, styledTemplate);
+      studio.generation = {
+        ...studio.generation,
+        audience: brief.audience,
+        desiredOutcome: brief.desiredOutcome,
+        centralTakeaway: deck.subtitle || brief.objective,
+        language: brief.language === "zh" ? "zh-CN" : "en-US",
+        tone: brief.tone,
+        slideCount: brief.slideCount,
+        contentDensity:
+          brief.density === "airy"
+            ? "low"
+            : brief.density === "dense"
+              ? "high"
+              : "balanced",
+        visualStyle:
+          STYLE_FACETS.find((item) => item.id === brief.styleId)?.name ||
+          brief.styleId,
+        includeSpeakerNotes: brief.includeSpeakerNotes,
+        imageStrategy: brief.imageStrategy,
+        sourcePolicy: brief.sourcePolicy,
+        citationStyle: brief.citationPolicy,
+        qaThreshold: brief.qaThreshold,
+        accessibility: {
+          ...studio.generation.accessibility,
+          requireAltText: brief.requireAltText,
+        },
+        provider: effectiveProvider,
+        model: provider.model || undefined,
+        skills: [
+          ...new Set([
+            ...studio.generation.skills,
+            "direct-presentations",
+            brief.profileId,
+          ]),
+        ],
+        customInstructions: brief.customInstructions || undefined,
+      };
+      studio.storySections = studio.storySections.map((section, index) => ({
+        ...section,
+        name:
+          SCENE_CATEGORIES.find((item) => item.id === brief.scenarioId)
+            ?.recommendedStoryArc[index]?.label || section.name,
+        objective:
+          SCENE_CATEGORIES.find((item) => item.id === brief.scenarioId)
+            ?.recommendedStoryArc[index]?.purpose || section.objective,
+      }));
+      const normalized = normalizeStudioDocument(studio);
+      setStudioDocument(normalized);
+      setWizardOpen(false);
       setView("editor");
-      setToast({ title: "演示稿准备好了", message: `已生成 ${nextDeck.slides.length} 页，可继续编辑或直接导出。`, tone: "success" });
+      setToast({
+        title: pipeline?.warnings.length
+          ? "专业创作项目已建立，仍有边界提示"
+          : "专业创作项目已建立",
+        message: pipeline?.warnings.length
+          ? `${normalized.slides.length} 页已进入对象级工作台；${pipeline.warnings[0]}`
+          : `${normalized.slides.length} 页已进入对象级工作台；可继续编辑每个区块与元素。`,
+        tone: pipeline?.warnings.length ? "warning" : "success",
+      });
     } catch (error) {
-      setToast({ title: "这次生成没有完成", message: error instanceof Error ? error.message : "你的内容已保留，请稍后重试。", tone: "error" });
-    } finally { setGenerating(false); }
+      setToast({
+        title: "这次生成没有完成",
+        message:
+          error instanceof Error
+            ? error.message
+            : "你的创作简报已保留，请稍后重试。",
+        tone: "error",
+      });
+    } finally {
+      setGenerating(false);
+    }
   };
 
   const exportDeck = async () => {
-    if (!deck || !selectedTemplate) return;
+    if (!studioDocument) return;
     setExporting(true);
     try {
-      await generatePptx(deck, selectedTemplate, { fileName: `${deck.title.replace(/[\\/:*?"<>|]/g, "-")}.pptx` });
-      setToast({ title: "PPTX 已导出", message: "所有文字与基础图形均可在 PowerPoint 中继续编辑。", tone: "success" });
+      const { generateStudioPptx } = await import("@/lib/studio-presentation");
+      await generateStudioPptx(studioDocument, {
+        fileName: `${studioDocument.title.replace(/[\\/:*?"<>|]/g, "-")}.pptx`,
+        includeSpeakerNotes:
+          provider.exportNotes && studioDocument.generation.includeSpeakerNotes,
+      });
+      setExportReport(null);
+      setToast({
+        title: "PPTX 已导出",
+        message:
+          provider.exportNotes && studioDocument.generation.includeSpeakerNotes
+          ? "文字、基础形状、表格、图表和备注可在 PowerPoint 中继续编辑。"
+          : "文字、基础形状、表格和图表可继续编辑；已按设置省略讲者备注。",
+        tone: "success",
+      });
     } catch (error) {
-      setToast({ title: "导出失败", message: error instanceof Error ? error.message : "请稍后重试。", tone: "error" });
-    } finally { setExporting(false); }
+      setToast({
+        title: "导出失败",
+        message: error instanceof Error ? error.message : "请稍后重试。",
+        tone: "error",
+      });
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const saveCurrentProject = async () => {
+    if (!studioDocument) return;
+    try {
+      const result = await projectStore.save({
+        id: studioDocument.id,
+        title: studioDocument.title,
+        updatedAt: studioDocument.updatedAt,
+        document: studioDocument,
+        templateId: selectedTemplateId,
+      });
+      setProjects(projectStore.list());
+      setToast({
+        title: result.persistent ? "项目已保存" : "项目已保留在当前会话",
+        message:
+          result.warning ||
+          "完整对象、素材与讲者备注已写入本设备项目库。",
+        tone: result.warning ? "warning" : "success",
+      });
+    } catch (error) {
+      setToast({
+        title: "保存失败",
+        message:
+          error instanceof Error
+            ? error.message
+            : "请先导出 PPTX，避免本次修改丢失。",
+        tone: "error",
+      });
+    }
   };
 
   const downloadTemplate = (template: Template) => {
     const manifest = createPublicTemplateManifest(template);
-    const blob = new Blob([JSON.stringify(manifest, null, 2)], { type: "application/json;charset=utf-8" });
+    const blob = new Blob([JSON.stringify(manifest, null, 2)], {
+      type: "application/json;charset=utf-8",
+    });
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement("a");
     anchor.href = url;
@@ -599,46 +1870,320 @@ export function ChenguangApp() {
     anchor.click();
     anchor.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
-    setToast({ title: "模板已下载", message: "JSON 模板包可直接保存、分享或提交到 GitHub 模板仓库。", tone: "success" });
+    setToast({
+      title: "模板协议包已下载",
+      message: "可保存、分享或提交到公开 GitHub 模板仓库。",
+      tone: "success",
+    });
   };
 
-  const changeView = (next: View) => setView(next);
-  const handleImported = (template: Template | null, warnings: string[]) => {
-    if (!template) {
-      setToast({ title: "模板读取失败", message: warnings.join("；") || "请选择有效的 PPTX 文件。", tone: "error" });
-      return;
-    }
-    const next = [template, ...customTemplates.filter(item => item.id !== template.id)];
+  const savePersonalTemplate = (sourceDocument: StudioDocument) => {
+    const template = studioDocumentToTemplate(sourceDocument);
+    const next = [
+      template,
+      ...customTemplates.filter((item) => item.id !== template.id),
+    ];
     setCustomTemplates(next);
     setSelectedTemplateId(template.id);
-    localStorage.setItem("chenguang-templates", JSON.stringify(next));
-    setImportOpen(false);
-    setToast({ title: "模板提取完成", message: warnings.length ? `已创建个人模板；${warnings[0]}` : "已提取主题色、字体和页面比例。", tone: warnings.length ? "warning" : "success" });
+    const warning = persistPersonalTemplates(next);
+    setToast({
+      title: warning ? "模板仅保留在当前会话" : "个人模板已保存",
+      message:
+        warning ||
+        "设计系统已进入模板市场的“我的”分类，可继续复用或导出投稿包。",
+      tone: warning ? "warning" : "success",
+    });
   };
 
+  const downloadStudioTemplatePackage = (sourceDocument: StudioDocument) => {
+    const manifest = createStudioPublicTemplateManifest(sourceDocument);
+    const blob = new Blob([JSON.stringify(manifest, null, 2)], {
+      type: "application/json;charset=utf-8",
+    });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = `${manifest.id}-1.0.0-manifest.json`;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
+    setToast({
+      title: "GitHub 投稿包已下载",
+      message:
+        "包含主题、品牌、母版、版式和组件扩展；可按开放模板协议提交 Pull Request。",
+      tone: "success",
+    });
+  };
+
+  const handleImported = (template: Template | null, warnings: string[]) => {
+    if (!template) {
+      setToast({
+        title: "模板读取失败",
+        message: warnings.join("；") || "请选择有效的 PPTX 文件。",
+        tone: "error",
+      });
+      return;
+    }
+    const next = [
+      template,
+      ...customTemplates.filter((item) => item.id !== template.id),
+    ];
+    setCustomTemplates(next);
+    setSelectedTemplateId(template.id);
+    const persistenceWarning = persistPersonalTemplates(next);
+    setImportOpen(false);
+    setToast({
+      title: persistenceWarning ? "设计系统已提取，当前仅保留在会话" : "设计系统提取完成",
+      message: persistenceWarning
+        ? persistenceWarning
+        : warnings.length
+        ? `已创建可详细调整的个人模板；${warnings[0]}`
+        : "已提取主题色、字体和页面比例。",
+      tone: persistenceWarning || warnings.length ? "warning" : "success",
+    });
+  };
   const handleGithubImported = (incoming: Template[]) => {
-    const incomingIds = new Set(incoming.map(item => item.id));
-    const next = [...incoming, ...customTemplates.filter(item => !incomingIds.has(item.id))];
+    const incomingIds = new Set(incoming.map((item) => item.id));
+    const next = [
+      ...incoming,
+      ...customTemplates.filter((item) => !incomingIds.has(item.id)),
+    ];
     setCustomTemplates(next);
     setSelectedTemplateId(incoming[0]?.id || selectedTemplateId);
-    localStorage.setItem("chenguang-templates", JSON.stringify(next));
+    const warning = persistPersonalTemplates(next);
+    if (warning) {
+      setToast({
+        title: "GitHub 模板仅保留在当前会话",
+        message: warning,
+        tone: "warning",
+      });
+    }
   };
 
-  if (view === "editor" && deck && selectedTemplate) {
-    return <><Editor deck={deck} setDeck={setDeck} template={selectedTemplate} onBack={() => setView("home")} onExport={exportDeck} exporting={exporting} onNotify={setToast} />{toast ? <ToastView toast={toast} onClose={() => setToast(null)} /> : null}</>;
-  }
+  if (view === "template-designer" && studioDocument)
+    return (
+      <>
+        <TemplateDesigner
+          document={studioDocument}
+          onClose={() => setView("editor")}
+          onSave={(next, message) => {
+            setStudioDocument(next);
+            setToast({
+              title: message,
+              message: "主题、母版、版式、组件与品牌设置已写入项目。",
+              tone: "success",
+            });
+          }}
+          onSavePersonalTemplate={savePersonalTemplate}
+          onDownloadPackage={downloadStudioTemplatePackage}
+        />
+        {toast ? (
+          <ToastView toast={toast} onClose={() => setToast(null)} />
+        ) : null}
+      </>
+    );
+  if (view === "editor" && studioDocument && selectedTemplate)
+    return (
+      <>
+        <StudioEditor
+          document={studioDocument}
+          template={selectedTemplate}
+          provider={
+            provider.privacyMode === "strict"
+              ? {
+                  ...provider,
+                  provider: "local",
+                  apiKey: "",
+                  baseUrl: "",
+                  model: "",
+                }
+              : provider
+          }
+          exporting={exporting}
+          autoSaveEnabled={provider.autoSave}
+          onChange={setStudioDocument}
+          onSave={() => void saveCurrentProject()}
+          onBack={() => setView("library")}
+          onExport={(report) => setExportReport(report)}
+          onOpenTemplateDesigner={() => setView("template-designer")}
+          onNotify={setToast}
+        />
+        {exportReport ? (
+          <ExportDialog
+            report={exportReport}
+            exporting={exporting}
+            blockOnErrors={provider.blockExportOnQa}
+            includeSpeakerNotes={
+              provider.exportNotes && studioDocument.generation.includeSpeakerNotes
+            }
+            onClose={() => setExportReport(null)}
+            onExport={exportDeck}
+          />
+        ) : null}
+        {toast ? (
+          <ToastView toast={toast} onClose={() => setToast(null)} />
+        ) : null}
+      </>
+    );
 
   return (
     <div className="app-shell">
-      <Header view={view} onView={changeView} onSettings={() => setView("settings")} />
-      {view === "home" ? <HomeView topic={topic} setTopic={setTopic} onGenerate={generate} onTemplates={() => setView("templates")} onImport={() => setImportOpen(true)} generating={generating} importedName={customTemplates[0]?.name} /> : null}
-      {view === "templates" ? <TemplateMarket templates={templates} selectedId={selectedTemplateId} onSelect={setSelectedTemplateId} onDownload={downloadTemplate} onUse={id => { setSelectedTemplateId(id); setView("home"); setToast({ title: "模板已选择", message: "输入主题后即可用这套模板生成。", tone: "success" }); }} onImportClick={() => setImportOpen(true)} onGithub={() => setGithubOpen(true)} /> : null}
-      {view === "library" ? <Library projects={projects} onOpen={item => { setDeck(item); setView("editor"); }} onCreate={() => setView("home")} /> : null}
-      {view === "settings" ? <SettingsView settings={provider} onChange={setProvider} onSave={() => { localStorage.setItem("chenguang-provider", JSON.stringify({ ...provider, apiKey: "" })); setToast({ title: provider.provider === "local" ? "本地模式已启用" : "配置已保存", message: provider.provider === "local" ? "现在无需密钥即可开始。" : "密钥只保留在本次页面会话中。", tone: "success" }); }} /> : null}
-      <footer className="site-footer"><Logo /><span>AI 驱动的开放式演示创作工作台</span><div><a href="https://github.com" target="_blank" rel="noreferrer"><Github size={15} />GitHub 模板协议</a><button onClick={() => setView("settings")}>AI 设置</button></div></footer>
-      {importOpen ? <ImportDialog onClose={() => setImportOpen(false)} onImported={handleImported} /> : null}
-      {githubOpen ? <GithubDialog onClose={() => setGithubOpen(false)} onImported={handleGithubImported} onNotify={setToast} /> : null}
-      {toast ? <ToastView toast={toast} onClose={() => setToast(null)} /> : null}
+      <Header
+        view={view}
+        onView={setView}
+        onSettings={() => setView("settings")}
+      />
+      {view === "home" ? (
+        <HomeView
+          topic={topic}
+          setTopic={setTopic}
+          selectedScenario={selectedScenario}
+          setSelectedScenario={setSelectedScenario}
+          onCreate={() => {
+            if (!topic.trim()) setTopic("关键决策提案");
+            setWizardOpen(true);
+          }}
+          onTemplates={() => setView("templates")}
+          onImport={() => setImportOpen(true)}
+          importedName={customTemplates[0]?.name}
+        />
+      ) : null}
+      {view === "templates" ? (
+        <TemplateMarket
+          templates={templates}
+          selectedId={selectedTemplateId}
+          onSelect={setSelectedTemplateId}
+          onDownload={downloadTemplate}
+          onUse={(id) => {
+            setSelectedTemplateId(id);
+            setView("home");
+            setWizardOpen(true);
+          }}
+          onImportClick={() => setImportOpen(true)}
+          onGithub={() => setGithubOpen(true)}
+        />
+      ) : null}
+      {view === "library" ? (
+        <Library
+          projects={projects}
+          onOpen={(project) => {
+            void projectStore
+              .get(project.id)
+              .then((saved) => {
+                if (!saved) throw new Error("设备项目记录不存在或已被清理。");
+                setStudioDocument(normalizeStudioDocument(saved.document));
+                setSelectedTemplateId(saved.templateId);
+                setView("editor");
+              })
+              .catch((error) => {
+                setToast({
+                  title: "项目无法打开",
+                  message:
+                    error instanceof Error
+                      ? error.message
+                      : "本地项目结构已损坏。",
+                  tone: "error",
+                });
+              });
+          }}
+          onDelete={(project) => {
+            if (
+              !window.confirm(`确定删除「${project.title}」？此操作无法撤销。`)
+            )
+              return;
+            void projectStore
+              .delete(project.id)
+              .then((result) => {
+                setProjects(projectStore.list());
+                if (studioDocument?.id === project.id) setStudioDocument(null);
+                setToast({
+                  title: result.persistent ? "项目已删除" : "已从当前会话移除",
+                  message:
+                    result.warning ||
+                    `「${project.title}」已从设备项目库删除。`,
+                  tone: result.warning ? "warning" : "success",
+                });
+              })
+              .catch((error) => {
+                setToast({
+                  title: "项目删除失败",
+                  message:
+                    error instanceof Error ? error.message : "请稍后重试。",
+                  tone: "error",
+                });
+              });
+          }}
+          onCreate={() => {
+            setView("home");
+            setWizardOpen(true);
+          }}
+        />
+      ) : null}
+      {view === "settings" ? (
+        <SettingsView
+          settings={provider}
+          onChange={setProvider}
+          onSave={() => {
+            localStorage.setItem(
+              "chenguang-provider-v2",
+              JSON.stringify({ ...provider, apiKey: "" }),
+            );
+            setToast({
+              title: "设置已保存",
+              message:
+                provider.privacyMode === "strict"
+                  ? "严格隐私模式已启用，只使用本地 AI。"
+                  : "密钥只保留在当前页面会话中。",
+              tone: "success",
+            });
+          }}
+        />
+      ) : null}
+      <footer className="site-footer">
+        <Logo />
+        <span>AI 原生、对象级可控的专业演示工作台</span>
+        <div>
+          <a
+            href="/templates/README"
+            onClick={(event) => {
+              event.preventDefault();
+              setView("templates");
+            }}
+          >
+            <Github size={15} />
+            开放模板协议
+          </a>
+          <button onClick={() => setView("settings")}>专业设置</button>
+        </div>
+      </footer>
+      {wizardOpen && selectedTemplate ? (
+        <CreationWizard
+          initialTopic={topic}
+          initialScenarioId={selectedScenario}
+          initialLanguage={provider.defaultLanguage}
+          templateName={selectedTemplate.name}
+          onClose={() => setWizardOpen(false)}
+          onCreate={generate}
+          generating={generating}
+        />
+      ) : null}
+      {importOpen ? (
+        <ImportDialog
+          onClose={() => setImportOpen(false)}
+          onImported={handleImported}
+        />
+      ) : null}
+      {githubOpen ? (
+        <GithubDialog
+          onClose={() => setGithubOpen(false)}
+          onImported={handleGithubImported}
+          onNotify={setToast}
+        />
+      ) : null}
+      {toast ? (
+        <ToastView toast={toast} onClose={() => setToast(null)} />
+      ) : null}
     </div>
   );
 }

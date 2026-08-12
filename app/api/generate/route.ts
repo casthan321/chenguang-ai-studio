@@ -8,7 +8,13 @@ import {
   type GenerateRequest,
   type ProviderType,
 } from "@/lib/ai-schema";
-import { createLocalDeckSpec } from "@/lib/outline";
+import {
+  attachPipelineReport,
+  generationPipelineInstructions,
+  runLocalGenerationPipeline,
+  runRemoteGenerationPipeline,
+  type GenerationPipelineOptions,
+} from "@/lib/generation-pipeline";
 import {
   assertSafeOutboundUrl,
   OutboundUrlError,
@@ -66,7 +72,11 @@ function providerDetails(input: GenerateRequest): {
   const { type, ...inlineSettings } = input.provider;
   return {
     type,
-    settings: { ...rootSettings, ...(input.providerConfig ?? {}), ...inlineSettings },
+    settings: {
+      ...rootSettings,
+      ...(input.providerConfig ?? {}),
+      ...inlineSettings,
+    },
   };
 }
 
@@ -93,7 +103,9 @@ function headerSetting(request: Request, name: string): string | undefined {
 
 function validateBaseUrl(raw: string, provider: ProviderType): URL {
   try {
-    return parseOutboundBaseUrl(raw, { allowLoopback: provider === "codex-bridge" });
+    return parseOutboundBaseUrl(raw, {
+      allowLoopback: provider === "codex-bridge",
+    });
   } catch (error) {
     if (!(error instanceof OutboundUrlError)) throw error;
     const message =
@@ -123,7 +135,10 @@ function defaultBaseUrl(provider: ProviderType): string {
   }
 }
 
-function endpointUrl(base: URL, endpoint: "responses" | "chat/completions"): string {
+function endpointUrl(
+  base: URL,
+  endpoint: "responses" | "chat/completions",
+): string {
   const suffix = `/${endpoint}`;
   const path = base.pathname.replace(/\/+$/, "");
   if (path.endsWith(suffix)) return base.toString();
@@ -137,7 +152,8 @@ function normalizeProviderBaseUrl(base: URL, provider: ProviderType): URL {
   const rootPath = copy.pathname === "/" || copy.pathname === "";
   if (
     rootPath &&
-    ((provider === "openai" && copy.hostname.toLowerCase() === "api.openai.com") ||
+    ((provider === "openai" &&
+      copy.hostname.toLowerCase() === "api.openai.com") ||
       provider === "codex-bridge")
   ) {
     copy.pathname = "/v1";
@@ -158,23 +174,42 @@ function systemPrompt(pageCount: number, language: "zh" | "en"): string {
     `Return JSON only. The slides array must contain exactly ${pageCount} slides.`,
     "The first slide must be type cover and the last slide must be type closing. Use section sparingly.",
     "Use concise, specific headlines and 2-5 useful content points per normal slide. Cover may have an empty content array.",
+    "Keep the deck title focused on the topic. Never append scenario, objective, outcome, duration, tone, density, or custom-instruction labels to the title.",
     "Build a narrative from context and insight through strategy, evidence, action, and conclusion.",
     "Do not invent precise statistics, citations, customer names, or claims not supplied by the user.",
     "visualHint describes a purposeful composition or chart, not generic decoration. Speaker notes add delivery value instead of repeating bullets.",
     "Every id must be unique. Optional fields may be omitted or set to null. JSON schema:",
     JSON.stringify(deckSpecJsonSchema),
-    "Example JSON shape: {\"title\":\"...\",\"subtitle\":null,\"audience\":\"...\",\"language\":\"zh\",\"theme\":\"...\",\"slides\":[{\"id\":\"slide-01\",\"type\":\"cover\",\"title\":\"...\",\"subtitle\":\"...\",\"content\":[],\"notes\":\"...\",\"visualHint\":\"...\",\"metric\":null}]}.",
+    'Example JSON shape: {"title":"...","subtitle":null,"audience":"...","language":"zh","theme":"...","slides":[{"id":"slide-01","type":"cover","title":"...","subtitle":"...","content":[],"notes":"...","visualHint":"...","metric":null}]}.',
   ].join("\n");
 }
 
-function userPrompt(input: GenerateRequest, language: "zh" | "en"): string {
+export function createGenerationUserPrompt(
+  input: GenerateRequest,
+  language: "zh" | "en",
+): string {
   return JSON.stringify({
     task: "Create the presentation described by these fields",
     topic: input.topic,
     audience: input.audience,
+    scenario: input.scenario ?? null,
+    objective: input.objective ?? null,
+    desiredOutcome: input.desiredOutcome ?? null,
+    durationMinutes: input.durationMinutes ?? null,
+    tone: input.tone ?? null,
+    density: input.density ?? null,
+    includeSpeakerNotes: input.includeSpeakerNotes ?? null,
+    storyArc: input.storyArc ?? null,
     pageCount: input.pageCount,
     language,
     theme: input.theme ?? null,
+    profileId: input.profileId ?? null,
+    imageStrategy: input.imageStrategy ?? null,
+    sourcePolicy: input.sourcePolicy ?? null,
+    citationPolicy: input.citationPolicy ?? null,
+    qaThreshold: input.qaThreshold ?? null,
+    customInstructions: input.customInstructions ?? null,
+    reasoning: input.reasoning ?? null,
   });
 }
 
@@ -191,13 +226,23 @@ async function fetchWithTimeout(
     controller.abort();
   }, timeoutMs);
   const cancelForIncomingRequest = () => controller.abort();
-  incomingSignal.addEventListener("abort", cancelForIncomingRequest, { once: true });
+  incomingSignal.addEventListener("abort", cancelForIncomingRequest, {
+    once: true,
+  });
 
   try {
     // Never forward provider credentials through a redirect to an unvalidated host.
-    return await fetch(url, { ...init, redirect: "error", signal: controller.signal });
+    return await fetch(url, {
+      ...init,
+      redirect: "error",
+      signal: controller.signal,
+    });
   } catch (error) {
-    if (timedOut) throw new RouteError(`AI 服务在 ${Math.ceil(timeoutMs / 1_000)} 秒内未响应。`, 504);
+    if (timedOut)
+      throw new RouteError(
+        `AI 服务在 ${Math.ceil(timeoutMs / 1_000)} 秒内未响应。`,
+        504,
+      );
     if (incomingSignal.aborted) throw new RouteError("请求已取消。", 499);
     throw error;
   } finally {
@@ -217,7 +262,10 @@ async function readJsonResponse(response: Response): Promise<unknown> {
     throw new RouteError("AI 返回内容过大，无法安全处理。", 502);
   }
   if (!response.ok) {
-    throw new RouteError(`AI 服务调用失败（HTTP ${response.status}）。请检查密钥、模型和服务地址。`, 502);
+    throw new RouteError(
+      `AI 服务调用失败（HTTP ${response.status}）。请检查密钥、模型和服务地址。`,
+      502,
+    );
   }
 
   try {
@@ -251,7 +299,11 @@ function chatCompletionContent(payload: unknown): unknown {
   if ("slides" in payload && "title" in payload) return payload;
 
   const choices = (payload as { choices?: unknown }).choices;
-  if (!Array.isArray(choices) || !choices[0] || typeof choices[0] !== "object") {
+  if (
+    !Array.isArray(choices) ||
+    !choices[0] ||
+    typeof choices[0] !== "object"
+  ) {
     throw new RouteError("AI 服务响应中缺少生成内容。", 502);
   }
   const message = (choices[0] as { message?: unknown }).message;
@@ -264,7 +316,9 @@ function chatCompletionContent(payload: unknown): unknown {
   if (Array.isArray(content)) {
     const text = content
       .map((part) =>
-        part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string"
+        part &&
+        typeof part === "object" &&
+        typeof (part as { text?: unknown }).text === "string"
           ? (part as { text: string }).text
           : "",
       )
@@ -282,7 +336,8 @@ function responsesContent(payload: unknown): unknown {
   if (typeof direct === "string") return parseGeneratedJson(direct);
 
   const output = (payload as { output?: unknown }).output;
-  if (!Array.isArray(output)) throw new RouteError("OpenAI 响应中缺少生成内容。", 502);
+  if (!Array.isArray(output))
+    throw new RouteError("OpenAI 响应中缺少生成内容。", 502);
 
   const text = output
     .flatMap((item) => {
@@ -303,18 +358,29 @@ function responsesContent(payload: unknown): unknown {
 }
 
 function validateDeck(value: unknown, pageCount: number): DeckSpec {
-  const parsed = DeckSpecSchema.safeParse(normalizeDeckSpecForValidation(value));
+  const parsed = DeckSpecSchema.safeParse(
+    normalizeDeckSpecForValidation(value),
+  );
   if (!parsed.success) {
-    throw new RouteError("AI 返回的演示文稿结构不完整或字段无效，请重试。", 502);
+    throw new RouteError(
+      "AI 返回的演示文稿结构不完整或字段无效，请重试。",
+      502,
+    );
   }
   if (parsed.data.slides.length !== pageCount) {
-    throw new RouteError(`AI 返回了 ${parsed.data.slides.length} 页，但请求需要 ${pageCount} 页，请重试。`, 502);
+    throw new RouteError(
+      `AI 返回了 ${parsed.data.slides.length} 页，但请求需要 ${pageCount} 页，请重试。`,
+      502,
+    );
   }
   const ids = new Set(parsed.data.slides.map((slide) => slide.id));
   if (ids.size !== parsed.data.slides.length) {
     throw new RouteError("AI 返回了重复的页面 ID，请重试。", 502);
   }
-  if (parsed.data.slides[0]?.type !== "cover" || parsed.data.slides.at(-1)?.type !== "closing") {
+  if (
+    parsed.data.slides[0]?.type !== "cover" ||
+    parsed.data.slides.at(-1)?.type !== "closing"
+  ) {
     throw new RouteError("AI 返回的首页或结束页类型无效，请重试。", 502);
   }
   return parsed.data;
@@ -328,6 +394,18 @@ async function generateWithOpenAI(
   baseUrl: URL,
   language: "zh" | "en",
 ): Promise<DeckSpec> {
+  const requestedReasoning =
+    typeof input.reasoning === "string"
+      ? { effort: input.reasoning }
+      : input.reasoning;
+  const reasoning = requestedReasoning
+    ? {
+        effort: requestedReasoning.effort,
+        ...("mode" in requestedReasoning && requestedReasoning.mode === "pro"
+          ? { mode: "pro" as const }
+          : {}),
+      }
+    : undefined;
   const response = await fetchWithTimeout(
     endpointUrl(baseUrl, "responses"),
     {
@@ -340,8 +418,11 @@ async function generateWithOpenAI(
         model: settings.model ?? "gpt-5.6-terra",
         store: false,
         input: [
-          { role: "system", content: systemPrompt(input.pageCount, language) },
-          { role: "user", content: userPrompt(input, language) },
+          {
+            role: "system",
+            content: `${systemPrompt(input.pageCount, language)}\n\nGeneration pipeline policy:\n${generationPipelineInstructions(input)}`,
+          },
+          { role: "user", content: createGenerationUserPrompt(input, language) },
         ],
         text: {
           format: {
@@ -351,13 +432,17 @@ async function generateWithOpenAI(
             schema: deckSpecJsonSchema,
           },
         },
+        ...(reasoning ? { reasoning } : {}),
         max_output_tokens: 8_000,
       }),
     },
     settings.timeoutMs ?? DEFAULT_TIMEOUT_MS,
     request.signal,
   );
-  return validateDeck(responsesContent(await readJsonResponse(response)), input.pageCount);
+  return validateDeck(
+    responsesContent(await readJsonResponse(response)),
+    input.pageCount,
+  );
 }
 
 async function generateWithChatCompletions(
@@ -386,8 +471,11 @@ async function generateWithChatCompletions(
       body: JSON.stringify({
         model: settings.model ?? defaultModel,
         messages: [
-          { role: "system", content: systemPrompt(input.pageCount, language) },
-          { role: "user", content: userPrompt(input, language) },
+          {
+            role: "system",
+            content: `${systemPrompt(input.pageCount, language)}\n\nGeneration pipeline policy:\n${generationPipelineInstructions(input)}`,
+          },
+          { role: "user", content: createGenerationUserPrompt(input, language) },
         ],
         response_format: { type: "json_object" },
         max_tokens: 8_000,
@@ -397,15 +485,28 @@ async function generateWithChatCompletions(
     settings.timeoutMs ?? DEFAULT_TIMEOUT_MS,
     request.signal,
   );
-  return validateDeck(chatCompletionContent(await readJsonResponse(response)), input.pageCount);
+  return validateDeck(
+    chatCompletionContent(await readJsonResponse(response)),
+    input.pageCount,
+  );
 }
 
-function localResponse(input: GenerateRequest): Response {
+function localResponse(
+  input: GenerateRequest,
+  options: GenerationPipelineOptions = {},
+): Response {
   const language = normalizeLanguage(input.language);
   const audience =
-    input.audience === "通用受众" && language === "en" ? "a general audience" : input.audience;
-  const deck = createLocalDeckSpec({ ...input, audience, language });
-  return Response.json(deck, { headers: { "x-deck-provider": "local" } });
+    input.audience === "通用受众" && language === "en"
+      ? "a general audience"
+      : input.audience;
+  const result = runLocalGenerationPipeline(
+    { ...input, audience, language },
+    options,
+  );
+  return Response.json(attachPipelineReport(result), {
+    headers: { "x-deck-provider": "local" },
+  });
 }
 
 export async function POST(request: Request) {
@@ -416,7 +517,8 @@ export async function POST(request: Request) {
     }
 
     const raw = await request.text();
-    if (raw.length > MAX_REQUEST_BYTES) throw new RouteError("请求体过大。", 413);
+    if (raw.length > MAX_REQUEST_BYTES)
+      throw new RouteError("请求体过大。", 413);
 
     let body: unknown;
     try {
@@ -426,7 +528,8 @@ export async function POST(request: Request) {
     }
 
     const parsed = generateRequestSchema.safeParse(body);
-    if (!parsed.success) throw new RouteError(chineseZodError(parsed.error), 400);
+    if (!parsed.success)
+      throw new RouteError(chineseZodError(parsed.error), 400);
     const input = parsed.data;
     const { type: provider, settings: bodySettings } = providerDetails(input);
     if (provider === "local") return localResponse(input);
@@ -437,7 +540,13 @@ export async function POST(request: Request) {
       model: headerSetting(request, "x-ai-model") ?? bodySettings.model,
     };
     const apiKey = readApiKey(request, settings.apiKey);
-    if (!apiKey) return localResponse(input);
+    if (!apiKey) {
+      return localResponse(input, {
+        requestedProvider: provider,
+        fallbackReason:
+          "Remote provider credentials were unavailable, so the request used the deterministic local pipeline.",
+      });
+    }
 
     const baseUrl = normalizeProviderBaseUrl(
       validateBaseUrl(settings.baseUrl ?? defaultBaseUrl(provider), provider),
@@ -458,10 +567,17 @@ export async function POST(request: Request) {
       throw error;
     }
     const language = normalizeLanguage(input.language);
-    const deck =
+    const result = await runRemoteGenerationPipeline(input, provider, () =>
       provider === "openai"
-        ? await generateWithOpenAI(request, input, apiKey, settings, baseUrl, language)
-        : await generateWithChatCompletions(
+        ? generateWithOpenAI(
+            request,
+            input,
+            apiKey,
+            settings,
+            baseUrl,
+            language,
+          )
+        : generateWithChatCompletions(
             request,
             input,
             apiKey,
@@ -469,13 +585,19 @@ export async function POST(request: Request) {
             baseUrl,
             provider,
             language,
-          );
+          ),
+    );
 
-    return Response.json(deck, { headers: { "x-deck-provider": provider } });
+    return Response.json(attachPipelineReport(result), {
+      headers: { "x-deck-provider": provider },
+    });
   } catch (error) {
     if (error instanceof RouteError) {
       return Response.json({ error: error.message }, { status: error.status });
     }
-    return Response.json({ error: "生成演示文稿时发生错误，请稍后重试。" }, { status: 500 });
+    return Response.json(
+      { error: "生成演示文稿时发生错误，请稍后重试。" },
+      { status: 500 },
+    );
   }
 }
