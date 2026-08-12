@@ -295,18 +295,63 @@ export function createLayerStepOperations(
   if (direction === "front") next = ordered.length - 1;
   if (direction === "back") next = 0;
   if (next === current) return [];
-  const [moved] = ordered.splice(current, 1);
-  ordered.splice(next, 0, moved);
-  return ordered.map((element, index) =>
+  let nextZ: number;
+  if (direction === "front") {
+    nextZ = Math.max(...ordered.map((element) => element.zIndex)) + 10;
+  } else if (direction === "back") {
+    nextZ = Math.min(...ordered.map((element) => element.zIndex)) - 10;
+  } else if (direction === "forward") {
+    const crossed = ordered[current + 1];
+    const after = ordered[current + 2];
+    nextZ = after
+      ? crossed.zIndex + Math.max(0.001, (after.zIndex - crossed.zIndex) / 2)
+      : crossed.zIndex + 10;
+  } else {
+    const crossed = ordered[current - 1];
+    const before = ordered[current - 2];
+    nextZ = before
+      ? before.zIndex + Math.max(0.001, (crossed.zIndex - before.zIndex) / 2)
+      : crossed.zIndex - 10;
+  }
+  return [
     updateElement(
-      element.id,
+      location.element.id,
       ["zIndex"],
-      (index + 1) * 10,
+      nextZ,
       "调整图层顺序",
       idFactory,
-      index,
+      0,
     ),
-  );
+  ];
+}
+
+/**
+ * Creates the single atomic operation used by both the page inspector and AI
+ * layout proposals. The core materializes region mapping and master changes
+ * when this operation is applied, so callers cannot accidentally change only
+ * the layout label while leaving the slide untouched.
+ */
+export function createApplySlideLayoutOperations(
+  document: StudioDocument,
+  slideId: string,
+  layoutId: string,
+  idFactory: StudioIdFactory,
+): StudioOperation[] {
+  if (!document.slides.some((slide) => slide.id === slideId))
+    throw new Error(`Slide ${slideId} does not exist.`);
+  if (!document.theme.layouts.some((layout) => layout.id === layoutId))
+    throw new Error(`Layout ${layoutId} does not exist.`);
+  return [
+    {
+      id: idFactory("apply-layout", 0),
+      type: "update",
+      actor: "user",
+      label: "应用页面版式",
+      target: { kind: "slide", id: slideId },
+      path: ["layoutId"],
+      value: layoutId,
+    },
+  ];
 }
 
 export interface StudioClipboardPayload {
@@ -323,6 +368,10 @@ export function createStudioClipboardPayload(
     schema: "chenguang/studio-elements@1",
     elements: everySlideElement(document)
       .filter((element) => wanted.has(element.id))
+      .sort(
+        (left, right) =>
+          left.zIndex - right.zIndex || left.id.localeCompare(right.id),
+      )
       .map(clone),
   };
 }

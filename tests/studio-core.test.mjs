@@ -88,6 +88,18 @@ test("DeckSpec upgrades to a layered Studio document and round-trips rich legacy
   assert.deepEqual(legacy.slides[3].columns, deck.slides[3].columns);
 });
 
+test("independent creations never overwrite an earlier project with the same brief", async () => {
+  const studio = await importTypeScriptModule("../lib/studio-core.ts");
+  const first = studio.createStudioDocument(deck, template);
+  const second = studio.createStudioDocument(deck, template);
+  assert.notEqual(first.id, second.id);
+  assert.deepEqual(
+    first.slides.map((slide) => slide.id),
+    second.slides.map((slide) => slide.id),
+    "child IDs remain stable for template bindings and AI diffs",
+  );
+});
+
 test("Studio operations are immutable, object-level, serializable and undoable", async () => {
   const studio = await importTypeScriptModule("../lib/studio-core.ts");
   const original = studio.createStudioDocument(deck, template);
@@ -204,6 +216,50 @@ test("insert, move, reorder and remove preserve the hierarchy and flat canvas pr
   assert.equal(document.slides[0].id, "slide-copy");
   document = studio.applyStudioOperations(document, [{ id: "remove-slide", type: "remove", target: { kind: "slide", id: "slide-copy" } }]).document;
   assert.equal(document.slides.some((candidate) => candidate.id === "slide-copy"), false);
+});
+
+test("the core preserves a recoverable editing container on every slide", async () => {
+  const studio = await importTypeScriptModule("../lib/studio-core.ts");
+  const document = studio.createStudioDocument(deck, template);
+  const slide = document.slides[0];
+  const onlySection = slide.sections[0];
+  assert.equal(slide.sections.length, 1);
+  assert.throws(
+    () =>
+      studio.applyStudioOperations(document, [
+        {
+          id: "remove-last-section",
+          type: "remove",
+          target: { kind: "section", id: onlySection.id },
+        },
+      ]),
+    (error) => error instanceof studio.StudioModelError && error.code === "LAST_SECTION",
+  );
+
+  let narrowed = document;
+  const sourceSection = slide.sections[0];
+  for (const block of sourceSection.blocks.slice(1)) {
+    narrowed = studio.applyStudioOperations(narrowed, [
+      {
+        id: `remove-extra-${block.id}`,
+        type: "remove",
+        target: { kind: "block", id: block.id },
+      },
+    ]).document;
+  }
+  const sectionWithOneBlock = narrowed.slides[0].sections[0];
+  assert.equal(sectionWithOneBlock.blocks.length, 1);
+  assert.throws(
+    () =>
+      studio.applyStudioOperations(narrowed, [
+        {
+          id: "remove-last-block",
+          type: "remove",
+          target: { kind: "block", id: sectionWithOneBlock.blocks[0].id },
+        },
+      ]),
+    (error) => error instanceof studio.StudioModelError && error.code === "LAST_BLOCK",
+  );
 });
 
 test("operation paths and normalized JSON resist prototype pollution", async () => {
@@ -341,6 +397,209 @@ test("locked targets and locked ancestors reject destructive object operations b
   assert.equal(
     unlockedBlock.slides[1].sections[0].blocks.find((block) => block.id === body.id).locked,
     false,
+  );
+});
+
+test("switching a shape to a line creates a visible native stroke and QA catches unsafe legacy lines", async () => {
+  const studio = await importTypeScriptModule("../lib/studio-core.ts");
+  let document = studio.createStudioDocument(deck, template);
+  const block = document.slides[1].sections[0].blocks.find(
+    (candidate) => candidate.kind === "content",
+  );
+  document = studio.applyStudioOperations(document, [
+    {
+      id: "insert-shape-for-line",
+      type: "insert",
+      parent: { kind: "block", id: block.id },
+      value: {
+        id: "shape-for-line",
+        name: "Shape for line",
+        type: "shape",
+        shape: "rounded-rectangle",
+        frame: { x: 1, y: 5.5, width: 3, height: 0.5 },
+        rotation: 0,
+        zIndex: 100,
+        locked: false,
+        visible: true,
+        opacity: 1,
+        style: { fill: { type: "solid", color: "4455EE" } },
+      },
+    },
+    {
+      id: "shape-to-line",
+      type: "update",
+      target: { kind: "element", id: "shape-for-line" },
+      path: ["shape"],
+      value: "line",
+    },
+  ]).document;
+  const line = document.slides[1].elements.find(
+    (candidate) => candidate.id === "shape-for-line",
+  );
+  assert.equal(line.shape, "line");
+  assert.equal(line.style.fill.type, "none");
+  assert.ok(line.style.stroke.width > 0);
+  assert.equal(
+    studio
+      .runStudioQa(document)
+      .issues.some(
+        (issue) =>
+          issue.code === "INVISIBLE_LINE" && issue.elementId === line.id,
+      ),
+    false,
+  );
+
+  line.style.stroke.width = 0;
+  const unsafeReport = studio.runStudioQa(document);
+  assert.ok(
+    unsafeReport.issues.some(
+      (issue) =>
+        issue.code === "INVISIBLE_LINE" && issue.elementId === line.id,
+    ),
+  );
+});
+
+test("QA reports rotated bounds, gradient approximation and honest complex-data preview limits", async () => {
+  const studio = await importTypeScriptModule("../lib/studio-core.ts");
+  const document = studio.createStudioDocument(deck, template);
+  const slide = document.slides[1];
+  const title = slide.elements.find(
+    (element) => element.type === "text" && element.role === "slide-title",
+  );
+  title.rotation = 45;
+  title.frame = { x: 0.02, y: 0.02, width: 4, height: 1 };
+  title.style.fill = {
+    type: "gradient",
+    gradient: {
+      angle: 90,
+      stops: [
+        { offset: 0, color: "FF0000" },
+        { offset: 1, color: "0000FF" },
+      ],
+    },
+  };
+  const block = slide.sections[0].blocks.find(
+    (candidate) => candidate.kind === "content",
+  );
+  const chart = {
+    id: "dense-preview-chart",
+    name: "Dense chart",
+    type: "chart",
+    frame: { x: 1, y: 3, width: 6, height: 2.5 },
+    rotation: 12,
+    zIndex: 500,
+    locked: false,
+    visible: true,
+    opacity: 1,
+    chartType: "column",
+    categories: Array.from({ length: 31 }, (_, index) => `C${index + 1}`),
+    series: Array.from({ length: 7 }, (_, seriesIndex) => ({
+      name: `S${seriesIndex + 1}`,
+      values: Array.from({ length: 31 }, (_, index) => index + seriesIndex),
+    })),
+    showLegend: true,
+    style: { fill: { type: "solid", color: "F5F6FF" } },
+  };
+  block.elements.push(chart);
+  block.elements.push({
+    id: "styled-rotated-table",
+    name: "Styled rotated table",
+    type: "table",
+    frame: { x: 7.5, y: 3, width: 4.5, height: 2.5 },
+    rotation: 8,
+    zIndex: 501,
+    locked: false,
+    visible: true,
+    opacity: 1,
+    columns: [{ key: "value", label: "Value", width: 2 }],
+    rows: [
+      {
+        value: {
+          value: "42",
+          style: {
+            bold: true,
+            fill: "FFF4CC",
+            lineHeight: 1.5,
+            overflow: "ellipsis",
+          },
+        },
+      },
+    ],
+    headerVisible: true,
+  });
+  const normalized = studio.normalizeStudioDocument(document);
+  const normalizedTable = normalized.slides[1].elements.find(
+    (element) => element.id === "styled-rotated-table",
+  );
+  assert.equal(normalizedTable.rows[0].value.style.bold, true);
+  assert.equal(normalizedTable.rows[0].value.style.fill, "FFF4CC");
+  assert.equal(normalizedTable.rows[0].value.style.lineHeight, 1.5);
+  const report = studio.runStudioQa(document);
+  assert.ok(report.issues.some((issue) => issue.code === "ROTATED_BOUNDS_RISK"));
+  assert.ok(
+    report.issues.some(
+      (issue) => issue.code === "GRADIENT_EXPORT_APPROXIMATION",
+    ),
+  );
+  assert.ok(
+    report.issues.some((issue) => issue.code === "CHART_PREVIEW_LIMITATION"),
+  );
+  assert.ok(
+    report.issues.some(
+      (issue) => issue.code === "ROTATION_EXPORT_LIMITATION",
+    ),
+  );
+  assert.ok(
+    report.issues.some((issue) => issue.code === "CHART_EXPORT_LIMITATION"),
+  );
+  assert.ok(
+    report.issues.some((issue) => issue.code === "TABLE_PREVIEW_LIMITATION"),
+  );
+  assert.ok(
+    report.issues.some((issue) => issue.code === "TABLE_EXPORT_LIMITATION"),
+  );
+});
+
+test("hyperlinks accept safe destinations, strip unsafe URLs and flag missing slides", async () => {
+  const studio = await importTypeScriptModule("../lib/studio-core.ts");
+  let document = studio.createStudioDocument(deck, template);
+  const title = document.slides[1].elements.find(
+    (element) => element.type === "text" && element.role === "slide-title",
+  );
+  document = studio.applyStudioOperations(document, [
+    {
+      id: "unsafe-hyperlink",
+      type: "update",
+      target: { kind: "element", id: title.id },
+      path: ["hyperlink"],
+      value: { url: "javascript:alert(1)" },
+    },
+  ]).document;
+  let outputTitle = document.slides[1].elements.find(
+    (element) => element.id === title.id,
+  );
+  assert.equal(outputTitle.hyperlink, undefined);
+
+  document = studio.applyStudioOperations(document, [
+    {
+      id: "missing-slide-hyperlink",
+      type: "update",
+      target: { kind: "element", id: title.id },
+      path: ["hyperlink"],
+      value: { slideId: "missing-slide", tooltip: "Missing" },
+    },
+  ]).document;
+  outputTitle = document.slides[1].elements.find(
+    (element) => element.id === title.id,
+  );
+  assert.equal(outputTitle.hyperlink.slideId, "missing-slide");
+  assert.ok(
+    studio
+      .runStudioQa(document)
+      .issues.some(
+        (issue) =>
+          issue.code === "INVALID_HYPERLINK" && issue.elementId === title.id,
+      ),
   );
 });
 

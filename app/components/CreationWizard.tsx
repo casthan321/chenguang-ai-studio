@@ -17,6 +17,7 @@ import { useMemo, useState } from "react";
 
 import {
   GENERATION_PROFILES,
+  LAYOUT_RECIPES,
   SCENE_CATEGORIES,
   STYLE_FACETS,
   type GenerationProfileId,
@@ -33,6 +34,7 @@ export interface CreationBrief {
   tone: string;
   scenarioId: string;
   styleId: string;
+  recipeId?: string;
   profileId: GenerationProfileId;
   density: "airy" | "balanced" | "dense";
   imageStrategy: "placeholder" | "provided" | "ai";
@@ -47,6 +49,8 @@ export interface CreationBrief {
 export interface CreationWizardProps {
   initialTopic: string;
   initialScenarioId?: string;
+  initialStyleId?: string;
+  initialRecipeId?: string;
   initialLanguage?: "zh" | "en";
   templateName: string;
   onClose: () => void;
@@ -86,6 +90,8 @@ const PROFILE_EFFECTS: Record<GenerationProfileId, string> = {
 export function CreationWizard({
   initialTopic,
   initialScenarioId,
+  initialStyleId,
+  initialRecipeId,
   initialLanguage,
   templateName,
   onClose,
@@ -101,6 +107,13 @@ export function CreationWizard({
         (item) =>
           item.id === initialScenarioId || item.slug === initialScenarioId,
       )?.id ?? DEFAULT_BRIEF.scenarioId,
+    styleId:
+      STYLE_FACETS.find(
+        (item) => item.id === initialStyleId || item.slug === initialStyleId,
+      )?.id ?? DEFAULT_BRIEF.styleId,
+    recipeId: LAYOUT_RECIPES.some((item) => item.id === initialRecipeId)
+      ? initialRecipeId
+      : undefined,
     language: initialLanguage ?? DEFAULT_BRIEF.language,
   }));
   const [advanced, setAdvanced] = useState(false);
@@ -122,6 +135,7 @@ export function CreationWizard({
         role="dialog"
         aria-modal="true"
         aria-labelledby="wizard-title"
+        aria-busy={generating}
       >
         <header className="wizard-header">
           <div>
@@ -133,7 +147,11 @@ export function CreationWizard({
               <small>先定策略，再生成内容与设计</small>
             </div>
           </div>
-          <button onClick={onClose} aria-label="关闭">
+          <button
+            onClick={onClose}
+            aria-label={generating ? "取消生成" : "关闭"}
+            title={generating ? "取消本次生成" : "关闭创作向导"}
+          >
             <X size={19} />
           </button>
         </header>
@@ -388,6 +406,22 @@ export function CreationWizard({
                     <option value="dense">信息密集</option>
                   </select>
                 </label>
+                <label className="wizard-field">
+                  <span>首个内容页版式</span>
+                  <select
+                    value={brief.recipeId || ""}
+                    onChange={(event) =>
+                      update("recipeId", event.target.value || undefined)
+                    }
+                  >
+                    <option value="">由内容自动匹配</option>
+                    {LAYOUT_RECIPES.map((recipe) => (
+                      <option key={recipe.id} value={recipe.id}>
+                        {recipe.name} · {recipe.family}
+                      </option>
+                    ))}
+                  </select>
+                </label>
               </div>
               <div className="wizard-summary">
                 <span>
@@ -398,6 +432,9 @@ export function CreationWizard({
                   <p>
                     {brief.slideCount} 页 · {brief.durationMinutes} 分钟 ·{" "}
                     {brief.audience} · QA 阈值 {brief.qaThreshold}
+                    {brief.recipeId
+                      ? ` · ${LAYOUT_RECIPES.find((item) => item.id === brief.recipeId)?.name || "指定版式"}`
+                      : " · 自动匹配版式"}
                   </p>
                 </div>
               </div>
@@ -534,10 +571,14 @@ export function CreationWizard({
         <footer className="wizard-footer">
           <button
             className="wizard-back-button"
-            onClick={step === 0 ? onClose : back}
+            onClick={generating ? onClose : step === 0 ? onClose : back}
           >
-            {step === 0 ? <X size={16} /> : <ArrowLeft size={16} />}
-            {step === 0 ? "取消" : "上一步"}
+            {generating || step === 0 ? (
+              <X size={16} />
+            ) : (
+              <ArrowLeft size={16} />
+            )}
+            {generating ? "取消生成" : step === 0 ? "取消" : "上一步"}
           </button>
           <span>步骤 {step + 1} / 3</span>
           {step < 2 ? (

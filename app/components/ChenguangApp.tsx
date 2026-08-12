@@ -12,6 +12,7 @@ import {
   FileText,
   Github,
   Grid3X3,
+  History,
   LayoutGrid,
   ListTree,
   LoaderCircle,
@@ -19,7 +20,9 @@ import {
   MonitorPlay,
   Palette,
   Plus,
+  RotateCcw,
   Search,
+  Save,
   Settings2,
   ShieldCheck,
   Sparkles,
@@ -32,9 +35,12 @@ import {
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import type { GenerationPipelineReport } from "@/lib/generation-pipeline";
+import type { PptxDocumentFidelityReport } from "@/lib/pptx-document-import";
 import {
   createProjectStore,
+  PROJECT_VERSION_LIMIT,
   type ProjectSummary,
+  type ProjectVersionSummary,
   type StoredProject,
 } from "@/lib/project-store";
 import {
@@ -43,10 +49,12 @@ import {
 } from "@/lib/studio-template";
 import {
   runStudioQa,
+  applyStudioOperations,
   createStudioDocument,
   normalizeStudioDocument,
 } from "@/lib/studio-core";
 import {
+  LAYOUT_RECIPES,
   SCENE_CATEGORIES,
   searchCatalog,
   STYLE_FACETS,
@@ -57,10 +65,26 @@ import {
   resolveTemplatePreset,
   TEMPLATE_CATALOG_PROFILES,
 } from "@/lib/studio-presets";
+import { createLayoutRecipeOperations } from "@/lib/studio-editing";
 import { createPublicTemplateManifest } from "@/lib/template-manifest";
 import { BUILT_IN_TEMPLATES } from "@/lib/templates";
 import type { StudioDocument, StudioQaReport } from "@/lib/studio-types";
-import type { DeckSpec, Template } from "@/lib/types";
+import type {
+  DeckSpec,
+  ImportedPptxMetadata,
+  Template,
+} from "@/lib/types";
+import {
+  CLEAN_SAVE_STATE,
+  createRestoredWorkingCopy,
+  dirtySaveState,
+  failedSaveState,
+  hasUnsavedDocumentChanges,
+  LatestRequestGate,
+  savedSaveState,
+  savingSaveState,
+  type DocumentSaveState,
+} from "@/lib/ux-reliability";
 import { CreationWizard, type CreationBrief } from "./CreationWizard";
 import {
   StudioEditor,
@@ -77,6 +101,19 @@ type View =
   | "editor"
   | "template-designer";
 type Toast = StudioToast;
+
+type ProjectStorageState = {
+  mode: "loading" | "persistent" | "session";
+  warning?: string;
+};
+
+type PreparedPptxImport = {
+  template: Template;
+  document?: StudioDocument;
+  metadata: ImportedPptxMetadata;
+  warnings: string[];
+  fidelity?: PptxDocumentFidelityReport;
+};
 
 type ProviderSettings = StudioProviderSettings & {
   timeoutMs: number;
@@ -531,6 +568,7 @@ function TemplateMarket({
   onSelect,
   onUse,
   onDownload,
+  onCatalogUse,
   onImportClick,
   onGithub,
 }: {
@@ -539,6 +577,7 @@ function TemplateMarket({
   onSelect: (id: string) => void;
   onUse: (id: string) => void;
   onDownload: (template: Template) => void;
+  onCatalogUse: (result: StudioCatalogSearchResult) => void;
   onImportClick: () => void;
   onGithub: () => void;
 }) {
@@ -584,8 +623,12 @@ function TemplateMarket({
           <em key={tag}>{tag}</em>
         ))}
       </div>
-      <button onClick={() => setQuery(result.item.name)}>
-        查看匹配内容
+      <button onClick={() => onCatalogUse(result)}>
+        {result.item.kind === "scenario"
+          ? "用此场景创作"
+          : result.item.kind === "style"
+            ? "用此风格创作"
+            : "应用此版式创作"}
         <ArrowRight size={14} />
       </button>
     </article>
@@ -595,7 +638,9 @@ function TemplateMarket({
       ? result.item.kind === "scenario"
       : kind === "styles"
         ? result.item.kind === "style"
-        : result.item.kind === "recipe",
+        : result.item.kind === "recipe" &&
+          result.item.source.kind === "recipe" &&
+          result.item.source.recipeKind === "layout",
   );
   return (
     <main className="market-view page-shell">
@@ -724,10 +769,31 @@ function TemplateMarket({
               </div>
             </article>
           ))}
+          {!filteredTemplates.length ? (
+            <div className="empty-state">
+              <Search size={26} />
+              <h2>没有匹配的模板</h2>
+              <p>清空搜索词或切换分类，也可以导入自己的 PPTX 模板。</p>
+              <Button onClick={() => {
+                setQuery("");
+                setFilter("全部");
+              }}>
+                清空筛选
+              </Button>
+            </div>
+          ) : null}
         </div>
       ) : (
         <div className="catalog-meta-grid">
           {visibleCatalog.map(renderCatalogCard)}
+          {!visibleCatalog.length ? (
+            <div className="empty-state">
+              <Search size={26} />
+              <h2>没有匹配内容</h2>
+              <p>换一个关键词，或清空搜索查看全部可直接应用的选项。</p>
+              <Button onClick={() => setQuery("")}>查看全部</Button>
+            </div>
+          ) : null}
         </div>
       )}
     </main>
@@ -736,13 +802,21 @@ function TemplateMarket({
 
 function Library({
   projects,
+  loading,
+  autoSaveEnabled,
+  storage,
   onOpen,
   onDelete,
+  onVersions,
   onCreate,
 }: {
   projects: ProjectSummary[];
+  loading: boolean;
+  autoSaveEnabled: boolean;
+  storage: ProjectStorageState;
   onOpen: (project: ProjectSummary) => void;
   onDelete: (project: ProjectSummary) => void;
+  onVersions: (project: ProjectSummary) => void;
   onCreate: () => void;
 }) {
   return (
@@ -751,17 +825,36 @@ function Library({
         <div>
           <div className="eyebrow">
             <Cloud size={14} />
-            自动保存在此设备
+            {storage.mode === "loading"
+              ? "正在检查设备存储"
+              : storage.mode === "session"
+                ? "仅保留在当前页面会话"
+                : autoSaveEnabled
+                  ? "自动保存在此设备"
+                  : "手动保存到此设备"}
           </div>
           <h1>我的演示</h1>
-          <p>每个项目保留对象模型、模板、品牌、AI 上下文和修改历史。</p>
+          <p>
+            {storage.warning ||
+              (autoSaveEnabled
+                ? "每个项目保留对象模型、模板、品牌、AI 上下文和修改历史。"
+                : "自动保存已关闭；请在编辑器中手动保存后再离开。")}
+          </p>
         </div>
         <Button variant="primary" onClick={onCreate}>
           <Plus size={17} />
           新建演示
         </Button>
       </div>
-      {projects.length ? (
+      {loading ? (
+        <div className="empty-state" role="status" aria-live="polite">
+          <div>
+            <LoaderCircle className="spin" size={28} />
+          </div>
+          <h2>正在载入设备项目</h2>
+          <p>正在确认持久化能力并读取完整项目，不会把载入中误报为空项目库。</p>
+        </div>
+      ) : projects.length ? (
         <div className="project-grid">
           {projects.map((project) => (
             <article key={project.id} className="project-card">
@@ -795,6 +888,15 @@ function Library({
                 onClick={() => onDelete(project)}
               >
                 <Trash2 size={15} />
+              </button>
+              <button
+                className="project-delete"
+                style={{ right: 55 }}
+                aria-label={`查看${project.title}的版本历史`}
+                title="版本历史"
+                onClick={() => onVersions(project)}
+              >
+                <History size={15} />
               </button>
             </article>
           ))}
@@ -1213,33 +1315,57 @@ function ImportDialog({
   onImported,
 }: {
   onClose: () => void;
-  onImported: (template: Template | null, warnings: string[]) => void;
+  onImported: (result: PreparedPptxImport, openDocument: boolean) => void;
 }) {
   const inputRef = useRef<HTMLInputElement>(null);
+  const requestEpochRef = useRef(0);
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [prepared, setPrepared] = useState<PreparedPptxImport | null>(null);
+  const requestClose = () => {
+    requestEpochRef.current += 1;
+    onClose();
+  };
   const handleFile = async (file?: File) => {
     if (!file) return;
+    const epoch = ++requestEpochRef.current;
     setBusy(true);
+    setError("");
+    setPrepared(null);
     try {
-      const { importPptxTemplate } = await import("@/lib/pptx-import");
-      const result = await importPptxTemplate(file);
-      onImported(
-        normalizeImportedTemplate(result.template, 0),
-        result.warnings,
+      const { importPptxDocument } = await import(
+        "@/lib/pptx-document-import"
       );
+      const result = await importPptxDocument(file);
+      if (epoch !== requestEpochRef.current) return;
+      setPrepared({
+        template: normalizeImportedTemplate(result.template, 0),
+        document: result.document,
+        metadata: result.templateResult.metadata,
+        warnings: [
+          ...new Set([
+            ...result.templateResult.warnings,
+            ...result.fidelity.warnings.map((warning) => warning.message),
+          ]),
+        ],
+        fidelity: result.fidelity,
+      });
     } catch (error) {
-      onImported(null, [
-        error instanceof Error ? error.message : "模板读取失败",
-      ]);
+      if (epoch !== requestEpochRef.current) return;
+      setError(error instanceof Error ? error.message : "PPTX 读取失败");
     } finally {
-      setBusy(false);
+      if (epoch === requestEpochRef.current) setBusy(false);
     }
   };
+  const metadata = prepared?.metadata;
+  const fidelity = prepared?.fidelity;
   return (
     <div
       className="modal-backdrop"
       role="presentation"
-      onMouseDown={(event) => event.target === event.currentTarget && onClose()}
+      onMouseDown={(event) =>
+        event.target === event.currentTarget && requestClose()
+      }
     >
       <div
         className="modal"
@@ -1247,7 +1373,7 @@ function ImportDialog({
         aria-modal="true"
         aria-labelledby="import-title"
       >
-        <button className="modal-close" onClick={onClose}>
+        <button className="modal-close" onClick={requestClose} aria-label="关闭导入">
           <X size={19} />
         </button>
         <div className="modal-icon">
@@ -1257,26 +1383,127 @@ function ImportDialog({
         <p>
           在浏览器中读取比例、主题色、字体和版式信号，生成可以继续详细调整的个人模板。正文和备注不会自动发布。
         </p>
-        <button
-          className="dropzone"
-          onClick={() => inputRef.current?.click()}
-          disabled={busy}
-        >
-          {busy ? (
-            <LoaderCircle className="spin" size={26} />
-          ) : (
-            <FilePlus2 size={26} />
-          )}
-          <b>{busy ? "正在安全分析…" : "选择 .pptx 文件"}</b>
-          <span>拒绝 PPTM、宏、OLE、ActiveX、嵌入对象与异常压缩包</span>
-        </button>
+        {!prepared ? (
+          <button
+            className="dropzone"
+            onClick={() => inputRef.current?.click()}
+            disabled={busy}
+          >
+            {busy ? (
+              <LoaderCircle className="spin" size={26} />
+            ) : (
+              <FilePlus2 size={26} />
+            )}
+            <b>{busy ? "正在安全分析…" : "选择 .pptx 文件"}</b>
+            <span>拒绝 PPTM、宏、OLE、ActiveX 与异常压缩包；不支持对象会在报告中列明</span>
+          </button>
+        ) : null}
         <input
           ref={inputRef}
           hidden
           type="file"
           accept=".pptx"
-          onChange={(event) => handleFile(event.target.files?.[0])}
+          onChange={(event) => {
+            const file = event.currentTarget.files?.[0];
+            event.currentTarget.value = "";
+            void handleFile(file);
+          }}
         />
+        {error ? (
+          <div className="wizard-summary" role="alert">
+            <X size={18} />
+            <div>
+              <b>无法导入此 PPTX</b>
+              <p>{error}</p>
+            </div>
+          </div>
+        ) : null}
+        {prepared && metadata ? (
+          <div style={{ maxHeight: "min(52vh, 460px)", overflow: "auto" }}>
+            <div className="wizard-summary" role="status">
+              <Check size={18} />
+              <div>
+                <b>安全分析完成，可在确认后写入项目</b>
+                <p>
+                  {metadata.fileName} · {metadata.slideCount} 页 ·{" "}
+                  {metadata.pageSize.width.toFixed(2)} ×{" "}
+                  {metadata.pageSize.height.toFixed(2)} 英寸
+                </p>
+              </div>
+            </div>
+            <div className="repo-example">
+              <div>
+                <b>设计系统</b>
+                <p>
+                  {metadata.themeName || "未命名主题"} ·{" "}
+                  {Object.keys(metadata.themeColors).length} 个主题色 ·{" "}
+                  {metadata.inferredLayouts.length} 个推断版式
+                </p>
+                <p>
+                  标题字体：{metadata.headingFont || "未识别"}；正文字体：
+                  {metadata.bodyFont || "未识别"}
+                </p>
+              </div>
+            </div>
+            {fidelity ? (
+              <div className="repo-example">
+                <div>
+                  <b>可编辑对象与保真边界</b>
+                  <p>
+                    已导入 {fidelity.importedSlideCount}/{fidelity.sourceSlideCount} 页，
+                    {fidelity.editableObjectCount} 个可编辑对象；文字{" "}
+                    {fidelity.editableObjects.text}、形状 {fidelity.editableObjects.shape}、
+                    图片 {fidelity.editableObjects.image}、图表{" "}
+                    {fidelity.editableObjects.chart}、表格 {fidelity.editableObjects.table}。
+                  </p>
+                  <p>
+                    备注 {fidelity.notesSlideCount} 页 · 隐藏页{" "}
+                    {fidelity.hiddenSlideCount} · 超链接 {fidelity.hyperlinkCount} ·
+                    保留在源文件但不可编辑的对象 {fidelity.opaqueObjectCount}
+                  </p>
+                </div>
+              </div>
+            ) : null}
+            {prepared.warnings.length ? (
+              <details open>
+                <summary>完整边界报告（{prepared.warnings.length} 项）</summary>
+                <ul>
+                  {prepared.warnings.map((warning, index) => (
+                    <li key={`${index}-${warning}`}>{warning}</li>
+                  ))}
+                </ul>
+              </details>
+            ) : (
+              <div className="modal-assurance">
+                <Check size={17} />
+                <span>未发现需要人工确认的导入边界。</span>
+              </div>
+            )}
+            {fidelity?.unsupported.length ? (
+              <details>
+                <summary>不支持的能力（{fidelity.unsupported.length} 项）</summary>
+                <ul>
+                  {fidelity.unsupported.map((item) => (
+                    <li key={item}>{item}</li>
+                  ))}
+                </ul>
+              </details>
+            ) : null}
+          </div>
+        ) : null}
+        {prepared ? (
+          <div className="page-actions" style={{ marginTop: 18 }}>
+            <Button onClick={() => inputRef.current?.click()}>重新选择</Button>
+            <Button onClick={() => onImported(prepared, false)}>
+              仅保存模板
+            </Button>
+            {prepared.document ? (
+              <Button variant="primary" onClick={() => onImported(prepared, true)}>
+                导入并编辑演示
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
         <div className="modal-assurance">
           <ShieldCheck size={17} />
           <span>解析发生在你的浏览器中，原始文件默认不上传。</span>
@@ -1491,10 +1718,204 @@ function ToastView({ toast, onClose }: { toast: Toast; onClose: () => void }) {
   );
 }
 
+function SaveStatusView({
+  state,
+  autoSaveEnabled,
+  onSave,
+}: {
+  state: DocumentSaveState;
+  autoSaveEnabled: boolean;
+  onSave: () => void;
+}) {
+  if (state.phase === "clean") return null;
+  const error = state.phase === "error";
+  const saving = state.phase === "saving";
+  const dirty = state.phase === "dirty";
+  const title = error
+    ? "修改尚未安全保存"
+    : saving
+      ? "正在保存到设备"
+      : dirty
+        ? autoSaveEnabled
+          ? "等待自动保存"
+          : "有未保存修改"
+        : "已保存到此设备";
+  const message = error
+    ? state.message || "请重试保存，或先导出 PPTX 备份。"
+    : saving
+      ? "正在写入完整对象、素材与讲者备注。"
+      : dirty
+        ? autoSaveEnabled
+          ? "停止编辑约 1 秒后会自动保存；现在也可手动保存。"
+          : "请手动保存后再离开编辑器。"
+        : state.lastSavedAt
+          ? `保存于 ${new Date(state.lastSavedAt).toLocaleTimeString("zh-CN", {
+              hour: "2-digit",
+              minute: "2-digit",
+            })}`
+          : "完整项目已写入设备项目库。";
+  return (
+    <div
+      className={`toast toast-${error ? "error" : dirty ? "warning" : "success"}`}
+      role="status"
+      aria-live="polite"
+    >
+      <span>
+        {saving ? (
+          <LoaderCircle className="spin" size={18} />
+        ) : error || dirty ? (
+          <CircleHelp size={18} />
+        ) : (
+          <Check size={18} />
+        )}
+      </span>
+      <div>
+        <b>{title}</b>
+        <p>{message}</p>
+      </div>
+      {error || dirty ? (
+        <button onClick={onSave} title="立即保存" aria-label="立即保存">
+          <Save size={17} />
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
+function LeaveEditorDialog({
+  saving,
+  onSaveAndLeave,
+  onDiscard,
+  onCancel,
+}: {
+  saving: boolean;
+  onSaveAndLeave: () => void;
+  onDiscard: () => void;
+  onCancel: () => void;
+}) {
+  return (
+    <div className="modal-backdrop" role="presentation">
+      <div
+        className="modal"
+        role="alertdialog"
+        aria-modal="true"
+        aria-labelledby="leave-editor-title"
+      >
+        <div className="modal-icon">
+          <Save size={23} />
+        </div>
+        <h2 id="leave-editor-title">先保存本次修改？</h2>
+        <p>
+          当前项目还有未安全写入设备的修改。保存成功后再离开，或明确放弃本次修改。
+        </p>
+        <div className="page-actions">
+          <Button onClick={onCancel} disabled={saving}>继续编辑</Button>
+          <Button onClick={onDiscard} disabled={saving}>放弃修改</Button>
+          <Button
+            variant="primary"
+            loading={saving}
+            disabled={saving}
+            onClick={onSaveAndLeave}
+          >
+            保存并离开
+          </Button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function VersionHistoryDialog({
+  project,
+  versions,
+  loading,
+  storage,
+  onRestore,
+  onClose,
+}: {
+  project: ProjectSummary;
+  versions: ProjectVersionSummary[];
+  loading: boolean;
+  storage: ProjectStorageState;
+  onRestore: (version: ProjectVersionSummary) => void;
+  onClose: () => void;
+}) {
+  return (
+    <div
+      className="modal-backdrop"
+      role="presentation"
+      onMouseDown={(event) => event.target === event.currentTarget && onClose()}
+    >
+      <div
+        className="modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="version-history-title"
+      >
+        <button className="modal-close" onClick={onClose} aria-label="关闭版本历史">
+          <X size={19} />
+        </button>
+        <div className="modal-icon">
+          <History size={23} />
+        </div>
+        <h2 id="version-history-title">「{project.title}」版本历史</h2>
+        <p>
+          每次手动保存都会创建检查点；每个项目最多保留最近{" "}
+          {PROJECT_VERSION_LIMIT} 个。恢复后会成为未保存工作副本，不会直接覆盖当前版本。
+        </p>
+        {storage.mode === "session" ? (
+          <div className="wizard-summary" role="alert">
+            <CircleHelp size={18} />
+            <div>
+              <b>设备版本库不可用</b>
+              <p>{storage.warning || "本次会话中的检查点关闭页面后会丢失。"}</p>
+            </div>
+          </div>
+        ) : null}
+        <div style={{ maxHeight: "min(52vh, 430px)", overflow: "auto" }}>
+          {loading ? (
+            <div className="repo-example" role="status">
+              <LoaderCircle className="spin" size={18} />
+              正在读取版本检查点…
+            </div>
+          ) : versions.length ? (
+            versions.map((version) => (
+              <div className="repo-example" key={version.id}>
+                <div style={{ flex: 1 }}>
+                  <b>{version.label}</b>
+                  <p>
+                    {new Date(version.createdAt).toLocaleString("zh-CN")} ·{" "}
+                    {version.slideCount} 页 ·{" "}
+                    {version.byteSize < 1_048_576
+                      ? `${Math.max(1, Math.round(version.byteSize / 1024))} KB`
+                      : `${(version.byteSize / 1_048_576).toFixed(1)} MB`}
+                  </p>
+                </div>
+                <Button onClick={() => onRestore(version)}>
+                  <RotateCcw size={15} />
+                  恢复
+                </Button>
+              </div>
+            ))
+          ) : (
+            <div className="empty-state" style={{ minHeight: 220 }}>
+              <History size={26} />
+              <h2>还没有版本检查点</h2>
+              <p>打开项目并点击“保存”，即可创建第一个持久版本。</p>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function ChenguangApp() {
   const [view, setView] = useState<View>("home");
   const [topic, setTopic] = useState("");
   const [selectedScenario, setSelectedScenario] = useState("business-proposal");
+  const [selectedStyleId, setSelectedStyleId] = useState<string>();
+  const [selectedRecipeId, setSelectedRecipeId] = useState<string>();
   const [selectedTemplateId, setSelectedTemplateId] = useState(
     BUILT_IN_TEMPLATES[0]?.id || "",
   );
@@ -1506,9 +1927,20 @@ export function ChenguangApp() {
   );
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [projectStoreReady, setProjectStoreReady] = useState(false);
+  const [projectStorage, setProjectStorage] = useState<ProjectStorageState>({
+    mode: "loading",
+  });
+  const [saveState, setSaveState] =
+    useState<DocumentSaveState>(CLEAN_SAVE_STATE);
+  const [pendingLeaveView, setPendingLeaveView] = useState<View | null>(null);
+  const studioDocumentRef = useRef<StudioDocument | null>(null);
+  const saveStateRef = useRef<DocumentSaveState>(CLEAN_SAVE_STATE);
+  const revisionSequenceRef = useRef(0);
   const saveSequenceRef = useRef(0);
   const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
   const lastStorageWarningRef = useRef("");
+  const generationAbortRef = useRef<AbortController | null>(null);
+  const generationGateRef = useRef(new LatestRequestGate());
   const [projectStore] = useState(() =>
     createProjectStore({
       summarize: (project) => ({
@@ -1533,6 +1965,13 @@ export function ChenguangApp() {
   const [importOpen, setImportOpen] = useState(false);
   const [githubOpen, setGithubOpen] = useState(false);
   const [exportReport, setExportReport] = useState<StudioQaReport | null>(null);
+  const [versionProject, setVersionProject] = useState<ProjectSummary | null>(
+    null,
+  );
+  const [versionSummaries, setVersionSummaries] = useState<
+    ProjectVersionSummary[]
+  >([]);
+  const [versionsLoading, setVersionsLoading] = useState(false);
   const [toast, setToast] = useState<Toast | null>(null);
   const templates = useMemo(() => {
     const variants = TEMPLATE_CATALOG_PROFILES.flatMap((profile) =>
@@ -1549,6 +1988,38 @@ export function ChenguangApp() {
   const selectedTemplate =
     templates.find((item) => item.id === selectedTemplateId) || templates[0];
 
+  const commitSaveState = (next: DocumentSaveState) => {
+    saveStateRef.current = next;
+    setSaveState(next);
+  };
+  const markDocumentChanged = (next: StudioDocument) => {
+    studioDocumentRef.current = next;
+    setStudioDocument(next);
+    const revision = `${next.updatedAt}:${++revisionSequenceRef.current}`;
+    commitSaveState(dirtySaveState(revision, saveStateRef.current));
+  };
+  const markDocumentLoaded = (next: StudioDocument, persistent = true) => {
+    studioDocumentRef.current = next;
+    setStudioDocument(next);
+    const revision = `${next.updatedAt}:${++revisionSequenceRef.current}`;
+    commitSaveState(
+      persistent
+        ? savedSaveState(revision, true, next.updatedAt)
+        : {
+            phase: "clean",
+            revision,
+            persistent: false,
+            message: projectStorage.warning,
+          },
+    );
+  };
+  const clearCurrentDocument = () => {
+    saveSequenceRef.current += 1;
+    studioDocumentRef.current = null;
+    setStudioDocument(null);
+    commitSaveState(CLEAN_SAVE_STATE);
+  };
+
   useEffect(() => {
     let cancelled = false;
     void projectStore
@@ -1557,6 +2028,10 @@ export function ChenguangApp() {
         if (cancelled) return;
         setProjects(result.summaries);
         setProjectStoreReady(true);
+        setProjectStorage({
+          mode: result.persistent ? "persistent" : "session",
+          warning: result.warning,
+        });
         if (result.warning) {
           lastStorageWarningRef.current = result.warning;
           setToast({
@@ -1575,6 +2050,13 @@ export function ChenguangApp() {
       .catch((error) => {
         if (cancelled) return;
         setProjectStoreReady(true);
+        setProjectStorage({
+          mode: "session",
+          warning:
+            error instanceof Error
+              ? error.message
+              : "设备项目库不可用，本次编辑仅保留在当前页面会话。",
+        });
         setToast({
           title: "项目库初始化失败",
           message:
@@ -1589,8 +2071,17 @@ export function ChenguangApp() {
     };
   }, [projectStore]);
   useEffect(() => {
-    if (!studioDocument || !provider.autoSave || !projectStoreReady) return;
+    if (
+      !studioDocument ||
+      !provider.autoSave ||
+      !projectStoreReady ||
+      saveState.phase !== "dirty" ||
+      !saveState.revision
+    )
+      return;
+    const autoSaveDocument = studioDocument;
     const sequence = ++saveSequenceRef.current;
+    const revision = saveState.revision;
     const project: StoredProject = {
       id: studioDocument.id,
       title: studioDocument.title,
@@ -1599,13 +2090,34 @@ export function ChenguangApp() {
       templateId: selectedTemplateId,
     };
     const timer = window.setTimeout(() => {
+      if (saveStateRef.current.revision !== revision) return;
+      const saving = savingSaveState(revision, saveStateRef.current);
+      saveStateRef.current = saving;
+      setSaveState(saving);
       saveQueueRef.current = saveQueueRef.current
         .catch(() => undefined)
         .then(async () => {
           try {
             const result = await projectStore.save(project);
-            if (sequence !== saveSequenceRef.current) return;
+            if (
+              sequence !== saveSequenceRef.current ||
+              saveStateRef.current.revision !== revision ||
+              studioDocumentRef.current !== autoSaveDocument
+            )
+              return;
             setProjects(projectStore.list());
+            setProjectStorage({
+              mode: result.persistent ? "persistent" : "session",
+              warning: result.warning,
+            });
+            const saved = savedSaveState(
+              revision,
+              result.persistent,
+              new Date().toISOString(),
+              result.warning,
+            );
+            saveStateRef.current = saved;
+            setSaveState(saved);
             if (
               result.warning &&
               result.warning !== lastStorageWarningRef.current
@@ -1618,13 +2130,27 @@ export function ChenguangApp() {
               });
             }
           } catch (error) {
-            if (sequence !== saveSequenceRef.current) return;
+            if (
+              sequence !== saveSequenceRef.current ||
+              saveStateRef.current.revision !== revision ||
+              studioDocumentRef.current !== autoSaveDocument
+            )
+              return;
+            const message =
+              error instanceof Error
+                ? error.message
+                : "请先导出 PPTX，避免本次会话中的修改丢失。";
+            const failed = failedSaveState(
+              revision,
+              message,
+              saveStateRef.current,
+            );
+            saveStateRef.current = failed;
+            setSaveState(failed);
+            setProjectStorage({ mode: "session", warning: message });
             setToast({
               title: "自动保存失败",
-              message:
-                error instanceof Error
-                  ? error.message
-                  : "请先导出 PPTX，避免本次会话中的修改丢失。",
+              message,
               tone: "error",
             });
           }
@@ -1635,9 +2161,27 @@ export function ChenguangApp() {
     projectStoreReady,
     projectStore,
     provider.autoSave,
+    saveState.phase,
+    saveState.revision,
     selectedTemplateId,
     studioDocument,
   ]);
+  useEffect(() => {
+    if (!hasUnsavedDocumentChanges(saveState)) return;
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    return () => window.removeEventListener("beforeunload", handleBeforeUnload);
+  }, [saveState]);
+  useEffect(
+    () => () => {
+      generationAbortRef.current?.abort();
+      generationGateRef.current.cancel();
+    },
+    [],
+  );
   useEffect(() => {
     if (!toast) return;
     const timer = window.setTimeout(() => setToast(null), 4600);
@@ -1652,6 +2196,10 @@ export function ChenguangApp() {
 
   const generate = async (brief: CreationBrief) => {
     if (!selectedTemplate) return;
+    generationAbortRef.current?.abort();
+    const controller = new AbortController();
+    generationAbortRef.current = controller;
+    const requestEpoch = generationGateRef.current.begin();
     setGenerating(true);
     try {
       const selectedScenarioCategory = SCENE_CATEGORIES.find(
@@ -1661,6 +2209,7 @@ export function ChenguangApp() {
         provider.privacyMode === "strict" ? "local" : provider.provider;
       const response = await fetch("/api/generate", {
         method: "POST",
+        signal: controller.signal,
         headers: {
           "content-type": "application/json",
           ...(provider.apiKey && effectiveProvider !== "local"
@@ -1708,6 +2257,11 @@ export function ChenguangApp() {
       const payload = (await response.json()) as
         | (DeckSpec & { pipeline?: GenerationPipelineReport })
         | { deck?: DeckSpec; error?: string };
+      if (
+        controller.signal.aborted ||
+        !generationGateRef.current.isCurrent(requestEpoch)
+      )
+        return;
       if (!response.ok)
         throw new Error(
           "error" in payload && payload.error
@@ -1770,20 +2324,59 @@ export function ChenguangApp() {
           SCENE_CATEGORIES.find((item) => item.id === brief.scenarioId)
             ?.recommendedStoryArc[index]?.purpose || section.objective,
       }));
-      const normalized = normalizeStudioDocument(studio);
-      setStudioDocument(normalized);
+      let normalized = normalizeStudioDocument(studio);
+      let recipeWarning = "";
+      const recipe = brief.recipeId
+        ? LAYOUT_RECIPES.find((item) => item.id === brief.recipeId)
+        : undefined;
+      const recipeSlide = normalized.slides.find(
+        (slide) => slide.type !== "cover" && slide.type !== "closing",
+      );
+      const recipeBlock = recipeSlide?.sections
+        .flatMap((section) => section.blocks)
+        .find((block) => !block.locked && block.visible);
+      if (recipe && recipeSlide && recipeBlock) {
+        try {
+          const operations = createLayoutRecipeOperations(
+            normalized,
+            recipeSlide.id,
+            recipeBlock.id,
+            recipe,
+            (prefix, index) =>
+              `${prefix}-${requestEpoch}-${index}-${Date.now()}`,
+          );
+          normalized = applyStudioOperations(normalized, operations).document;
+        } catch (error) {
+          recipeWarning =
+            error instanceof Error
+              ? `指定版式未能应用：${error.message}`
+              : "指定版式未能应用，已保留自动版式。";
+        }
+      }
+      if (
+        controller.signal.aborted ||
+        !generationGateRef.current.isCurrent(requestEpoch)
+      )
+        return;
+      markDocumentChanged(normalized);
       setWizardOpen(false);
       setView("editor");
       setToast({
-        title: pipeline?.warnings.length
+        title: pipeline?.warnings.length || recipeWarning
           ? "专业创作项目已建立，仍有边界提示"
           : "专业创作项目已建立",
-        message: pipeline?.warnings.length
-          ? `${normalized.slides.length} 页已进入对象级工作台；${pipeline.warnings[0]}`
+        message: pipeline?.warnings.length || recipeWarning
+          ? `${normalized.slides.length} 页已进入对象级工作台；${recipeWarning || pipeline?.warnings[0]}`
           : `${normalized.slides.length} 页已进入对象级工作台；可继续编辑每个区块与元素。`,
-        tone: pipeline?.warnings.length ? "warning" : "success",
+        tone: pipeline?.warnings.length || recipeWarning ? "warning" : "success",
       });
     } catch (error) {
+      if (
+        controller.signal.aborted ||
+        !generationGateRef.current.isCurrent(requestEpoch) ||
+        (error instanceof DOMException && error.name === "AbortError")
+      )
+        return;
       setToast({
         title: "这次生成没有完成",
         message:
@@ -1793,8 +2386,19 @@ export function ChenguangApp() {
         tone: "error",
       });
     } finally {
-      setGenerating(false);
+      if (generationGateRef.current.isCurrent(requestEpoch)) {
+        generationAbortRef.current = null;
+        setGenerating(false);
+      }
     }
+  };
+
+  const cancelGeneration = () => {
+    generationAbortRef.current?.abort();
+    generationAbortRef.current = null;
+    generationGateRef.current.cancel();
+    setGenerating(false);
+    setWizardOpen(false);
   };
 
   const exportDeck = async () => {
@@ -1827,34 +2431,114 @@ export function ChenguangApp() {
     }
   };
 
-  const saveCurrentProject = async () => {
-    if (!studioDocument) return;
+  const persistProjectDocument = async (
+    document: StudioDocument,
+    notify = true,
+    checkpointLabel?: string,
+  ): Promise<boolean> => {
+    const revision = `${document.updatedAt}:${++revisionSequenceRef.current}`;
+    const sequence = ++saveSequenceRef.current;
+    const saving = savingSaveState(revision, saveStateRef.current);
+    saveStateRef.current = saving;
+    setSaveState(saving);
     try {
-      const result = await projectStore.save({
-        id: studioDocument.id,
-        title: studioDocument.title,
-        updatedAt: studioDocument.updatedAt,
-        document: studioDocument,
-        templateId: selectedTemplateId,
-      });
+      const savePromise = saveQueueRef.current
+        .catch(() => undefined)
+        .then(() =>
+          projectStore.save({
+            id: document.id,
+            title: document.title,
+            updatedAt: document.updatedAt,
+            document,
+            templateId: selectedTemplateId,
+          }),
+        );
+      saveQueueRef.current = savePromise.then(
+        () => undefined,
+        () => undefined,
+      );
+      const result = await savePromise;
+      const versionResult = checkpointLabel
+        ? await projectStore.createVersion(
+            {
+              id: document.id,
+              title: document.title,
+              updatedAt: document.updatedAt,
+              document,
+              templateId: selectedTemplateId,
+            },
+            checkpointLabel,
+          )
+        : undefined;
+      const stillCurrent =
+        sequence === saveSequenceRef.current &&
+        saveStateRef.current.revision === revision &&
+        studioDocumentRef.current === document;
       setProjects(projectStore.list());
-      setToast({
-        title: result.persistent ? "项目已保存" : "项目已保留在当前会话",
-        message:
-          result.warning ||
-          "完整对象、素材与讲者备注已写入本设备项目库。",
-        tone: result.warning ? "warning" : "success",
+      setProjectStorage({
+        mode: result.persistent ? "persistent" : "session",
+        warning: result.warning,
       });
+      if (stillCurrent) {
+        const saved = savedSaveState(
+          revision,
+          result.persistent,
+          new Date().toISOString(),
+          result.warning,
+        );
+        saveStateRef.current = saved;
+        setSaveState(saved);
+      }
+      if (notify && stillCurrent) {
+        setToast({
+          title: result.persistent
+            ? versionResult?.persistent === false
+              ? "项目已保存，版本检查点仅在当前会话"
+              : checkpointLabel
+                ? "项目与版本检查点已保存"
+                : "项目已保存到设备"
+            : "项目未能安全保存",
+          message:
+            result.warning || versionResult?.warning ||
+            "完整对象、素材与讲者备注已写入本设备项目库。",
+          tone:
+            result.warning || versionResult?.warning ? "warning" : "success",
+        });
+      }
+      return result.persistent && stillCurrent;
     } catch (error) {
-      setToast({
-        title: "保存失败",
-        message:
-          error instanceof Error
-            ? error.message
-            : "请先导出 PPTX，避免本次修改丢失。",
-        tone: "error",
-      });
+      const message =
+        error instanceof Error
+          ? error.message
+          : "请先导出 PPTX，避免本次修改丢失。";
+      if (
+        sequence === saveSequenceRef.current &&
+        saveStateRef.current.revision === revision
+      ) {
+        const failed = failedSaveState(
+          revision,
+          message,
+          saveStateRef.current,
+        );
+        saveStateRef.current = failed;
+        setSaveState(failed);
+        setProjectStorage({ mode: "session", warning: message });
+      }
+      if (notify) {
+        setToast({
+          title: "保存失败",
+          message,
+          tone: "error",
+        });
+      }
+      return false;
     }
+  };
+
+  const saveCurrentProject = async (): Promise<boolean> => {
+    const current = studioDocumentRef.current || studioDocument;
+    if (!current) return false;
+    return persistProjectDocument(current, true, "手动保存");
   };
 
   const downloadTemplate = (template: Template) => {
@@ -1916,15 +2600,11 @@ export function ChenguangApp() {
     });
   };
 
-  const handleImported = (template: Template | null, warnings: string[]) => {
-    if (!template) {
-      setToast({
-        title: "模板读取失败",
-        message: warnings.join("；") || "请选择有效的 PPTX 文件。",
-        tone: "error",
-      });
-      return;
-    }
+  const handleImported = (
+    imported: PreparedPptxImport,
+    openDocument: boolean,
+  ) => {
+    const { template, warnings } = imported;
     const next = [
       template,
       ...customTemplates.filter((item) => item.id !== template.id),
@@ -1933,13 +2613,23 @@ export function ChenguangApp() {
     setSelectedTemplateId(template.id);
     const persistenceWarning = persistPersonalTemplates(next);
     setImportOpen(false);
+    if (openDocument && imported.document) {
+      markDocumentChanged(normalizeStudioDocument(imported.document));
+      setView("editor");
+    }
     setToast({
-      title: persistenceWarning ? "设计系统已提取，当前仅保留在会话" : "设计系统提取完成",
+      title: persistenceWarning
+        ? "设计系统已提取，当前仅保留在会话"
+        : openDocument
+          ? "演示与设计系统已导入"
+          : "设计系统提取完成",
       message: persistenceWarning
         ? persistenceWarning
         : warnings.length
-        ? `已创建可详细调整的个人模板；${warnings[0]}`
-        : "已提取主题色、字体和页面比例。",
+          ? `已创建可详细调整的个人模板；完整报告含 ${warnings.length} 项边界提示。`
+          : openDocument
+            ? `已导入 ${imported.document?.slides.length || imported.metadata.slideCount} 页可编辑内容、主题色、字体和版式。`
+            : "已提取主题色、字体和页面比例。",
       tone: persistenceWarning || warnings.length ? "warning" : "success",
     });
   };
@@ -1967,13 +2657,22 @@ export function ChenguangApp() {
         <TemplateDesigner
           document={studioDocument}
           onClose={() => setView("editor")}
-          onSave={(next, message) => {
-            setStudioDocument(next);
+          onSave={async (next, message) => {
+            markDocumentChanged(next);
+            const persistent = await persistProjectDocument(
+              next,
+              false,
+              "模板系统更新",
+            );
             setToast({
-              title: message,
-              message: "主题、母版、版式、组件与品牌设置已写入项目。",
-              tone: "success",
+              title: persistent ? message : "模板修改未能安全保存",
+              message: persistent
+                ? "主题、母版、版式、组件与品牌设置已写入设备项目。"
+                : saveStateRef.current.message ||
+                  "修改仍保留在当前页面；请重试或下载投稿包备份。",
+              tone: persistent ? "success" : "warning",
             });
+            return persistent;
           }}
           onSavePersonalTemplate={savePersonalTemplate}
           onDownloadPackage={downloadStudioTemplatePackage}
@@ -2002,9 +2701,15 @@ export function ChenguangApp() {
           }
           exporting={exporting}
           autoSaveEnabled={provider.autoSave}
-          onChange={setStudioDocument}
+          onChange={markDocumentChanged}
           onSave={() => void saveCurrentProject()}
-          onBack={() => setView("library")}
+          onBack={() => {
+            if (hasUnsavedDocumentChanges(saveStateRef.current)) {
+              setPendingLeaveView("library");
+              return;
+            }
+            setView("library");
+          }}
           onExport={(report) => setExportReport(report)}
           onOpenTemplateDesigner={() => setView("template-designer")}
           onNotify={setToast}
@@ -2021,9 +2726,41 @@ export function ChenguangApp() {
             onExport={exportDeck}
           />
         ) : null}
+        {pendingLeaveView ? (
+          <LeaveEditorDialog
+            saving={saveState.phase === "saving"}
+            onCancel={() => setPendingLeaveView(null)}
+            onDiscard={() => {
+              const target = pendingLeaveView;
+              setPendingLeaveView(null);
+              clearCurrentDocument();
+              setView(target);
+            }}
+            onSaveAndLeave={() => {
+              const target = pendingLeaveView;
+              const current = studioDocumentRef.current;
+              if (!current) return;
+              void persistProjectDocument(
+                current,
+                true,
+                "保存并离开",
+              ).then((persistent) => {
+                if (!persistent) return;
+                setPendingLeaveView(null);
+                setView(target);
+              });
+            }}
+          />
+        ) : null}
         {toast ? (
           <ToastView toast={toast} onClose={() => setToast(null)} />
-        ) : null}
+        ) : (
+          <SaveStatusView
+            state={saveState}
+            autoSaveEnabled={provider.autoSave}
+            onSave={() => void saveCurrentProject()}
+          />
+        )}
       </>
     );
 
@@ -2057,6 +2794,19 @@ export function ChenguangApp() {
           onDownload={downloadTemplate}
           onUse={(id) => {
             setSelectedTemplateId(id);
+            setSelectedStyleId(undefined);
+            setSelectedRecipeId(undefined);
+            setView("home");
+            setWizardOpen(true);
+          }}
+          onCatalogUse={(result) => {
+            if (result.item.kind === "scenario") {
+              setSelectedScenario(result.item.id);
+            } else if (result.item.kind === "style") {
+              setSelectedStyleId(result.item.id);
+            } else if (result.item.kind === "recipe") {
+              setSelectedRecipeId(result.item.id);
+            }
             setView("home");
             setWizardOpen(true);
           }}
@@ -2067,12 +2817,18 @@ export function ChenguangApp() {
       {view === "library" ? (
         <Library
           projects={projects}
+          loading={!projectStoreReady}
+          autoSaveEnabled={provider.autoSave}
+          storage={projectStorage}
           onOpen={(project) => {
             void projectStore
               .get(project.id)
               .then((saved) => {
                 if (!saved) throw new Error("设备项目记录不存在或已被清理。");
-                setStudioDocument(normalizeStudioDocument(saved.document));
+                markDocumentLoaded(
+                  normalizeStudioDocument(saved.document),
+                  projectStorage.mode === "persistent",
+                );
                 setSelectedTemplateId(saved.templateId);
                 setView("editor");
               })
@@ -2096,13 +2852,22 @@ export function ChenguangApp() {
               .delete(project.id)
               .then((result) => {
                 setProjects(projectStore.list());
-                if (studioDocument?.id === project.id) setStudioDocument(null);
+                if (result.deleted && studioDocument?.id === project.id)
+                  clearCurrentDocument();
                 setToast({
-                  title: result.persistent ? "项目已删除" : "已从当前会话移除",
+                  title: result.deleted
+                    ? result.persistent
+                      ? "项目已删除"
+                      : "已从当前会话移除"
+                    : "项目删除失败",
                   message:
                     result.warning ||
                     `「${project.title}」已从设备项目库删除。`,
-                  tone: result.warning ? "warning" : "success",
+                  tone: result.deleted
+                    ? result.warning
+                      ? "warning"
+                      : "success"
+                    : "error",
                 });
               })
               .catch((error) => {
@@ -2113,6 +2878,23 @@ export function ChenguangApp() {
                   tone: "error",
                 });
               });
+          }}
+          onVersions={(project) => {
+            setVersionProject(project);
+            setVersionSummaries([]);
+            setVersionsLoading(true);
+            void projectStore
+              .listVersions(project.id)
+              .then(setVersionSummaries)
+              .catch((error) => {
+                setToast({
+                  title: "版本历史无法读取",
+                  message:
+                    error instanceof Error ? error.message : "请稍后重试。",
+                  tone: "error",
+                });
+              })
+              .finally(() => setVersionsLoading(false));
           }}
           onCreate={() => {
             setView("home");
@@ -2125,18 +2907,29 @@ export function ChenguangApp() {
           settings={provider}
           onChange={setProvider}
           onSave={() => {
-            localStorage.setItem(
-              "chenguang-provider-v2",
-              JSON.stringify({ ...provider, apiKey: "" }),
-            );
-            setToast({
-              title: "设置已保存",
-              message:
-                provider.privacyMode === "strict"
-                  ? "严格隐私模式已启用，只使用本地 AI。"
-                  : "密钥只保留在当前页面会话中。",
-              tone: "success",
-            });
+            try {
+              localStorage.setItem(
+                "chenguang-provider-v2",
+                JSON.stringify({ ...provider, apiKey: "" }),
+              );
+              setToast({
+                title: "设置已保存",
+                message:
+                  provider.privacyMode === "strict"
+                    ? "严格隐私模式已启用，只使用本地 AI。"
+                    : "密钥只保留在当前页面会话中。",
+                tone: "success",
+              });
+            } catch (error) {
+              setToast({
+                title: "设置未能写入设备",
+                message:
+                  error instanceof Error
+                    ? error.message
+                    : "设置仅在当前页面有效，请检查浏览器存储权限。",
+                tone: "error",
+              });
+            }
           }}
         />
       ) : null}
@@ -2161,9 +2954,11 @@ export function ChenguangApp() {
         <CreationWizard
           initialTopic={topic}
           initialScenarioId={selectedScenario}
+          initialStyleId={selectedStyleId}
+          initialRecipeId={selectedRecipeId}
           initialLanguage={provider.defaultLanguage}
           templateName={selectedTemplate.name}
-          onClose={() => setWizardOpen(false)}
+          onClose={cancelGeneration}
           onCreate={generate}
           generating={generating}
         />
@@ -2179,6 +2974,51 @@ export function ChenguangApp() {
           onClose={() => setGithubOpen(false)}
           onImported={handleGithubImported}
           onNotify={setToast}
+        />
+      ) : null}
+      {versionProject ? (
+        <VersionHistoryDialog
+          project={versionProject}
+          versions={versionSummaries}
+          loading={versionsLoading}
+          storage={projectStorage}
+          onClose={() => setVersionProject(null)}
+          onRestore={(version) => {
+            setVersionsLoading(true);
+            void projectStore
+              .getVersion(version.id)
+              .then((checkpoint) => {
+                if (!checkpoint)
+                  throw new Error("此版本检查点不存在或已被容量策略清理。");
+                setSelectedTemplateId(checkpoint.templateId);
+                const restored = normalizeStudioDocument(
+                  checkpoint.document,
+                );
+                const restoredCopy = createRestoredWorkingCopy(restored, {
+                  nonce:
+                    globalThis.crypto?.randomUUID?.() ??
+                    `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+                });
+                markDocumentChanged(restoredCopy);
+                setVersionProject(null);
+                setView("editor");
+                setToast({
+                  title: "版本已恢复为工作副本",
+                  message:
+                    "已创建独立项目副本，自动保存也不会覆盖原项目；检查后可点击保存建立新检查点。",
+                  tone: "success",
+                });
+              })
+              .catch((error) => {
+                setToast({
+                  title: "版本恢复失败",
+                  message:
+                    error instanceof Error ? error.message : "请稍后重试。",
+                  tone: "error",
+                });
+              })
+              .finally(() => setVersionsLoading(false));
+          }}
         />
       ) : null}
       {toast ? (

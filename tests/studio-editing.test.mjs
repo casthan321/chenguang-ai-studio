@@ -10,6 +10,7 @@ import {
 } from "../lib/studio-core";
 import {
   createComponentInstantiationOperations,
+  createApplySlideLayoutOperations,
   createFindReplaceOperations,
   createImageAdjustmentOperations,
   createImageAssetInsertion,
@@ -304,4 +305,139 @@ test("theme components instantiate editable clones and layout recipes materializ
       `expected required role ${role}`,
     );
   }
+});
+
+test("layer changes update only the moving object and can cross a locked sibling", () => {
+  let document = fixture();
+  const block = bodyBlock(document);
+  const ordered = [...block.elements].sort((left, right) => left.zIndex - right.zIndex);
+  const moving = ordered[0];
+  const lockedSibling = ordered.at(-1);
+  lockedSibling.locked = true;
+  const lockedZ = lockedSibling.zIndex;
+
+  const operations = createLayerStepOperations(
+    document,
+    moving.id,
+    "front",
+    ids,
+  );
+  assert.equal(operations.length, 1);
+  assert.equal(operations[0].target.id, moving.id);
+  document = applyStudioOperations(document, operations).document;
+  const outputBlock = bodyBlock(document);
+  assert.equal(
+    outputBlock.elements.find((element) => element.id === lockedSibling.id).zIndex,
+    lockedZ,
+  );
+  assert.ok(
+    outputBlock.elements.find((element) => element.id === moving.id).zIndex >
+      lockedZ,
+  );
+});
+
+test("block frame and layout updates visibly transform their child elements", () => {
+  let document = fixture();
+  const block = bodyBlock(document);
+  const beforeBlock = structuredClone(block.frame);
+  const beforeFrames = block.elements.map((element) => structuredClone(element.frame));
+
+  document = applyStudioOperations(document, [
+    {
+      id: "move-block-x",
+      type: "update",
+      target: { kind: "block", id: block.id },
+      path: ["frame", "x"],
+      value: beforeBlock.x + 1,
+    },
+  ]).document;
+  let outputBlock = bodyBlock(document);
+  outputBlock.elements.forEach((element, index) => {
+    assert.equal(element.frame.x, beforeFrames[index].x + 1);
+  });
+
+  document = applyStudioOperations(document, [
+    {
+      id: "layout-block-horizontal",
+      type: "update",
+      target: { kind: "block", id: block.id },
+      path: ["layout"],
+      value: "horizontal",
+    },
+  ]).document;
+  outputBlock = bodyBlock(document);
+  assert.equal(outputBlock.layout, "horizontal");
+  assert.equal(
+    new Set(outputBlock.elements.map((element) => element.frame.y)).size,
+    1,
+  );
+  assert.ok(
+    outputBlock.elements.every(
+      (element) =>
+        element.frame.x >= outputBlock.frame.x &&
+        element.frame.x + element.frame.width <=
+          outputBlock.frame.x + outputBlock.frame.width + 0.001,
+    ),
+  );
+});
+
+test("the slide layout helper maps semantic elements into real regions", () => {
+  let document = fixture();
+  const slide = document.slides[0];
+  document.theme.layouts.push({
+    id: "layout-audit-two-region",
+    name: "Audit two region",
+    category: "content",
+    masterId: document.theme.masters[0]?.id,
+    regions: [
+      {
+        id: "layout-audit-title",
+        name: "Title",
+        role: "title",
+        frame: { x: 0.7, y: 0.45, width: 11.9, height: 0.8 },
+        accepts: ["text", "shape"],
+        required: true,
+      },
+      {
+        id: "layout-audit-body",
+        name: "Body",
+        role: "body",
+        frame: { x: 1.1, y: 1.8, width: 11.1, height: 4.8 },
+        accepts: [
+          "text",
+          "shape",
+          "image",
+          "icon",
+          "chart",
+          "table",
+          "timeline",
+          "metric",
+          "quote",
+        ],
+      },
+    ],
+  });
+  const operations = createApplySlideLayoutOperations(
+    document,
+    slide.id,
+    "layout-audit-two-region",
+    ids,
+  );
+  document = applyStudioOperations(document, operations).document;
+  const outputSlide = document.slides[0];
+  const title = outputSlide.elements.find(
+    (element) =>
+      element.role === "slide-title" || element.role === "deck-title",
+  );
+  assert.equal(outputSlide.layoutId, "layout-audit-two-region");
+  assert.ok(title);
+  assert.ok(title.frame.x >= 0.7 && title.frame.y >= 0.45);
+  assert.ok(title.frame.x + title.frame.width <= 12.6 + 0.001);
+  assert.ok(title.frame.y + title.frame.height <= 1.25 + 0.001);
+  assert.ok(
+    outputSlide.elements.some(
+      (element) =>
+        element.id !== title.id && element.frame.y >= 1.8,
+    ),
+  );
 });

@@ -21,13 +21,26 @@ import type {
 } from "./studio-types";
 import type { GeneratePptxOptions } from "./types";
 import { resolveStudioImageLayout } from "./studio-image-layout";
+import {
+  validatePptxPackage,
+  type PptxPackageValidationReport,
+} from "./pptx-package-validator";
 import { resolveStudioSlideScene } from "./studio-scene";
 import { resolveStudioElementTokens } from "./studio-tokens";
 
-const OUTPUT_WIDTH = 13.333;
-const OUTPUT_HEIGHT = 7.5;
 const PPTX_MIME =
   "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+
+export class StudioPptxPackageValidationError extends Error {
+  readonly code = "INVALID_PPTX_PACKAGE";
+  readonly report: PptxPackageValidationReport;
+
+  constructor(report: PptxPackageValidationReport) {
+    super(`Generated PPTX package failed validation: ${report.errors.join(" ")}`);
+    this.name = "StudioPptxPackageValidationError";
+    this.report = report;
+  }
+}
 
 type PptxConstructor = typeof PptxGenJSImport;
 type PptxSlide = PptxGenJSType.Slide;
@@ -171,6 +184,24 @@ function scaledFrame(
   };
 }
 
+function hyperlinkProps(
+  element: StudioElement,
+  context: RenderContext,
+): PptxGenJSType.HyperlinkProps | undefined {
+  const hyperlink = element.hyperlink;
+  if (!hyperlink) return undefined;
+  if (hyperlink.url && /^(?:https?:\/\/|mailto:)/iu.test(hyperlink.url)) {
+    return { url: hyperlink.url, tooltip: hyperlink.tooltip };
+  }
+  if (hyperlink.slideId) {
+    const index = context.document.slides.findIndex(
+      (slide) => slide.id === hyperlink.slideId,
+    );
+    if (index >= 0) return { slide: index + 1, tooltip: hyperlink.tooltip };
+  }
+  return undefined;
+}
+
 function textBase(
   style: StudioTextStyle,
   opacity: number,
@@ -222,6 +253,7 @@ function elementTextOptions(
     ...frame,
     ...textBase(style, element.opacity),
     objectName: element.id,
+    hyperlink: hyperlinkProps(element, context),
     rotate: clamp(element.rotation, -360, 360),
     margin: 0,
     breakLine: false,
@@ -308,6 +340,7 @@ function renderShape(
   const options: PptxGenJSType.ShapeProps = {
     ...frame,
     objectName: element.id,
+    hyperlink: hyperlinkProps(element, context),
     rotate: clamp(element.rotation, -360, 360),
     fill: isLine
       ? {
@@ -387,6 +420,7 @@ function renderImagePlaceholder(
   context.slide.addShape(context.pptx.ShapeType.rect, {
     ...frame,
     objectName: `${element.id}-placeholder`,
+    hyperlink: hyperlinkProps(element, context),
     fill: fillProps(
       element.style?.fill,
       element.opacity,
@@ -411,6 +445,7 @@ function renderImagePlaceholder(
   context.slide.addText(element.altText?.trim() || "图片素材待嵌入", {
     ...frame,
     objectName: `${element.id}-placeholder-label`,
+    hyperlink: hyperlinkProps(element, context),
     fontFace: context.document.theme.fonts.body,
     fontSize: 12,
     color: hexColor(context.document.theme.colors.muted),
@@ -464,6 +499,7 @@ function renderImage(
     h: hasCrop ? virtualHeight : frame.h,
     data,
     objectName: element.id,
+    hyperlink: hyperlinkProps(element, context),
     altText: element.altText?.trim() || element.name,
     rotate: clamp(element.rotation, -360, 360),
     transparency: elementTransparency(element.opacity),
@@ -492,6 +528,7 @@ function renderIcon(
   context.slide.addText(content, {
     ...frame,
     objectName: element.id,
+    hyperlink: hyperlinkProps(element, context),
     fontFace: context.document.theme.fonts.fallback[0] || "Segoe UI Symbol",
     fontSize: Math.max(10, Math.min(frame.w, frame.h) * 48),
     color: hexColor(element.color, context.document.theme.colors.primary),
@@ -565,6 +602,7 @@ function renderChart(
         ].map((item) => hexColor(item))[index % 6],
   );
   const frame = scaledFrame(element.frame, context);
+  const labelSuffix = element.valueSuffix?.replace(/"/g, '""');
   context.slide.addChart(chartName(context.pptx, element), data, {
     ...frame,
     objectName: element.id,
@@ -578,8 +616,11 @@ function renderChart(
     showPercent: Boolean(element.showLabels) && radial,
     dataLabelPosition: radial ? "bestFit" : "outEnd",
     dataLabelColor: hexColor(context.document.theme.colors.text),
-    dataLabelFormatCode: element.valueSuffix
-      ? `0${element.valueSuffix}`
+    // A literal suffix must be quoted in an Office number format. Using `0%`
+    // tells PowerPoint to multiply the stored value by 100, so 31 becomes
+    // 3100%. The Studio model stores display values (31 + "%"), not ratios.
+    dataLabelFormatCode: labelSuffix
+      ? `#,##0"${labelSuffix}"`
       : "#,##0",
     catAxisLabelColor: hexColor(context.document.theme.colors.muted),
     catAxisLabelFontFace: context.document.theme.fonts.body,
@@ -675,6 +716,7 @@ function tableCell(
         : undefined,
       align: style?.align ?? "left",
       valign: style?.verticalAlign ?? "middle",
+      hyperlink: hyperlinkProps(element, context),
       fill: {
         color: hexColor(style?.fill, stripedFill),
         transparency: elementTransparency(
@@ -724,6 +766,7 @@ function renderTable(
             pt: element.style?.stroke?.width ?? 0.5,
           },
           valign: "middle" as const,
+          hyperlink: hyperlinkProps(element, context),
           margin: 4,
         },
       })),
@@ -775,6 +818,7 @@ function renderMetric(
       {
         ...frame,
         objectName: `${element.id}-background`,
+        hyperlink: hyperlinkProps(element, context),
         fill: fillProps(
           element.style.fill,
           element.opacity,
@@ -798,6 +842,7 @@ function renderMetric(
     h: valueHeight,
     ...textBase(element.valueStyle, element.opacity),
     objectName: `${element.id}-value`,
+    hyperlink: hyperlinkProps(element, context),
     margin: 0,
     fit: "shrink",
   });
@@ -808,6 +853,7 @@ function renderMetric(
     h: Math.max(0.1, frame.h - valueHeight - changeHeight),
     ...textBase(element.labelStyle, element.opacity),
     objectName: `${element.id}-label`,
+    hyperlink: hyperlinkProps(element, context),
     margin: 0,
     fit: "shrink",
   });
@@ -826,6 +872,7 @@ function renderMetric(
       w: frame.w,
       h: changeHeight,
       objectName: `${element.id}-change`,
+      hyperlink: hyperlinkProps(element, context),
       fontFace: context.document.theme.fonts.body,
       fontSize: 10,
       bold: true,
@@ -850,6 +897,7 @@ function renderQuote(
       {
         ...frame,
         objectName: `${element.id}-background`,
+        hyperlink: hyperlinkProps(element, context),
         fill: fillProps(
           element.style.fill,
           element.opacity,
@@ -887,6 +935,7 @@ function renderQuote(
     h: Math.max(0.1, frame.h - attributionHeight),
     ...textBase(element.quoteStyle, element.opacity),
     objectName: `${element.id}-quote`,
+    hyperlink: hyperlinkProps(element, context),
     margin: 0,
     fit: "shrink",
   });
@@ -905,6 +954,7 @@ function renderQuote(
       h: attributionHeight,
       ...textBase(style, element.opacity),
       objectName: `${element.id}-attribution`,
+      hyperlink: hyperlinkProps(element, context),
       align: style.align ?? "right",
       valign: style.verticalAlign ?? "bottom",
       margin: 0,
@@ -964,6 +1014,7 @@ function renderHorizontalTimeline(
       w: markerSize,
       h: markerSize,
       objectName: `${element.id}-${item.id}-marker`,
+      hyperlink: hyperlinkProps(element, context),
       fill: {
         color: itemColor,
         transparency: elementTransparency(element.opacity),
@@ -980,6 +1031,7 @@ function renderHorizontalTimeline(
       w: slotWidth * 0.92,
       h: Math.max(0.1, baselineY - frame.y - markerSize * 0.65),
       objectName: `${element.id}-${item.id}-date`,
+      hyperlink: hyperlinkProps(element, context),
       fontFace: context.document.theme.fonts.heading,
       fontSize: 11,
       bold: item.status === "current",
@@ -1000,6 +1052,7 @@ function renderHorizontalTimeline(
         w: slotWidth * 0.92,
         h: Math.max(0.1, frame.y + frame.h - baselineY - markerSize * 0.65),
         objectName: `${element.id}-${item.id}-detail`,
+        hyperlink: hyperlinkProps(element, context),
         fontFace: context.document.theme.fonts.body,
         fontSize: 9,
         color: hexColor(context.document.theme.colors.muted),
@@ -1050,6 +1103,7 @@ function renderVerticalTimeline(
       w: markerSize,
       h: markerSize,
       objectName: `${element.id}-${item.id}-marker`,
+      hyperlink: hyperlinkProps(element, context),
       fill: {
         color: itemColor,
         transparency: elementTransparency(element.opacity),
@@ -1072,6 +1126,7 @@ function renderVerticalTimeline(
         w: Math.max(0.1, frame.x + frame.w - ruleX - markerSize),
         h: slotHeight * 0.84,
         objectName: `${element.id}-${item.id}-detail`,
+        hyperlink: hyperlinkProps(element, context),
         fontFace: context.document.theme.fonts.body,
         fontSize: 10,
         bold: item.status === "current",
@@ -1156,8 +1211,8 @@ function renderSlide(
     pptx,
     slide: outputSlide,
     document,
-    scaleX: OUTPUT_WIDTH / Math.max(0.001, document.canvas.width),
-    scaleY: OUTPUT_HEIGHT / Math.max(0.001, document.canvas.height),
+    scaleX: 1,
+    scaleY: 1,
   };
   scene.elements.forEach(({ element }) => renderElement(element, context));
   if (options.includeSpeakerNotes !== false) {
@@ -1165,7 +1220,7 @@ function renderSlide(
   }
 }
 
-/** Build a 16:9 editable PowerPoint directly from the Studio object model. */
+/** Build an editable PowerPoint at the document's declared page size. */
 export function buildStudioPresentation(
   document: StudioDocument,
   options: GeneratePptxOptions = {},
@@ -1174,12 +1229,14 @@ export function buildStudioPresentation(
     throw new Error("Studio 文档无效，无法导出 PowerPoint。");
   }
   const pptx = new PptxGenJS();
+  const outputWidth = clamp(document.canvas.width, 1, 100);
+  const outputHeight = clamp(document.canvas.height, 1, 100);
   pptx.defineLayout({
-    name: "CHENGUANG_STUDIO_WIDE",
-    width: OUTPUT_WIDTH,
-    height: OUTPUT_HEIGHT,
+    name: "CHENGUANG_STUDIO_DOCUMENT",
+    width: outputWidth,
+    height: outputHeight,
   });
-  pptx.layout = "CHENGUANG_STUDIO_WIDE";
+  pptx.layout = "CHENGUANG_STUDIO_DOCUMENT";
   pptx.author = options.author ?? document.author ?? "呈光 AI";
   pptx.company = document.company ?? "";
   pptx.subject = document.subject ?? document.subtitle ?? "";
@@ -1204,15 +1261,30 @@ export async function exportStudioPptxBlob(
     outputType: "blob",
     compression: true,
   });
-  if (output instanceof Blob) return output;
-  if (output instanceof ArrayBuffer)
-    return new Blob([output], { type: PPTX_MIME });
-  if (output instanceof Uint8Array) {
+  let blob: Blob | undefined;
+  if (output instanceof Blob) blob = output;
+  else if (output instanceof ArrayBuffer)
+    blob = new Blob([output], { type: PPTX_MIME });
+  else if (output instanceof Uint8Array) {
     const bytes = new Uint8Array(output.byteLength);
     bytes.set(output);
-    return new Blob([bytes], { type: PPTX_MIME });
+    blob = new Blob([bytes], { type: PPTX_MIME });
   }
-  throw new Error("PptxGenJS 返回了无法识别的输出格式。");
+  if (!blob) throw new Error("PptxGenJS 返回了无法识别的输出格式。");
+  const report = await validatePptxPackage(blob, {
+    allowExternalHyperlinks: true,
+    allowSafeChartWorkbooks: true,
+    expectations: {
+      slideCount: document.slides.length,
+      notesCount:
+        options.includeSpeakerNotes === false ? undefined : document.slides.length,
+      hiddenSlideCount: document.slides.filter((slide) => slide.hidden).length,
+      widthInches: document.canvas.width,
+      heightInches: document.canvas.height,
+    },
+  });
+  if (!report.valid) throw new StudioPptxPackageValidationError(report);
+  return blob;
 }
 
 /** Download in a browser, or write to disk when invoked in Node. */
@@ -1239,5 +1311,6 @@ export async function generateStudioPptx(
     window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
     return;
   }
+  await exportStudioPptxBlob(document, options);
   await pptx.writeFile({ fileName, compression: true });
 }

@@ -15,7 +15,7 @@ import {
   Trash2,
   Type,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
 import type {
   StudioComponent,
@@ -27,13 +27,17 @@ import type {
   StudioThemeColors,
 } from "@/lib/studio-types";
 import { bindDefaultStudioTokens } from "@/lib/studio-tokens";
+import {
+  commitHexDraft,
+  sanitizeHexDraft,
+} from "@/lib/ux-reliability";
 
 type TemplateTab = "theme" | "layouts" | "masters" | "components" | "brand";
 
 export interface TemplateDesignerProps {
   document: StudioDocument;
   onClose: () => void;
-  onSave: (document: StudioDocument, message: string) => void;
+  onSave: (document: StudioDocument, message: string) => Promise<boolean>;
   onSavePersonalTemplate: (document: StudioDocument) => void;
   onDownloadPackage: (document: StudioDocument) => void;
 }
@@ -71,11 +75,7 @@ function uid(prefix: string): string {
 }
 
 function cleanHex(value: string): string {
-  const cleaned = value
-    .replace(/^#/, "")
-    .replace(/[^0-9a-f]/gi, "")
-    .slice(0, 6);
-  return cleaned.length === 6 ? cleaned.toUpperCase() : "000000";
+  return commitHexDraft(value, "000000").value;
 }
 
 function color(value: string): string {
@@ -297,6 +297,100 @@ function NumberField({
   );
 }
 
+function HexDraftInput({
+  value,
+  onCommit,
+  className,
+  ariaLabel,
+}: {
+  value: string;
+  onCommit: (value: string) => void;
+  className?: string;
+  ariaLabel: string;
+}) {
+  const [draft, setDraft] = useState(() => sanitizeHexDraft(value));
+  const [editing, setEditing] = useState(false);
+  const commit = () => {
+    const result = commitHexDraft(draft, value);
+    setDraft(result.value);
+    setEditing(false);
+    if (result.valid && result.value !== cleanHex(value)) {
+      onCommit(result.value);
+    }
+  };
+  return (
+    <input
+      className={className}
+      value={editing ? draft : sanitizeHexDraft(value)}
+      onFocus={() => {
+        setDraft(sanitizeHexDraft(value));
+        setEditing(true);
+      }}
+      onChange={(event) => setDraft(sanitizeHexDraft(event.target.value))}
+      onBlur={commit}
+      onKeyDown={(event) => {
+        if (event.key === "Enter") event.currentTarget.blur();
+      }}
+      aria-label={ariaLabel}
+      inputMode="text"
+      maxLength={6}
+      spellCheck={false}
+    />
+  );
+}
+
+function ColorListDraftInput({
+  value,
+  onCommit,
+  ariaLabel,
+}: {
+  value: string[];
+  onCommit: (value: string[]) => void;
+  ariaLabel: string;
+}) {
+  const serialized = value.join(", ");
+  const [draft, setDraft] = useState(serialized);
+  const [editing, setEditing] = useState(false);
+  const commit = () => {
+    const tokens = draft
+      .split(",")
+      .map((item) => item.trim())
+      .filter(Boolean);
+    if (!tokens.length) {
+      setDraft("");
+      setEditing(false);
+      onCommit([]);
+      return;
+    }
+    const parsed = tokens.map((token) => commitHexDraft(token, "000000"));
+    if (parsed.some((item) => !item.valid)) {
+      setDraft(serialized);
+      setEditing(false);
+      return;
+    }
+    const next = parsed.map((item) => item.value);
+    setDraft(next.join(", "));
+    setEditing(false);
+    onCommit(next);
+  };
+  return (
+    <input
+      value={editing ? draft : serialized}
+      onFocus={() => {
+        setDraft(serialized);
+        setEditing(true);
+      }}
+      onChange={(event) => setDraft(event.target.value)}
+      onBlur={commit}
+      onKeyDown={(event) => {
+        if (event.key === "Enter") event.currentTarget.blur();
+      }}
+      aria-label={ariaLabel}
+      spellCheck={false}
+    />
+  );
+}
+
 function ThemePanel({
   draft,
   setDraft,
@@ -349,11 +443,11 @@ function ThemePanel({
                   <b>{COLOR_LABELS[token as keyof StudioThemeColors]}</b>
                   <small>{token}</small>
                 </span>
-                <input
+                <HexDraftInput
                   className="td-hex-input"
                   value={value}
-                  onChange={(event) => updateColor(token, event.target.value)}
-                  aria-label={`${token} 色值`}
+                  onCommit={(next) => updateColor(token, next)}
+                  ariaLabel={`${token} 色值`}
                 />
               </label>
             ))}
@@ -973,19 +1067,20 @@ function CollectionPanel({
                   })
                 }
               />
-              <input
+              <HexDraftInput
                 value={
                   selected.background?.color || draft.theme.colors.background
                 }
-                onChange={(event) =>
+                onCommit={(value) =>
                   update({
                     background: {
                       type: "solid",
-                      color: cleanHex(event.target.value),
+                      color: value,
                       opacity: 1,
                     },
                   })
                 }
+                ariaLabel="母版背景色值"
               />
             </div>
           </Field>
@@ -1440,29 +1535,17 @@ function BrandPanel({
             />
           </Field>
           <Field label="偏好色" hint="HEX，以逗号分隔">
-            <input
-              value={draft.brand.preferredColors.join(", ")}
-              onChange={(event) =>
-                setBrand({
-                  preferredColors: event.target.value
-                    .split(",")
-                    .map(cleanHex)
-                    .filter(Boolean),
-                })
-              }
+            <ColorListDraftInput
+              value={draft.brand.preferredColors}
+              onCommit={(preferredColors) => setBrand({ preferredColors })}
+              ariaLabel="品牌偏好色"
             />
           </Field>
           <Field label="禁用色" hint="HEX，以逗号分隔">
-            <input
-              value={draft.brand.forbiddenColors.join(", ")}
-              onChange={(event) =>
-                setBrand({
-                  forbiddenColors: event.target.value
-                    .split(",")
-                    .map(cleanHex)
-                    .filter(Boolean),
-                })
-              }
+            <ColorListDraftInput
+              value={draft.brand.forbiddenColors}
+              onCommit={(forbiddenColors) => setBrand({ forbiddenColors })}
+              ariaLabel="品牌禁用色"
             />
           </Field>
         </div>
@@ -1496,13 +1579,16 @@ export function TemplateDesigner({
   onDownloadPackage,
 }: TemplateDesignerProps) {
   const [draft, setDraft] = useState(() => cloneDocument(document));
+  const [baseline, setBaseline] = useState(() => cloneDocument(document));
   const [tab, setTab] = useState<TemplateTab>("theme");
   const [saved, setSaved] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState(false);
   const hasChanges = useMemo(
     () =>
-      JSON.stringify(draft.theme) !== JSON.stringify(document.theme) ||
-      JSON.stringify(draft.brand) !== JSON.stringify(document.brand),
-    [draft, document],
+      JSON.stringify(draft.theme) !== JSON.stringify(baseline.theme) ||
+      JSON.stringify(draft.brand) !== JSON.stringify(baseline.brand),
+    [draft, baseline],
   );
   const tabs: Array<{ id: TemplateTab; label: string; icon: React.ReactNode }> =
     [
@@ -1512,21 +1598,50 @@ export function TemplateDesigner({
       { id: "components", label: "组件", icon: <Box size={17} /> },
       { id: "brand", label: "品牌包", icon: <Shapes size={17} /> },
     ];
-  const save = () => {
-    onSave(
-      {
-        ...bindDefaultStudioTokens(draft),
-        updatedAt: new Date().toISOString(),
-      },
-      "模板系统已更新",
-    );
+  useEffect(() => {
+    if (!hasChanges) return;
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    return () => window.removeEventListener("beforeunload", handleBeforeUnload);
+  }, [hasChanges]);
+  const requestClose = () => {
+    if (
+      hasChanges &&
+      !window.confirm("模板还有未保存修改。确定放弃这些修改并返回编辑器吗？")
+    ) {
+      return;
+    }
+    onClose();
+  };
+  const save = async () => {
+    const savedDocument = {
+      ...bindDefaultStudioTokens(draft),
+      updatedAt: new Date().toISOString(),
+    };
+    setSaving(true);
+    setSaveError(false);
+    let persistent = false;
+    try {
+      persistent = await onSave(savedDocument, "模板系统已更新");
+    } catch {
+      persistent = false;
+    }
+    setSaving(false);
+    if (!persistent) {
+      setSaveError(true);
+      return;
+    }
+    setBaseline(cloneDocument(savedDocument));
     setSaved(true);
     window.setTimeout(() => setSaved(false), 1800);
   };
   return (
     <main className="template-designer">
       <header className="td-topbar">
-        <button className="td-back" onClick={onClose}>
+        <button className="td-back" onClick={requestClose}>
           <ArrowLeft size={18} />
           返回编辑器
         </button>
@@ -1544,7 +1659,15 @@ export function TemplateDesigner({
           />
         </div>
         <div className="td-top-actions">
-          <span>{hasChanges ? "有未保存修改" : "所有修改已保存"}</span>
+          <span>
+            {saving
+              ? "正在保存到设备…"
+              : saveError
+                ? "未安全保存，请重试"
+                : hasChanges
+                  ? "有未保存修改"
+                  : "所有修改已保存到设备"}
+          </span>
           <button
             onClick={() =>
               onSavePersonalTemplate(bindDefaultStudioTokens(draft))
@@ -1559,9 +1682,19 @@ export function TemplateDesigner({
             <Download size={16} />
             下载投稿包
           </button>
-          <button className="td-save" disabled={!hasChanges} onClick={save}>
+          <button
+            className="td-save"
+            disabled={!hasChanges || saving}
+            onClick={() => void save()}
+          >
             {saved ? <Check size={17} /> : <Save size={17} />}
-            {saved ? "已保存" : "保存到项目"}
+            {saving
+              ? "正在保存"
+              : saved
+                ? "已保存"
+                : saveError
+                  ? "重试保存"
+                  : "保存到项目"}
           </button>
         </div>
       </header>

@@ -1,6 +1,6 @@
 "use client";
 
-import { Image as ImageIcon, Lock, Table2 } from "lucide-react";
+import { Image as ImageIcon, Lock, RotateCw, Table2 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import type {
@@ -19,14 +19,40 @@ import {
 } from "@/lib/studio-scene";
 import { resolveStudioElementTokens } from "@/lib/studio-tokens";
 import { resolveStudioImageLayout } from "@/lib/studio-image-layout";
+import {
+  resizeStudioBounds,
+  rotateStudioFrames,
+  scaleStudioFrames,
+  snapStudioBounds,
+  studioFramesInMarquee,
+  studioGroupMemberIds,
+  studioSelectionBounds,
+  translateStudioFrames,
+  type StudioGuide,
+  type StudioResizeHandle,
+} from "@/lib/studio-interactions";
 
 type DragState = {
-  elementId: string;
-  mode: "move" | "resize";
+  elementIds: string[];
+  mode: "move" | "resize" | "rotate";
+  handle?: StudioResizeHandle;
   startX: number;
   startY: number;
-  startFrame: StudioFrame;
+  startFrames: Record<string, StudioFrame>;
+  startRotations: Record<string, number>;
+  startBounds: StudioFrame;
+  startAngle?: number;
   pixelsPerInch: number;
+};
+
+type MarqueeState = {
+  startX: number;
+  startY: number;
+  currentX: number;
+  currentY: number;
+  additive: boolean;
+  canvasLeft: number;
+  canvasTop: number;
 };
 
 export interface StudioCanvasProps {
@@ -36,8 +62,11 @@ export interface StudioCanvasProps {
   zoom: number;
   showGrid: boolean;
   showSafeArea: boolean;
-  onSelectElement: (id: string | null, additive?: boolean) => void;
-  onCommitFrame: (elementId: string, frame: StudioFrame) => void;
+  onSelectElements: (ids: string[], additive?: boolean) => void;
+  onCommitTransforms: (
+    changes: Record<string, { frame?: StudioFrame; rotation?: number }>,
+  ) => void;
+  onCommitText: (elementId: string, text: string) => void;
 }
 
 function color(value: string | undefined, fallback = "transparent"): string {
@@ -89,6 +118,16 @@ function elementBoxStyle(
   pixelsPerInch: number,
 ): React.CSSProperties {
   const shadow = element.style?.shadow;
+  const shape = element.type === "shape" ? element.shape : undefined;
+  const clippedShape =
+    shape === "arrow"
+      ? "polygon(0 24%, 68% 24%, 68% 0, 100% 50%, 68% 100%, 68% 76%, 0 76%)"
+      : shape === "triangle"
+        ? "polygon(50% 0, 100% 100%, 0 100%)"
+        : shape === "hexagon"
+          ? "polygon(25% 0, 75% 0, 100% 50%, 75% 100%, 25% 100%, 0 50%)"
+          : undefined;
+  const isLine = shape === "line";
   return {
     left: frame.x * pixelsPerInch,
     top: frame.y * pixelsPerInch,
@@ -97,14 +136,26 @@ function elementBoxStyle(
     opacity: element.opacity,
     transform: `rotate(${element.rotation}deg)`,
     zIndex: element.zIndex,
-    background: fillCss(element.style),
+    background: isLine ? "transparent" : fillCss(element.style),
     border:
-      element.style?.stroke && element.style.stroke.width > 0
+      !isLine && !clippedShape && element.style?.stroke && element.style.stroke.width > 0
         ? `${(element.style.stroke.width * pixelsPerInch) / 72}px ${element.style.stroke.dash === "dot" ? "dotted" : element.style.stroke.dash === "dash" ? "dashed" : "solid"} ${color(element.style.stroke.color)}`
         : undefined,
-    borderRadius: element.style?.cornerRadius
-      ? element.style.cornerRadius * pixelsPerInch
-      : undefined,
+    borderRadius:
+      shape === "ellipse"
+        ? "50%"
+        : element.style?.cornerRadius
+          ? element.style.cornerRadius * pixelsPerInch
+          : undefined,
+    clipPath: clippedShape,
+    ["--studio-shape-stroke" as string]: color(
+      element.style?.stroke?.color,
+      "#151723",
+    ),
+    ["--studio-shape-stroke-width" as string]: `${Math.max(
+      1,
+      ((element.style?.stroke?.width ?? 1.5) * pixelsPerInch) / 72,
+    )}px`,
     boxShadow: shadow
       ? `${shadow.offsetX * pixelsPerInch}px ${shadow.offsetY * pixelsPerInch}px ${shadow.blur * pixelsPerInch}px ${color(shadow.color)}${Math.round(
           shadow.opacity * 255,
@@ -120,20 +171,18 @@ function ChartPreview({ element }: { element: StudioChartElement }) {
     .flatMap((series) => series.values)
     .filter(Number.isFinite);
   const max = Math.max(1, ...values.map((value) => Math.abs(value)));
+  const palette = [
+    "#655ceb",
+    "#19b8aa",
+    "#ff806e",
+    "#f2c94c",
+    "#4386e8",
+    "#9f75e8",
+  ];
   const first = element.series[0];
   if (!first?.values.length)
     return <div className="studio-empty-element">添加图表数据</div>;
   if (element.chartType === "line" || element.chartType === "area") {
-    const points = first.values
-      .map((value, index) => {
-        const x =
-          first.values.length === 1
-            ? 50
-            : (index / (first.values.length - 1)) * 100;
-        const y = 92 - (Math.max(0, value) / max) * 78;
-        return `${x},${y}`;
-      })
-      .join(" ");
     return (
       <div className="studio-chart studio-chart-line">
         <svg
@@ -141,13 +190,33 @@ function ChartPreview({ element }: { element: StudioChartElement }) {
           preserveAspectRatio="none"
           aria-label="折线图预览"
         >
-          <polyline
-            points={points}
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="3"
-            vectorEffect="non-scaling-stroke"
-          />
+          {element.series.map((series, seriesIndex) => (
+            <polyline
+              key={`${element.id}-series-${seriesIndex}`}
+              points={series.values
+                .map((value, index) => {
+                  const x =
+                    series.values.length === 1
+                      ? 50
+                      : (index / (series.values.length - 1)) * 100;
+                  const y = 92 - (Math.max(0, value) / max) * 78;
+                  return `${x},${y}`;
+                })
+                .join(" ")}
+              fill={
+                element.chartType === "area"
+                  ? color(series.color, palette[seriesIndex % palette.length])
+                  : "none"
+              }
+              fillOpacity={element.chartType === "area" ? 0.12 : undefined}
+              stroke={color(
+                series.color,
+                palette[seriesIndex % palette.length],
+              )}
+              strokeWidth="2"
+              vectorEffect="non-scaling-stroke"
+            />
+          ))}
         </svg>
         <div className="studio-chart-labels">
           {element.categories.map((item) => (
@@ -160,14 +229,6 @@ function ChartPreview({ element }: { element: StudioChartElement }) {
   if (element.chartType === "pie" || element.chartType === "doughnut") {
     const total =
       first.values.reduce((sum, value) => sum + Math.max(0, value), 0) || 1;
-    const palette = [
-      "#655ceb",
-      "#19b8aa",
-      "#ff806e",
-      "#f2c94c",
-      "#4386e8",
-      "#9f75e8",
-    ];
     const segments = first.values.map((value, index) => {
       const start = first.values
         .slice(0, index)
@@ -200,21 +261,35 @@ function ChartPreview({ element }: { element: StudioChartElement }) {
     <div
       className={`studio-chart studio-chart-bars ${element.chartType === "bar" ? "horizontal" : ""}`}
     >
-      {first.values.map((value, index) => (
-        <div key={`${element.id}-${index}`} className="studio-chart-bar-wrap">
-          <i
-            style={
-              element.chartType === "bar"
-                ? { width: `${Math.max(3, (Math.abs(value) / max) * 100)}%` }
-                : { height: `${Math.max(3, (Math.abs(value) / max) * 100)}%` }
-            }
-          />
-          {element.showLabels ? (
-            <small>
-              {value}
-              {element.valueSuffix}
-            </small>
-          ) : null}
+      {element.categories.map((category, categoryIndex) => (
+        <div key={`${element.id}-${category}`} className="studio-chart-bar-wrap">
+          <span className="studio-chart-bar-series">
+            {element.series.map((series, seriesIndex) => {
+              const value = series.values[categoryIndex] ?? 0;
+              return (
+                <i
+                  key={`${series.name}-${seriesIndex}`}
+                  title={`${series.name}: ${value}${element.valueSuffix ?? ""}`}
+                  style={{
+                    background: color(
+                      series.color,
+                      palette[seriesIndex % palette.length],
+                    ),
+                    ...(element.chartType === "bar"
+                      ? {
+                          width: `${Math.max(3, (Math.abs(value) / max) * 100)}%`,
+                          height: `${Math.max(3, 84 / element.series.length)}%`,
+                        }
+                      : {
+                          height: `${Math.max(3, (Math.abs(value) / max) * 100)}%`,
+                          width: `${Math.max(3, 84 / element.series.length)}%`,
+                        }),
+                  }}
+                />
+              );
+            })}
+          </span>
+          {element.showLabels ? <small>{category}</small> : null}
         </div>
       ))}
     </div>
@@ -242,7 +317,24 @@ function ElementContent({
           className="studio-element-text"
           style={textCss(element.textStyle, pixelsPerPoint)}
         >
-          {element.text || "双击或在右侧输入文字"}
+          {element.runs?.length &&
+          element.runs.map((run) => run.text).join("") === element.text
+            ? element.runs.map((run, index) => (
+                <span
+                  key={`${element.id}-run-${index}`}
+                  style={
+                    run.style
+                      ? textCss(
+                          { ...element.textStyle, ...run.style },
+                          pixelsPerPoint,
+                        )
+                      : undefined
+                  }
+                >
+                  {run.text}
+                </span>
+              ))
+            : element.text || "双击或在右侧输入文字"}
         </div>
       );
     case "shape":
@@ -299,7 +391,15 @@ function ElementContent({
     case "table":
       return (
         <div className="studio-table-wrap">
-          <table>
+          <table className={element.striped ? "striped" : undefined}>
+            <colgroup>
+              {element.columns.map((column) => (
+                <col
+                  key={column.key}
+                  style={column.width ? { width: column.width } : undefined}
+                />
+              ))}
+            </colgroup>
             <thead>
               {element.headerVisible ? (
                 <tr>
@@ -312,9 +412,43 @@ function ElementContent({
             <tbody>
               {element.rows.map((row, index) => (
                 <tr key={`${element.id}-${index}`}>
-                  {element.columns.map((column) => (
-                    <td key={column.key}>{cellValue(row[column.key])}</td>
-                  ))}
+                  {element.columns.map((column) => {
+                    const cell = row[column.key];
+                    const style = cell?.style;
+                    return (
+                      <td
+                        key={column.key}
+                        style={
+                          style
+                            ? {
+                                color: style.color
+                                  ? color(style.color)
+                                  : undefined,
+                                background: style.fill
+                                  ? color(style.fill)
+                                  : undefined,
+                                fontFamily: style.fontFamily,
+                                fontSize: style.fontSize
+                                  ? Math.max(
+                                      4,
+                                      style.fontSize * pixelsPerPoint,
+                                    )
+                                  : undefined,
+                                fontWeight: style.bold ? 750 : undefined,
+                                fontStyle: style.italic ? "italic" : undefined,
+                                textDecoration: style.underline
+                                  ? "underline"
+                                  : undefined,
+                                textAlign: style.align,
+                                verticalAlign: style.verticalAlign,
+                              }
+                            : undefined
+                        }
+                      >
+                        {cellValue(cell)}
+                      </td>
+                    );
+                  })}
                 </tr>
               ))}
             </tbody>
@@ -409,13 +543,124 @@ function ElementContent({
   }
 }
 
-function snap(value: number): number {
-  return Math.round(value * 20) / 20;
+function InlineTextEditor({
+  name,
+  value,
+  style,
+  onChange,
+  onCommit,
+  onCancel,
+}: {
+  name: string;
+  value: string;
+  style?: React.CSSProperties;
+  onChange: (value: string) => void;
+  onCommit: () => void;
+  onCancel: () => void;
+}) {
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+  const finishedRef = useRef(false);
+  const commitOnce = () => {
+    if (finishedRef.current) return;
+    finishedRef.current = true;
+    onCommit();
+  };
+  useEffect(() => {
+    inputRef.current?.focus();
+    inputRef.current?.setSelectionRange(value.length, value.length);
+    // Focus only once when entering inline-edit mode.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  return (
+    <textarea
+      ref={inputRef}
+      className="studio-inline-text-editor"
+      aria-label={`编辑文字：${name}`}
+      value={value}
+      style={style}
+      onPointerDown={(event) => event.stopPropagation()}
+      onChange={(event) => onChange(event.target.value)}
+      onBlur={commitOnce}
+      onKeyDown={(event) => {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          finishedRef.current = true;
+          onCancel();
+        } else if (
+          (event.ctrlKey || event.metaKey) &&
+          event.key === "Enter"
+        ) {
+          event.preventDefault();
+          commitOnce();
+        }
+      }}
+    />
+  );
 }
 
 function frameEquals(a: StudioFrame, b: StudioFrame): boolean {
   return (
     a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height
+  );
+}
+
+/** Static slide preview built from the exact resolved scene used by the canvas. */
+export function StudioCanvasThumbnail({
+  document: studioDocument,
+  slide,
+}: {
+  document: StudioDocument;
+  slide: StudioSlide;
+}) {
+  const scene = resolveStudioSlideScene(studioDocument, slide);
+  const pixelsPerInch = 160 / studioDocument.canvas.width;
+  const background =
+    scene.background?.type === "solid"
+      ? color(scene.background.color, color(studioDocument.theme.colors.background, "#fff"))
+      : color(studioDocument.theme.colors.background, "#fff");
+  return (
+    <div
+      className="studio-static-thumbnail"
+      style={{
+        aspectRatio: `${studioDocument.canvas.width}/${studioDocument.canvas.height}`,
+        background,
+      }}
+      aria-hidden="true"
+    >
+      {scene.elements.map((sceneElement) => {
+        if (!sceneElement.effectiveVisible) return null;
+        const element = resolveStudioElementTokens(
+          sceneElement.element,
+          studioDocument.theme,
+        );
+        return (
+          <div
+            key={`${sceneElement.source}:${element.id}`}
+            className="studio-static-thumbnail-element"
+            style={{
+              ...elementBoxStyle(element, element.frame, pixelsPerInch),
+              left: `${(element.frame.x / studioDocument.canvas.width) * 100}%`,
+              top: `${(element.frame.y / studioDocument.canvas.height) * 100}%`,
+              width: `${(element.frame.width / studioDocument.canvas.width) * 100}%`,
+              height: `${(element.frame.height / studioDocument.canvas.height) * 100}%`,
+            }}
+          >
+            <ElementContent
+              element={element}
+              pixelsPerInch={pixelsPerInch}
+              imageSource={
+                element.type === "image"
+                  ? element.source ||
+                    studioDocument.assets.find(
+                      (asset) => asset.id === element.assetId,
+                    )?.source
+                  : undefined
+              }
+            />
+          </div>
+        );
+      })}
+    </div>
   );
 }
 
@@ -426,14 +671,24 @@ export function StudioCanvas({
   zoom,
   showGrid,
   showSafeArea,
-  onSelectElement,
-  onCommitFrame,
+  onSelectElements,
+  onCommitTransforms,
+  onCommitText,
 }: StudioCanvasProps) {
   const canvasRef = useRef<HTMLDivElement>(null);
   const [drag, setDrag] = useState<DragState | null>(null);
   const [draftFrames, setDraftFrames] = useState<Record<string, StudioFrame>>(
     {},
   );
+  const [draftRotations, setDraftRotations] = useState<Record<string, number>>(
+    {},
+  );
+  const draftFramesRef = useRef<Record<string, StudioFrame>>({});
+  const draftRotationsRef = useRef<Record<string, number>>({});
+  const [guides, setGuides] = useState<StudioGuide[]>([]);
+  const [marquee, setMarquee] = useState<MarqueeState | null>(null);
+  const [editingTextId, setEditingTextId] = useState<string | null>(null);
+  const [editingText, setEditingText] = useState("");
   const canvasWidth = (960 * zoom) / 100;
   const canvasHeight =
     (canvasWidth * studioDocument.canvas.height) / studioDocument.canvas.width;
@@ -449,29 +704,99 @@ export function StudioCanvas({
     const move = (event: PointerEvent) => {
       const dx = (event.clientX - drag.startX) / drag.pixelsPerInch;
       const dy = (event.clientY - drag.startY) / drag.pixelsPerInch;
-      const next =
-        drag.mode === "move"
-          ? {
-              ...drag.startFrame,
-              x: snap(drag.startFrame.x + dx),
-              y: snap(drag.startFrame.y + dy),
-            }
-          : {
-              ...drag.startFrame,
-              width: Math.max(0.25, snap(drag.startFrame.width + dx)),
-              height: Math.max(0.2, snap(drag.startFrame.height + dy)),
-            };
-      setDraftFrames((current) => ({ ...current, [drag.elementId]: next }));
+      if (drag.mode === "move") {
+        let next = translateStudioFrames(
+          drag.startFrames,
+          { x: dx, y: dy },
+          studioDocument.canvas,
+        );
+        const bounds = studioSelectionBounds(
+          Object.values(next).map((frame) => ({ frame })),
+        );
+        if (bounds && !event.altKey) {
+          const selected = new Set(drag.elementIds);
+          const others = scene.elements
+            .filter(
+              (entry) =>
+                entry.source === "slide" &&
+                !selected.has(entry.element.id) &&
+                entry.effectiveVisible,
+            )
+            .map((entry) => entry.element.frame);
+          const snapped = snapStudioBounds(
+            bounds,
+            others,
+            studioDocument.canvas,
+            7 / drag.pixelsPerInch,
+          );
+          next = translateStudioFrames(next, snapped.delta, studioDocument.canvas);
+          setGuides(snapped.guides);
+        } else setGuides([]);
+        draftFramesRef.current = next;
+        setDraftFrames(next);
+      } else if (drag.mode === "resize" && drag.handle) {
+        const bounds = resizeStudioBounds(
+          drag.startBounds,
+          drag.handle,
+          { x: dx, y: dy },
+          { lockAspect: event.shiftKey, fromCenter: event.altKey },
+        );
+        const next = scaleStudioFrames(
+          drag.startFrames,
+          drag.startBounds,
+          bounds,
+        );
+        draftFramesRef.current = next;
+        setDraftFrames(next);
+      } else if (drag.mode === "rotate") {
+        const center = {
+          x: drag.startBounds.x + drag.startBounds.width / 2,
+          y: drag.startBounds.y + drag.startBounds.height / 2,
+        };
+        const current = Math.atan2(
+          event.clientY - (canvasRef.current?.getBoundingClientRect().top ?? 0) -
+            center.y * drag.pixelsPerInch,
+          event.clientX - (canvasRef.current?.getBoundingClientRect().left ?? 0) -
+            center.x * drag.pixelsPerInch,
+        );
+        let delta = ((current - (drag.startAngle ?? current)) * 180) / Math.PI;
+        if (event.shiftKey) delta = Math.round(delta / 15) * 15;
+        const nextFrames = rotateStudioFrames(
+          drag.startFrames,
+          drag.startBounds,
+          delta,
+        );
+        const nextRotations = Object.fromEntries(
+          drag.elementIds.map((id) => [
+            id,
+            (drag.startRotations[id] ?? 0) + delta,
+          ]),
+        );
+        draftFramesRef.current = nextFrames;
+        draftRotationsRef.current = nextRotations;
+        setDraftFrames(nextFrames);
+        setDraftRotations(nextRotations);
+      }
     };
     const finish = () => {
-      const next = draftFrames[drag.elementId];
-      if (next && !frameEquals(next, drag.startFrame))
-        onCommitFrame(drag.elementId, next);
-      setDraftFrames((current) => {
-        const copy = { ...current };
-        delete copy[drag.elementId];
-        return copy;
-      });
+      const changes = Object.fromEntries(
+        drag.elementIds.flatMap((id) => {
+          const frame = draftFramesRef.current[id];
+          const rotation = draftRotationsRef.current[id];
+          const changedFrame = frame && !frameEquals(frame, drag.startFrames[id]);
+          const changedRotation =
+            rotation !== undefined && rotation !== drag.startRotations[id];
+          return changedFrame || changedRotation
+            ? [[id, { ...(changedFrame ? { frame } : {}), ...(changedRotation ? { rotation } : {}) }]]
+            : [];
+        }),
+      );
+      if (Object.keys(changes).length) onCommitTransforms(changes);
+      draftFramesRef.current = {};
+      draftRotationsRef.current = {};
+      setDraftFrames({});
+      setDraftRotations({});
+      setGuides([]);
       setDrag(null);
     };
     window.addEventListener("pointermove", move);
@@ -480,24 +805,100 @@ export function StudioCanvas({
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", finish);
     };
-  }, [drag, draftFrames, onCommitFrame]);
+  }, [drag, onCommitTransforms, scene.elements, studioDocument.canvas]);
+
+  useEffect(() => {
+    if (!marquee) return;
+    const move = (event: PointerEvent) =>
+      setMarquee((current) =>
+        current
+          ? { ...current, currentX: event.clientX, currentY: event.clientY }
+          : current,
+      );
+    const finish = (event: PointerEvent) => {
+      const rect = canvasRef.current?.getBoundingClientRect();
+      if (rect) {
+        const left = Math.min(marquee.startX, event.clientX) - rect.left;
+        const top = Math.min(marquee.startY, event.clientY) - rect.top;
+        const width = Math.abs(event.clientX - marquee.startX);
+        const height = Math.abs(event.clientY - marquee.startY);
+        const ids = studioFramesInMarquee(
+          scene.elements
+            .filter(
+              (entry) => entry.source === "slide" && !entry.effectiveLocked,
+            )
+            .map((entry) => entry.element),
+          {
+            x: left / pixelsPerInch,
+            y: top / pixelsPerInch,
+            width: width / pixelsPerInch,
+            height: height / pixelsPerInch,
+          },
+        );
+        onSelectElements(ids, marquee.additive);
+      }
+      setMarquee(null);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", finish, { once: true });
+    window.addEventListener("pointercancel", finish, { once: true });
+    return () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", finish);
+    };
+  }, [marquee, onSelectElements, pixelsPerInch, scene.elements]);
 
   const startDrag = (
     event: React.PointerEvent,
     element: StudioElement,
     mode: DragState["mode"],
     effectiveLocked: boolean,
+    handle?: StudioResizeHandle,
   ) => {
     if (effectiveLocked) return;
     event.preventDefault();
     event.stopPropagation();
-    onSelectElement(element.id, event.shiftKey);
+    const elementIds = selectedElementIds.includes(element.id)
+      ? selectedElementIds
+      : studioGroupMemberIds(studioDocument, slide.id, element.id);
+    if (!selectedElementIds.includes(element.id))
+      onSelectElements([element.id], event.shiftKey);
+    const selected = scene.elements
+      .filter(
+        (entry) =>
+          entry.source === "slide" &&
+          elementIds.includes(entry.element.id) &&
+          !entry.effectiveLocked,
+      )
+      .map((entry) => entry.element);
+    const startFrames = Object.fromEntries(
+      selected.map((item) => [item.id, draftFrames[item.id] ?? item.frame]),
+    );
+    const startBounds = studioSelectionBounds(
+      Object.values(startFrames).map((frame) => ({ frame })),
+    );
+    if (!startBounds) return;
+    const rect = canvasRef.current?.getBoundingClientRect();
+    const centerX = (rect?.left ?? 0) +
+      (startBounds.x + startBounds.width / 2) * pixelsPerInch;
+    const centerY = (rect?.top ?? 0) +
+      (startBounds.y + startBounds.height / 2) * pixelsPerInch;
     setDrag({
-      elementId: element.id,
+      elementIds: Object.keys(startFrames),
       mode,
+      handle,
       startX: event.clientX,
       startY: event.clientY,
-      startFrame: draftFrames[element.id] ?? element.frame,
+      startFrames,
+      startRotations: Object.fromEntries(
+        selected.map((item) => [item.id, item.rotation]),
+      ),
+      startBounds,
+      startAngle:
+        mode === "rotate"
+          ? Math.atan2(event.clientY - centerY, event.clientX - centerX)
+          : undefined,
       pixelsPerInch,
     });
   };
@@ -509,6 +910,43 @@ export function StudioCanvas({
           color(studioDocument.theme.colors.background, "#fff"),
         )
       : color(studioDocument.theme.colors.background, "#fff");
+  const selectedSceneElements = scene.elements.filter(
+    (entry) =>
+      entry.source === "slide" &&
+      selectedElementIds.includes(entry.element.id) &&
+      !entry.effectiveLocked,
+  );
+  const selectionBounds = studioSelectionBounds(
+    selectedSceneElements.map((entry) => ({
+      frame: draftFrames[entry.element.id] ?? entry.element.frame,
+    })),
+  );
+  const selectionAnchor = selectedSceneElements[0];
+  const marqueeStyle = marquee
+    ? {
+        left:
+          Math.min(marquee.startX, marquee.currentX) -
+          marquee.canvasLeft,
+        top:
+          Math.min(marquee.startY, marquee.currentY) -
+          marquee.canvasTop,
+        width: Math.abs(marquee.currentX - marquee.startX),
+        height: Math.abs(marquee.currentY - marquee.startY),
+      }
+    : undefined;
+
+  const finishInlineEdit = () => {
+    if (!editingTextId) return;
+    const original = scene.elements.find(
+      (entry) => entry.element.id === editingTextId,
+    )?.element;
+    const originalText =
+      original?.type === "text" || original?.type === "shape"
+        ? original.text ?? ""
+        : "";
+    if (editingText !== originalText) onCommitText(editingTextId, editingText);
+    setEditingTextId(null);
+  };
 
   return (
     <div className="studio-canvas-scroll">
@@ -528,7 +966,18 @@ export function StudioCanvas({
           role="application"
           aria-label={`编辑页面：${slide.name}`}
           onPointerDown={(event) => {
-            if (event.currentTarget === event.target) onSelectElement(null);
+            if (event.currentTarget !== event.target) return;
+            event.preventDefault();
+            setEditingTextId(null);
+            setMarquee({
+              startX: event.clientX,
+              startY: event.clientY,
+              currentX: event.clientX,
+              currentY: event.clientY,
+              additive: event.shiftKey || event.ctrlKey || event.metaKey,
+              canvasLeft: event.currentTarget.getBoundingClientRect().left,
+              canvasTop: event.currentTarget.getBoundingClientRect().top,
+            });
           }}
         >
           {showSafeArea ? (
@@ -545,6 +994,10 @@ export function StudioCanvas({
               studioDocument.theme,
             );
             const frame = draftFrames[element.id] ?? element.frame;
+            const renderedElement =
+              draftRotations[element.id] === undefined
+                ? element
+                : { ...element, rotation: draftRotations[element.id] };
             const selected =
               sceneElement.source === "slide" &&
               selectedElementIds.includes(element.id);
@@ -552,20 +1005,35 @@ export function StudioCanvas({
               <div
                 key={`${sceneElement.source}:${element.id}`}
                 className={`studio-canvas-element ${selected ? "selected" : ""} ${sceneElement.effectiveLocked ? "locked" : ""} ${sceneElement.source === "master" ? "master-element" : ""}`}
-                style={elementBoxStyle(element, frame, pixelsPerInch)}
-                onPointerDown={(event) =>
+                style={elementBoxStyle(renderedElement, frame, pixelsPerInch)}
+                onPointerDown={(event) => {
+                  event.stopPropagation();
+                  if (editingTextId === element.id) return;
+                  if (sceneElement.source !== "slide") return;
+                  if (event.shiftKey || event.ctrlKey || event.metaKey) {
+                    event.preventDefault();
+                    onSelectElements([element.id], true);
+                    return;
+                  }
                   startDrag(
                     event,
                     element,
                     "move",
                     sceneElement.effectiveLocked,
+                  );
+                }}
+                onDoubleClick={(event) => {
+                  if (
+                    sceneElement.source !== "slide" ||
+                    sceneElement.effectiveLocked ||
+                    (element.type !== "text" && element.type !== "shape")
                   )
-                }
-                onClick={(event) => {
+                    return;
+                  event.preventDefault();
                   event.stopPropagation();
-                  if (sceneElement.source === "slide") {
-                    onSelectElement(element.id, event.shiftKey);
-                  }
+                  onSelectElements([element.id]);
+                  setEditingTextId(element.id);
+                  setEditingText(element.text ?? "");
                 }}
                 onKeyDown={(event) => {
                   if (
@@ -573,25 +1041,44 @@ export function StudioCanvas({
                     (event.key === "Enter" || event.key === " ")
                   ) {
                     event.preventDefault();
-                    onSelectElement(element.id, event.shiftKey);
+                    onSelectElements([element.id], event.shiftKey);
                   }
                 }}
-                role="button"
-                tabIndex={0}
+                role={sceneElement.source === "slide" ? "button" : undefined}
+                tabIndex={sceneElement.source === "slide" ? 0 : -1}
+                aria-selected={selected || undefined}
                 aria-label={`${element.name}，${element.type}`}
               >
-                <ElementContent
-                  element={element}
-                  pixelsPerInch={pixelsPerInch}
-                  imageSource={
-                    element.type === "image"
-                      ? element.source ||
-                        studioDocument.assets.find(
-                          (asset) => asset.id === element.assetId,
-                        )?.source
-                      : undefined
-                  }
-                />
+                {editingTextId === element.id &&
+                (element.type === "text" || element.type === "shape") ? (
+                  <InlineTextEditor
+                    name={element.name}
+                    value={editingText}
+                    style={
+                      element.type === "text"
+                        ? textCss(element.textStyle, pixelsPerInch / 72)
+                        : element.textStyle
+                          ? textCss(element.textStyle, pixelsPerInch / 72)
+                          : undefined
+                    }
+                    onChange={setEditingText}
+                    onCommit={finishInlineEdit}
+                    onCancel={() => setEditingTextId(null)}
+                  />
+                ) : (
+                  <ElementContent
+                    element={renderedElement}
+                    pixelsPerInch={pixelsPerInch}
+                    imageSource={
+                      element.type === "image"
+                        ? element.source ||
+                          studioDocument.assets.find(
+                            (asset) => asset.id === element.assetId,
+                          )?.source
+                        : undefined
+                    }
+                  />
+                )}
                 {selected ? (
                   <>
                     <span className="studio-selection-name">
@@ -601,25 +1088,71 @@ export function StudioCanvas({
                       <span className="studio-lock-indicator">
                         <Lock size={11} />
                       </span>
-                    ) : (
-                      <button
-                        className="studio-resize-handle"
-                        onPointerDown={(event) =>
-                          startDrag(
-                            event,
-                            element,
-                            "resize",
-                            sceneElement.effectiveLocked,
-                          )
-                        }
-                        aria-label="调整大小"
-                      />
-                    )}
+                    ) : null}
                   </>
                 ) : null}
               </div>
             );
           })}
+          {guides.map((guide, index) => (
+            <span
+              key={`${guide.axis}-${guide.position}-${index}`}
+              className={`studio-smart-guide ${guide.axis}`}
+              style={
+                guide.axis === "x"
+                  ? { left: guide.position * pixelsPerInch }
+                  : { top: guide.position * pixelsPerInch }
+              }
+            />
+          ))}
+          {selectionBounds && selectionAnchor ? (
+            <div
+              className="studio-selection-bounds"
+              style={{
+                left: selectionBounds.x * pixelsPerInch,
+                top: selectionBounds.y * pixelsPerInch,
+                width: selectionBounds.width * pixelsPerInch,
+                height: selectionBounds.height * pixelsPerInch,
+              }}
+              aria-label={`已选择 ${selectedSceneElements.length} 个元素`}
+            >
+              <button
+                className="studio-rotate-handle"
+                aria-label="旋转所选元素"
+                onPointerDown={(event) =>
+                  startDrag(
+                    event,
+                    selectionAnchor.element,
+                    "rotate",
+                    false,
+                  )
+                }
+              >
+                <RotateCw size={13} />
+              </button>
+              {(["nw", "n", "ne", "e", "se", "s", "sw", "w"] as const).map(
+                (handle) => (
+                  <button
+                    key={handle}
+                    className={`studio-transform-handle handle-${handle}`}
+                    aria-label={`从 ${handle} 方向缩放所选元素`}
+                    onPointerDown={(event) =>
+                      startDrag(
+                        event,
+                        selectionAnchor.element,
+                        "resize",
+                        false,
+                        handle,
+                      )
+                    }
+                  />
+                ),
+              )}
+            </div>
+          ) : null}
+          {marqueeStyle ? (
+            <div className="studio-selection-marquee" style={marqueeStyle} />
+          ) : null}
         </div>
       </div>
     </div>

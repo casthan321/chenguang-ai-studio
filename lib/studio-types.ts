@@ -82,6 +82,13 @@ export interface StudioBinding {
   source?: "legacy" | "ai" | "user" | "data";
 }
 
+/** A safe external link or an internal jump to another slide in this deck. */
+export interface StudioHyperlink {
+  url?: string;
+  slideId?: StudioId;
+  tooltip?: string;
+}
+
 /** Optional semantic design-token binding. Literal values stay as safe fallbacks. */
 export interface StudioTokenBindings {
   textColor?: string;
@@ -121,6 +128,7 @@ export interface StudioElementBase {
     | "decorative";
   altText?: string;
   binding?: StudioBinding;
+  hyperlink?: StudioHyperlink;
   tokenBindings?: StudioTokenBindings;
   style?: StudioElementStyle;
   metadata?: Record<string, JsonValue>;
@@ -546,7 +554,17 @@ export interface StudioQaIssue {
     | "TABLE_TOO_DENSE"
     | "MISSING_SOURCE"
     | "BRAND_CONSTRAINT"
-    | "MISSING_NOTES";
+    | "MISSING_NOTES"
+    | "INVISIBLE_LINE"
+    | "ROTATED_BOUNDS_RISK"
+    | "GRADIENT_EXPORT_APPROXIMATION"
+    | "CHART_PREVIEW_LIMITATION"
+    | "TABLE_PREVIEW_LIMITATION"
+    | "ROTATION_EXPORT_LIMITATION"
+    | "CHART_EXPORT_LIMITATION"
+    | "TABLE_EXPORT_LIMITATION"
+    | "INVALID_HYPERLINK"
+    | "HYPERLINK_EXPORT_LIMITATION";
   severity: StudioQaSeverity;
   message: string;
   slideId: StudioId;

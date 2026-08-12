@@ -4,8 +4,10 @@ export const PROJECT_INDEX_KEY = "chenguang-studio-project-index-v1";
 export const LEGACY_PROJECTS_KEY = "chenguang-studio-projects";
 
 const DATABASE_NAME = "chenguang-studio";
-const DATABASE_VERSION = 1;
+const DATABASE_VERSION = 2;
 const OBJECT_STORE = "projects";
+const VERSION_OBJECT_STORE = "project-versions";
+export const PROJECT_VERSION_LIMIT = 20;
 
 export interface StoredProject {
   id: string;
@@ -25,11 +27,37 @@ export interface ProjectSummary {
   qaScore: number;
 }
 
+export interface ProjectVersionCheckpoint {
+  id: string;
+  projectId: string;
+  label: string;
+  createdAt: string;
+  sourceRevision: string;
+  templateId: string;
+  byteSize: number;
+  document: StudioDocument;
+}
+
+export interface ProjectVersionSummary {
+  id: string;
+  projectId: string;
+  label: string;
+  createdAt: string;
+  sourceRevision: string;
+  templateId: string;
+  byteSize: number;
+  slideCount: number;
+}
+
 export interface ProjectBackend {
   getAll(): Promise<StoredProject[]>;
   get(id: string): Promise<StoredProject | undefined>;
   put(project: StoredProject): Promise<void>;
   delete(id: string): Promise<void>;
+  getVersions?(projectId: string): Promise<ProjectVersionCheckpoint[]>;
+  getVersion?(id: string): Promise<ProjectVersionCheckpoint | undefined>;
+  putVersion?(version: ProjectVersionCheckpoint): Promise<void>;
+  deleteVersion?(id: string): Promise<void>;
 }
 
 export interface LightweightStorage {
@@ -48,6 +76,13 @@ export interface ProjectStoreInitialization {
 export interface ProjectSaveResult {
   summary: ProjectSummary;
   persistent: boolean;
+  warning?: string;
+}
+
+export interface ProjectVersionSaveResult {
+  summary: ProjectVersionSummary;
+  persistent: boolean;
+  pruned: number;
   warning?: string;
 }
 
@@ -75,6 +110,27 @@ export function deserializeStoredProject(value: string): StoredProject {
 
 export function cloneStoredProject(project: StoredProject): StoredProject {
   return deserializeStoredProject(serializeStoredProject(project));
+}
+
+function cloneVersionCheckpoint(
+  checkpoint: ProjectVersionCheckpoint,
+): ProjectVersionCheckpoint {
+  return JSON.parse(JSON.stringify(checkpoint)) as ProjectVersionCheckpoint;
+}
+
+function versionSummary(
+  checkpoint: ProjectVersionCheckpoint,
+): ProjectVersionSummary {
+  return {
+    id: checkpoint.id,
+    projectId: checkpoint.projectId,
+    label: checkpoint.label,
+    createdAt: checkpoint.createdAt,
+    sourceRevision: checkpoint.sourceRevision,
+    templateId: checkpoint.templateId,
+    byteSize: checkpoint.byteSize,
+    slideCount: checkpoint.document.slides.length,
+  };
 }
 
 export function defaultProjectSummary(project: StoredProject): ProjectSummary {
@@ -132,6 +188,12 @@ class IndexedDbProjectBackend implements ProjectBackend {
         if (!database.objectStoreNames.contains(OBJECT_STORE)) {
           database.createObjectStore(OBJECT_STORE, { keyPath: "id" });
         }
+        if (!database.objectStoreNames.contains(VERSION_OBJECT_STORE)) {
+          const versions = database.createObjectStore(VERSION_OBJECT_STORE, {
+            keyPath: "id",
+          });
+          versions.createIndex("projectId", "projectId", { unique: false });
+        }
       };
       request.onsuccess = () => resolve(request.result);
       request.onerror = () =>
@@ -144,11 +206,12 @@ class IndexedDbProjectBackend implements ProjectBackend {
   private async request<T>(
     mode: IDBTransactionMode,
     run: (store: IDBObjectStore) => IDBRequest<T>,
+    storeName = OBJECT_STORE,
   ): Promise<T> {
     const database = await this.open();
     return new Promise((resolve, reject) => {
-      const transaction = database.transaction(OBJECT_STORE, mode);
-      const request = run(transaction.objectStore(OBJECT_STORE));
+      const transaction = database.transaction(storeName, mode);
+      const request = run(transaction.objectStore(storeName));
       let result!: T;
       request.onsuccess = () => {
         result = request.result;
@@ -180,6 +243,38 @@ class IndexedDbProjectBackend implements ProjectBackend {
   async delete(id: string): Promise<void> {
     await this.request("readwrite", (store) => store.delete(id));
   }
+
+  getVersions(projectId: string): Promise<ProjectVersionCheckpoint[]> {
+    return this.request(
+      "readonly",
+      (store) => store.index("projectId").getAll(projectId),
+      VERSION_OBJECT_STORE,
+    );
+  }
+
+  getVersion(id: string): Promise<ProjectVersionCheckpoint | undefined> {
+    return this.request(
+      "readonly",
+      (store) => store.get(id),
+      VERSION_OBJECT_STORE,
+    );
+  }
+
+  async putVersion(version: ProjectVersionCheckpoint): Promise<void> {
+    await this.request(
+      "readwrite",
+      (store) => store.put(cloneVersionCheckpoint(version)),
+      VERSION_OBJECT_STORE,
+    );
+  }
+
+  async deleteVersion(id: string): Promise<void> {
+    await this.request(
+      "readwrite",
+      (store) => store.delete(id),
+      VERSION_OBJECT_STORE,
+    );
+  }
 }
 
 export function createProjectStore(
@@ -203,8 +298,17 @@ export function createProjectStore(
       : options.backend;
   const summarize = options.summarize || defaultProjectSummary;
   const memory = new Map<string, StoredProject>();
+  const memoryVersions = new Map<string, ProjectVersionCheckpoint>();
   let summaries: ProjectSummary[] = [];
   let backendAvailable = Boolean(backend);
+  let versionBackendAvailable = Boolean(
+    backend?.getVersions &&
+      backend.getVersion &&
+      backend.putVersion &&
+      backend.deleteVersion,
+  );
+  let versionSequence = 0;
+  let lastVersionTimestamp = 0;
 
   const readStorage = (key: string): string | null => {
     try {
@@ -328,20 +432,176 @@ export function createProjectStore(
       return { summary, persistent: false, warning: storageWarning(undefined) };
     },
 
+    async createVersion(
+      project: StoredProject,
+      label = "手动保存",
+    ): Promise<ProjectVersionSaveResult> {
+      const clonedProject = cloneStoredProject(project);
+      const timestamp = Math.max(Date.now(), lastVersionTimestamp + 1);
+      lastVersionTimestamp = timestamp;
+      const createdAt = new Date(timestamp).toISOString();
+      const serialized = serializeStoredProject(clonedProject);
+      const checkpoint: ProjectVersionCheckpoint = {
+        id: `version-${project.id}-${timestamp}-${++versionSequence}`,
+        projectId: project.id,
+        label: label.trim().slice(0, 80) || "手动保存",
+        createdAt,
+        sourceRevision: project.updatedAt,
+        templateId: project.templateId,
+        byteSize: new TextEncoder().encode(serialized).byteLength,
+        document: clonedProject.document,
+      };
+      let persistent = false;
+      let warning: string | undefined;
+      if (
+        backend &&
+        backendAvailable &&
+        versionBackendAvailable &&
+        backend.putVersion &&
+        backend.getVersions &&
+        backend.deleteVersion
+      ) {
+        try {
+          await backend.putVersion(checkpoint);
+          persistent = true;
+        } catch (error) {
+          versionBackendAvailable = false;
+          warning = storageWarning(error);
+        }
+      } else {
+        warning = storageWarning(undefined);
+      }
+      if (!persistent) memoryVersions.set(checkpoint.id, checkpoint);
+
+      let persisted: ProjectVersionCheckpoint[] = [];
+      if (persistent && backend?.getVersions) {
+        try {
+          persisted = await backend.getVersions(project.id);
+        } catch (error) {
+          warning ||= storageWarning(error);
+        }
+      }
+      const all = [
+        ...persisted,
+        ...[...memoryVersions.values()].filter(
+          (item) => item.projectId === project.id,
+        ),
+      ].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+      const stale = all.slice(PROJECT_VERSION_LIMIT);
+      for (const item of stale) {
+        if (memoryVersions.delete(item.id)) continue;
+        if (persistent && backend?.deleteVersion) {
+          try {
+            await backend.deleteVersion(item.id);
+          } catch {
+            // Capacity cleanup is retried when the next checkpoint is saved.
+          }
+        }
+      }
+      return {
+        summary: versionSummary(checkpoint),
+        persistent,
+        pruned: stale.length,
+        warning,
+      };
+    },
+
+    async listVersions(projectId: string): Promise<ProjectVersionSummary[]> {
+      let persisted: ProjectVersionCheckpoint[] = [];
+      if (
+        backend &&
+        backendAvailable &&
+        versionBackendAvailable &&
+        backend.getVersions
+      ) {
+        try {
+          persisted = await backend.getVersions(projectId);
+        } catch {
+          versionBackendAvailable = false;
+        }
+      }
+      const combined = [
+        ...persisted,
+        ...[...memoryVersions.values()].filter(
+          (item) => item.projectId === projectId,
+        ),
+      ];
+      return [...new Map(combined.map((item) => [item.id, item])).values()]
+        .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+        .slice(0, PROJECT_VERSION_LIMIT)
+        .map(versionSummary);
+    },
+
+    async getVersion(
+      id: string,
+    ): Promise<ProjectVersionCheckpoint | undefined> {
+      const transient = memoryVersions.get(id);
+      if (transient) return cloneVersionCheckpoint(transient);
+      if (
+        !backend ||
+        !backendAvailable ||
+        !versionBackendAvailable ||
+        !backend.getVersion
+      )
+        return undefined;
+      try {
+        const checkpoint = await backend.getVersion(id);
+        return checkpoint ? cloneVersionCheckpoint(checkpoint) : undefined;
+      } catch {
+        versionBackendAvailable = false;
+        return undefined;
+      }
+    },
+
     async delete(
       id: string,
-    ): Promise<{ persistent: boolean; warning?: string }> {
-      memory.delete(id);
-      summaries = summaries.filter((item) => item.id !== id);
-      writeIndex();
+    ): Promise<{ deleted: boolean; persistent: boolean; warning?: string }> {
       if (!backend || !backendAvailable) {
-        return { persistent: false, warning: storageWarning(undefined) };
+        memory.delete(id);
+        for (const [versionId, version] of memoryVersions) {
+          if (version.projectId === id) memoryVersions.delete(versionId);
+        }
+        summaries = summaries.filter((item) => item.id !== id);
+        writeIndex();
+        return {
+          deleted: true,
+          persistent: false,
+          warning: storageWarning(undefined),
+        };
       }
       try {
         await backend.delete(id);
-        return { persistent: true };
+        if (
+          versionBackendAvailable &&
+          backend.getVersions &&
+          backend.deleteVersion
+        ) {
+          try {
+            const versions = await backend.getVersions(id);
+            await Promise.all(
+              versions.map((item) => backend.deleteVersion!(item.id)),
+            );
+          } catch {
+            // Orphaned checkpoints are hidden without their project and may be
+            // cleaned by a later storage-maintenance pass.
+          }
+        }
+        for (const [versionId, version] of memoryVersions) {
+          if (version.projectId === id) memoryVersions.delete(versionId);
+        }
+        memory.delete(id);
+        summaries = summaries.filter((item) => item.id !== id);
+        writeIndex();
+        return { deleted: true, persistent: true };
       } catch (error) {
-        return { persistent: false, warning: storageWarning(error) };
+        // Keep the visible summary when durable deletion fails. Removing it
+        // optimistically makes the project appear deleted until it reappears
+        // on the next launch, which is both misleading and hard to recover.
+        return {
+          deleted: false,
+          persistent: false,
+          warning: storageWarning(error),
+        };
       }
     },
   };

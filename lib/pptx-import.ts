@@ -1,5 +1,6 @@
 import { XMLParser } from "fast-xml-parser";
 import JSZip from "jszip";
+import { openValidatedPptxPackage } from "./pptx-package-validator";
 import type {
   HexColor,
   ImportedPptxElementType,
@@ -99,7 +100,6 @@ function containsForbiddenPart(entries: JSZip.JSZipObject[]): boolean {
   const forbidden = [
     /(^|\/)vbaProject\.bin$/i,
     /(^|\/)activeX(\/|$)/i,
-    /(^|\/)embeddings(\/|$)/i,
     /(^|\/)oleObject/i,
     /(^|\/)customXml(\/|$)/i,
   ];
@@ -116,7 +116,6 @@ async function assertSafeContentTypes(zip: JSZip): Promise<void> {
     throw new Error("PPTX 包含不安全的 XML 实体声明。");
   if (
     /macroEnabled|vbaProject|activeX|oleObject/i.test(text) ||
-    /application\/vnd\.openxmlformats-officedocument\.package/i.test(text) ||
     /application\/vnd\.ms-(?:powerpoint|office)\.[^"']*(?:macro|activeX|oleObject)/i.test(
       text,
     )
@@ -572,14 +571,30 @@ export async function importPptxTemplate(
 ): Promise<ImportedTemplateResult> {
   validateInput(file);
   let zip: JSZip;
+  let packageHyperlinks = 0;
   try {
-    zip = await JSZip.loadAsync(await file.arrayBuffer(), {
-      checkCRC32: true,
-      createFolders: false,
+    const opened = await openValidatedPptxPackage(await file.arrayBuffer(), {
+      maxInputBytes: MAX_FILE_BYTES,
+      maxEntryBytes: 64 * 1024 * 1024,
+      maxXmlBytes: MAX_ENTRY_BYTES,
+      maxTotalUncompressedBytes: MAX_TOTAL_INFLATED_BYTES,
+      maxEntries: MAX_ZIP_ENTRIES,
+      allowExternalHyperlinks: true,
+      allowSafeChartWorkbooks: true,
     });
-  } catch {
+    zip = opened.zip;
+    packageHyperlinks = opened.report.externalHyperlinks.length;
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : "";
+    if (/unsafe external relationship/i.test(reason)) {
+      throw new Error(
+        "PPTX 含危险的外部关系（文件、远程媒体或外部对象），已拒绝导入。",
+      );
+    }
     throw new Error(
-      "无法打开此 PPTX：文件可能损坏、加密或不是有效的 PowerPoint 包。",
+      error instanceof Error
+        ? `无法安全打开此 PPTX：${error.message}`
+        : "无法打开此 PPTX：文件可能损坏、加密或不是有效的 PowerPoint 包。",
     );
   }
 
@@ -593,7 +608,8 @@ export async function importPptxTemplate(
   }
   await assertSafeContentTypes(zip);
   await inflateBudgetCheck(entries);
-  const ignoredExternalLinks = await assertSafeRelationships(entries);
+  const ignoredExternalLinks =
+    packageHyperlinks > 0 || (await assertSafeRelationships(entries));
 
   const presentationEntry = zip.file("ppt/presentation.xml");
   if (!presentationEntry)

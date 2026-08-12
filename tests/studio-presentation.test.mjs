@@ -378,6 +378,7 @@ test("Studio PPTX preserves native objects, notes, layering and safe inline medi
   const presentationXml = await requiredText(zip, "ppt/presentation.xml");
   const slideXml = await requiredText(zip, slidePath);
   const noteXml = await requiredText(zip, notePath);
+  const chartXml = await requiredText(zip, chartPaths[0]);
   const size = presentationXml.match(
     /<p:sldSz\b[^>]*\bcx="(\d+)"[^>]*\bcy="(\d+)"/,
   );
@@ -391,6 +392,11 @@ test("Studio PPTX preserves native objects, notes, layering and safe inline medi
     slideXml,
     /<p:sp>/,
     "Native text and shape nodes should be present.",
+  );
+  assert.match(
+    chartXml,
+    /formatCode="#,##0&quot;%&quot;"/,
+    "A percent suffix should stay literal so 31 exports as 31%, not 3100%.",
   );
   assert.match(
     slideXml,
@@ -523,6 +529,56 @@ test("plain text edits cannot leak stale rich runs into PPTX export", async () =
   const slideXml = await requiredText(zip, "ppt/slides/slide1.xml");
   assert.match(slideXml, /Fresh canvas and export text/);
   assert.doesNotMatch(slideXml, /STALE_RICH_EXPORT/);
+});
+
+test("Studio PPTX preserves document page size and safe external/internal hyperlinks", async () => {
+  let document = studioFixture();
+  document = applyStudioOperations(document, [
+    {
+      id: "duplicate-for-internal-link",
+      type: "duplicate",
+      target: { kind: "slide", id: document.slides[0].id },
+      newId: "slide-two-link-target",
+    },
+  ]).document;
+  document.canvas = { width: 10, height: 7.5, unit: "inches" };
+  const sourceSlide = document.slides[0];
+  const title = sourceSlide.elements.find((element) => element.id === "title-text");
+  const shape = sourceSlide.elements.find((element) => element.id === "native-shape");
+  document = applyStudioOperations(document, [
+    {
+      id: "link-title-to-slide",
+      type: "update",
+      target: { kind: "element", id: title.id },
+      path: ["hyperlink"],
+      value: { slideId: "slide-two-link-target", tooltip: "Next slide" },
+    },
+    {
+      id: "link-shape-to-web",
+      type: "update",
+      target: { kind: "element", id: shape.id },
+      path: ["hyperlink"],
+      value: {
+        url: "https://example.com/presentation",
+        tooltip: "Open evidence",
+      },
+    },
+  ]).document;
+
+  const blob = await exportStudioPptxBlob(document);
+  const zip = await JSZip.loadAsync(new Uint8Array(await blob.arrayBuffer()));
+  const presentationXml = await requiredText(zip, "ppt/presentation.xml");
+  const slideRels = await requiredText(zip, "ppt/slides/_rels/slide1.xml.rels");
+  const size = presentationXml.match(
+    /<p:sldSz\b[^>]*\bcx="(\d+)"[^>]*\bcy="(\d+)"/,
+  );
+  assert.ok(size);
+  assert.ok(
+    Math.abs(Number(size[1]) / Number(size[2]) - 4 / 3) < 0.001,
+    "The exported page should keep the document's 4:3 canvas.",
+  );
+  assert.match(slideRels, /https:\/\/example\.com\/presentation/);
+  assert.match(slideRels, /Target="slide2\.xml"/);
 });
 
 async function requiredText(zip, path) {

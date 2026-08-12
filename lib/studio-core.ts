@@ -8,6 +8,7 @@ import type {
   StudioFill,
   StudioFrame,
   StudioGenerationSettings,
+  StudioHyperlink,
   StudioLayout,
   StudioOperation,
   StudioOperationResult,
@@ -15,6 +16,7 @@ import type {
   StudioQaReport,
   StudioSection,
   StudioSlide,
+  StudioTableCell,
   StudioTarget,
   StudioTextElement,
   StudioTextStyle,
@@ -64,6 +66,31 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function safeString(value: unknown, fallback = "", max = 20_000): string {
   return typeof value === "string" ? value.slice(0, max) : fallback;
+}
+
+function safeHyperlinkUrl(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const candidate = value.trim().slice(0, 2_048);
+  if (/^mailto:[^\s@]+@[^\s@]+$/iu.test(candidate)) return candidate;
+  if (!/^https?:\/\//iu.test(candidate)) return undefined;
+  try {
+    const parsed = new URL(candidate);
+    if (!/^https?:$/u.test(parsed.protocol) || parsed.username || parsed.password)
+      return undefined;
+    return candidate;
+  } catch {
+    return undefined;
+  }
+}
+
+function normalizeHyperlink(value: unknown): StudioHyperlink | undefined {
+  if (!isRecord(value)) return undefined;
+  const url = safeHyperlinkUrl(value.url);
+  const rawSlideId = safeString(value.slideId, "", 160);
+  const slideId = SAFE_KEY.test(rawSlideId) ? rawSlideId : undefined;
+  if (!url && !slideId) return undefined;
+  const tooltip = safeString(value.tooltip, "", 500).trim() || undefined;
+  return { url, slideId, tooltip };
 }
 
 /**
@@ -355,6 +382,63 @@ function normalizeTextStyle(
   };
 }
 
+function normalizePartialTableCellStyle(
+  value: unknown,
+  theme: StudioTheme,
+): StudioTableCell["style"] | undefined {
+  if (!isRecord(value)) return undefined;
+  const style: NonNullable<StudioTableCell["style"]> = {};
+  if (value.fontFamily !== undefined)
+    style.fontFamily = safeString(value.fontFamily, theme.fonts.body, 160);
+  if (value.fontSize !== undefined)
+    style.fontSize = safeNumber(value.fontSize, 12, 1, 400);
+  if (value.color !== undefined)
+    style.color = safeColor(value.color, theme.colors.text);
+  if (value.bold !== undefined) style.bold = safeBoolean(value.bold, false);
+  if (value.italic !== undefined)
+    style.italic = safeBoolean(value.italic, false);
+  if (value.underline !== undefined)
+    style.underline = safeBoolean(value.underline, false);
+  if (value.letterSpacing !== undefined)
+    style.letterSpacing = safeNumber(value.letterSpacing, 0, -20, 100);
+  if (value.lineHeight !== undefined)
+    style.lineHeight = safeNumber(value.lineHeight, 1.16, 0.5, 5);
+  if (value.paragraphSpacing !== undefined)
+    style.paragraphSpacing = safeNumber(value.paragraphSpacing, 0, 0, 500);
+  if (
+    value.align === "left" ||
+    value.align === "center" ||
+    value.align === "right" ||
+    value.align === "justify"
+  )
+    style.align = value.align;
+  if (
+    value.verticalAlign === "top" ||
+    value.verticalAlign === "middle" ||
+    value.verticalAlign === "bottom"
+  )
+    style.verticalAlign = value.verticalAlign;
+  if (
+    value.list === "none" ||
+    value.list === "bullet" ||
+    value.list === "number"
+  )
+    style.list = value.list;
+  if (value.columns !== undefined)
+    style.columns = Math.round(safeNumber(value.columns, 1, 1, 8));
+  if (value.maxLines !== undefined)
+    style.maxLines = Math.round(safeNumber(value.maxLines, 1, 1, 200));
+  if (
+    value.overflow === "clip" ||
+    value.overflow === "shrink" ||
+    value.overflow === "ellipsis"
+  )
+    style.overflow = value.overflow;
+  if (value.fill !== undefined)
+    style.fill = safeColor(value.fill, theme.colors.background);
+  return Object.keys(style).length ? style : undefined;
+}
+
 function normalizeBase(
   raw: Record<string, unknown>,
   type: StudioElement["type"],
@@ -450,7 +534,9 @@ function normalizeBase(
     type,
     frame: normalizeFrame(raw.frame, { x: 0.8, y: 1.4, width: 5, height: 1 }),
     rotation: safeNumber(raw.rotation, 0, -360, 360),
-    zIndex: Math.round(safeNumber(raw.zIndex, 0, -100_000, 100_000)),
+    // Fractional values let one unlocked object cross a locked sibling without
+    // rewriting every z-index in the block.
+    zIndex: safeNumber(raw.zIndex, 0, -100_000, 100_000),
     locked: safeBoolean(raw.locked, false),
     visible: safeBoolean(raw.visible, true),
     opacity: safeNumber(raw.opacity, 1, 0, 1),
@@ -460,6 +546,7 @@ function normalizeBase(
         ? undefined
         : safeString(raw.altText, "", 1_000),
     binding,
+    hyperlink: normalizeHyperlink(raw.hyperlink),
     tokenBindings,
     style,
     metadata: isRecord(raw.metadata)
@@ -606,7 +693,7 @@ function normalizeElement(
           : [],
         rows: Array.isArray(raw.rows)
           ? raw.rows.slice(0, 1_000).map((item) => {
-              const row: Record<string, { value: string | number }> = {};
+              const row: Record<string, StudioTableCell> = {};
               if (!isRecord(item)) return row;
               for (const [key, cellValue] of Object.entries(item)) {
                 if (DANGEROUS_KEYS.has(key)) continue;
@@ -619,6 +706,7 @@ function normalizeElement(
                     Number.isFinite(cell.value)
                       ? cell.value
                       : safeString(cell.value, "", 2_000),
+                  style: normalizePartialTableCellStyle(cell.style, theme),
                 };
               }
               return row;
@@ -3118,6 +3206,214 @@ function selectedElements(
     .map((entry) => entry.element);
 }
 
+function arrangedFrames(
+  frame: StudioFrame,
+  count: number,
+  mode: "horizontal" | "vertical" | "grid",
+): StudioFrame[] {
+  if (count <= 0) return [];
+  const padding = Math.max(
+    0,
+    Math.min(0.18, frame.width * 0.04, frame.height * 0.04),
+  );
+  const gap = Math.max(
+    0.04,
+    Math.min(0.16, frame.width * 0.02, frame.height * 0.03),
+  );
+  const inner = {
+    x: frame.x + padding,
+    y: frame.y + padding,
+    width: Math.max(0.05, frame.width - padding * 2),
+    height: Math.max(0.05, frame.height - padding * 2),
+  };
+  const columns =
+    mode === "horizontal"
+      ? count
+      : mode === "vertical"
+        ? 1
+        : Math.max(1, Math.ceil(Math.sqrt(count)));
+  const rows = Math.max(1, Math.ceil(count / columns));
+  const cellWidth = Math.max(
+    0.05,
+    (inner.width - gap * Math.max(0, columns - 1)) / columns,
+  );
+  const cellHeight = Math.max(
+    0.05,
+    (inner.height - gap * Math.max(0, rows - 1)) / rows,
+  );
+  return Array.from({ length: count }, (_, index) => ({
+    x: inner.x + (index % columns) * (cellWidth + gap),
+    y: inner.y + Math.floor(index / columns) * (cellHeight + gap),
+    width: cellWidth,
+    height: cellHeight,
+  }));
+}
+
+function arrangeBlockElements(block: StudioBlock): void {
+  if (block.layout === "absolute") return;
+  const elements = block.elements
+    .filter((element) => !element.locked)
+    .sort(
+      (left, right) =>
+        left.zIndex - right.zIndex || left.id.localeCompare(right.id),
+    );
+  const frames = arrangedFrames(block.frame, elements.length, block.layout);
+  elements.forEach((element, index) => {
+    element.frame = frames[index];
+  });
+}
+
+function transformBlockElements(
+  block: StudioBlock,
+  previousFrame: StudioFrame,
+): void {
+  const nextFrame = normalizeFrame(block.frame, previousFrame);
+  block.frame = nextFrame;
+  if (block.layout !== "absolute") {
+    arrangeBlockElements(block);
+    return;
+  }
+  const scaleX = nextFrame.width / Math.max(0.01, previousFrame.width);
+  const scaleY = nextFrame.height / Math.max(0.01, previousFrame.height);
+  for (const element of block.elements) {
+    if (element.locked) continue;
+    element.frame = {
+      x: nextFrame.x + (element.frame.x - previousFrame.x) * scaleX,
+      y: nextFrame.y + (element.frame.y - previousFrame.y) * scaleY,
+      width: Math.max(0.01, element.frame.width * scaleX),
+      height: Math.max(0.01, element.frame.height * scaleY),
+    };
+  }
+}
+
+function elementLayoutRoles(
+  element: StudioElement,
+): StudioLayout["regions"][number]["role"][] {
+  if (element.role === "deck-title" || element.role === "slide-title")
+    return ["title", "body", "custom"];
+  if (element.role === "caption") return ["footer", "body", "custom"];
+  if (element.type === "image" || element.type === "icon")
+    return ["media", "body", "custom"];
+  if (["chart", "table", "metric"].includes(element.type))
+    return ["data", "body", "custom"];
+  return ["body", "custom", "media", "data"];
+}
+
+function boundsOfElements(elements: readonly StudioElement[]): StudioFrame | undefined {
+  if (!elements.length) return undefined;
+  const left = Math.min(...elements.map((element) => element.frame.x));
+  const top = Math.min(...elements.map((element) => element.frame.y));
+  const right = Math.max(
+    ...elements.map((element) => element.frame.x + element.frame.width),
+  );
+  const bottom = Math.max(
+    ...elements.map((element) => element.frame.y + element.frame.height),
+  );
+  return { x: left, y: top, width: right - left, height: bottom - top };
+}
+
+function applySlideLayout(
+  document: StudioDocument,
+  slide: StudioSlide,
+  layoutId: string,
+): void {
+  const layout = document.theme.layouts.find((item) => item.id === layoutId);
+  if (!layout)
+    throw new StudioModelError(
+      "LAYOUT_NOT_FOUND",
+      `Layout ${layoutId} does not exist in the active theme.`,
+    );
+  slide.layoutId = layout.id;
+  if (layout.masterId) slide.masterId = layout.masterId;
+
+  const assignments = new Map<
+    string,
+    { region: StudioLayout["regions"][number]; elements: StudioElement[] }
+  >();
+  for (const region of layout.regions) {
+    assignments.set(region.id, { region, elements: [] });
+  }
+  for (const section of slide.sections) {
+    if (section.locked) continue;
+    for (const block of section.blocks) {
+      if (block.locked) continue;
+      for (const element of block.elements) {
+        if (element.locked || element.role === "background") continue;
+        const roles = elementLayoutRoles(element);
+        const candidates = layout.regions.filter(
+          (region) =>
+            region.accepts.includes(element.type) && roles.includes(region.role),
+        );
+        const fallback = layout.regions.filter((region) =>
+          region.accepts.includes(element.type),
+        );
+        const selected = (candidates.length ? candidates : fallback).sort(
+          (left, right) => {
+            const leftRole = roles.indexOf(left.role);
+            const rightRole = roles.indexOf(right.role);
+            return (
+              (leftRole < 0 ? 99 : leftRole) -
+                (rightRole < 0 ? 99 : rightRole) ||
+              (assignments.get(left.id)?.elements.length ?? 0) -
+                (assignments.get(right.id)?.elements.length ?? 0)
+            );
+          },
+        )[0];
+        if (selected) assignments.get(selected.id)?.elements.push(element);
+      }
+    }
+  }
+  for (const { region, elements } of assignments.values()) {
+    const mode =
+      region.role === "data" || region.role === "media"
+        ? "grid"
+        : "vertical";
+    const frames = arrangedFrames(region.frame, elements.length, mode);
+    elements.forEach((element, index) => {
+      element.frame = frames[index];
+    });
+  }
+  for (const section of slide.sections) {
+    if (section.locked) continue;
+    for (const block of section.blocks) {
+      if (block.locked) continue;
+      const bounds = boundsOfElements(block.elements);
+      if (bounds) block.frame = bounds;
+    }
+  }
+}
+
+function harmonizeShapeKind(
+  element: StudioElement,
+  previousShape: unknown,
+  theme: StudioTheme,
+): void {
+  if (element.type !== "shape") return;
+  element.style ??= {};
+  if (element.shape === "line") {
+    element.style.fill = { type: "none", opacity: 0 };
+    if (!element.style.stroke || element.style.stroke.width <= 0) {
+      element.style.stroke = {
+        color: theme.colors.text,
+        width: 1.5,
+        opacity: 1,
+        dash: "solid",
+      };
+    }
+    return;
+  }
+  if (
+    previousShape === "line" &&
+    (!element.style.fill || element.style.fill.type === "none")
+  ) {
+    element.style.fill = {
+      type: "solid",
+      color: theme.colors.primary,
+      opacity: 1,
+    };
+  }
+}
+
 function applyAlignment(
   document: StudioDocument,
   operation: Extract<StudioOperation, { type: "align" }>,
@@ -3212,10 +3508,66 @@ function performOperation(
       operation.path.length === 1 &&
       operation.path[0] === "locked" &&
       operation.value === false;
-    const target = assertTargetMutable(document, operation.target, {
+    const location = assertTargetMutable(document, operation.target, {
       allowSelfUnlock: unlocksSelf,
-    }).value;
-    setPath(target, operation.path, operation.value);
+    });
+    const target = location.value;
+    const previousBlockFrame =
+      operation.target.kind === "block" &&
+      isRecord(target) &&
+      isRecord(target.frame)
+        ? normalizeFrame(target.frame, {
+            x: 0,
+            y: 0,
+            width: document.canvas.width,
+            height: document.canvas.height,
+          })
+        : undefined;
+    const previousShape =
+      operation.target.kind === "element" &&
+      isRecord(target) &&
+      target.type === "shape"
+        ? target.shape
+        : undefined;
+    if (
+      operation.target.kind === "slide" &&
+      operation.path.length === 1 &&
+      operation.path[0] === "layoutId" &&
+      typeof operation.value === "string"
+    ) {
+      applySlideLayout(document, target as StudioSlide, operation.value);
+    } else {
+      setPath(target, operation.path, operation.value);
+    }
+    if (
+      operation.target.kind === "block" &&
+      previousBlockFrame &&
+      isRecord(target)
+    ) {
+      const block = target as unknown as StudioBlock;
+      if (operation.path[0] === "frame") {
+        transformBlockElements(block, previousBlockFrame);
+      } else if (operation.path.length === 1 && operation.path[0] === "layout") {
+        block.layout = ["horizontal", "vertical", "grid"].includes(
+          String(block.layout),
+        )
+          ? block.layout
+          : "absolute";
+        arrangeBlockElements(block);
+      }
+    }
+    if (
+      operation.target.kind === "element" &&
+      operation.path.length === 1 &&
+      operation.path[0] === "shape" &&
+      isRecord(target)
+    ) {
+      harmonizeShapeKind(
+        target as unknown as StudioElement,
+        previousShape,
+        document.theme,
+      );
+    }
     if (
       operation.target.kind === "element" &&
       operation.target.id &&
@@ -3245,6 +3597,22 @@ function performOperation(
         "LAST_SLIDE",
         "A presentation must keep at least one slide.",
       );
+    if (
+      operation.target.kind === "section" &&
+      location.collection.length === 1
+    )
+      throw new StudioModelError(
+        "LAST_SECTION",
+        "A slide must keep at least one editable section.",
+      );
+    if (
+      operation.target.kind === "block" &&
+      location.collection.length === 1
+    )
+      throw new StudioModelError(
+        "LAST_BLOCK",
+        "A section must keep at least one editable block.",
+      );
     location.collection.splice(location.index, 1);
   } else if (operation.type === "duplicate") {
     const location = assertTargetMutable(document, operation.target);
@@ -3272,6 +3640,17 @@ function performOperation(
       throw new StudioModelError(
         "INVALID_MOVE",
         "This target cannot be moved.",
+      );
+    if (
+      (operation.target.kind === "section" ||
+        operation.target.kind === "block") &&
+      source.collection.length === 1
+    )
+      throw new StudioModelError(
+        operation.target.kind === "section" ? "LAST_SECTION" : "LAST_BLOCK",
+        operation.target.kind === "section"
+          ? "A slide must keep at least one editable section."
+          : "A section must keep at least one editable block.",
       );
     assertTargetMutable(document, operation.parent);
     const destination = childCollection(document, operation.parent);
@@ -3612,6 +3991,67 @@ function textCapacity(element: StudioElement, style: StudioTextStyle): number {
   return charactersPerLine * lines * columns;
 }
 
+function rotatedBounds(element: StudioElement): StudioFrame {
+  const radians = (element.rotation * Math.PI) / 180;
+  const cosine = Math.abs(Math.cos(radians));
+  const sine = Math.abs(Math.sin(radians));
+  const width = element.frame.width * cosine + element.frame.height * sine;
+  const height = element.frame.width * sine + element.frame.height * cosine;
+  const centerX = element.frame.x + element.frame.width / 2;
+  const centerY = element.frame.y + element.frame.height / 2;
+  return {
+    x: centerX - width / 2,
+    y: centerY - height / 2,
+    width,
+    height,
+  };
+}
+
+function tableUsesDetailedStyling(
+  element: Extract<StudioElement, { type: "table" }>,
+): boolean {
+  return (
+    element.columns.some((column) => column.width !== undefined) ||
+    element.rows.some((row) =>
+      Object.values(row).some(
+        (cell) => cell.style && Object.keys(cell.style).length > 0,
+      ),
+    )
+  );
+}
+
+function tableUsesUnsupportedCellExportStyling(
+  element: Extract<StudioElement, { type: "table" }>,
+): boolean {
+  return element.rows.some((row) =>
+    Object.values(row).some((cell) => {
+      const style = cell.style;
+      return Boolean(
+        style &&
+          (style.letterSpacing !== undefined ||
+            style.lineHeight !== undefined ||
+            style.paragraphSpacing !== undefined ||
+            style.list !== undefined ||
+            style.columns !== undefined ||
+            style.maxLines !== undefined ||
+            style.overflow !== undefined),
+      );
+    }),
+  );
+}
+
+function nativeObjectStyleIsNotExported(element: StudioElement): boolean {
+  if (element.type !== "chart" && element.type !== "table") return false;
+  const style = element.style;
+  return Boolean(
+    (style?.fill && style.fill.type !== "none") ||
+      (style?.stroke && style.stroke.width > 0 && element.type === "chart") ||
+      style?.shadow ||
+      style?.cornerRadius ||
+      (style?.blendMode && style.blendMode !== "normal"),
+  );
+}
+
 /** Run deterministic pre-export layout, accessibility and copy-fit checks. */
 export function runStudioQa(document: StudioDocument): StudioQaReport {
   const normalized = normalizeStudioDocument(document);
@@ -3631,6 +4071,16 @@ export function runStudioQa(document: StudioDocument): StudioQaReport {
       scene.background?.type === "solid"
         ? canonicalQaColor(scene.background.color)
         : undefined;
+    if (scene.background?.type === "gradient") {
+      issues.push(
+        issue(
+          "GRADIENT_EXPORT_APPROXIMATION",
+          "warning",
+          "PowerPoint export approximates this slide gradient with its first color stop.",
+          slide.id,
+        ),
+      );
+    }
     if (sceneBackground && forbiddenColors.has(sceneBackground)) {
       issues.push(
         issue(
@@ -3713,6 +4163,129 @@ export function runStudioQa(document: StudioDocument): StudioQaReport {
         );
       }
       if (
+        Math.abs(element.rotation % 180) > 0.001 &&
+        element.role !== "background" &&
+        element.role !== "decorative"
+      ) {
+        const rotated = rotatedBounds(element);
+        const outside =
+          rotated.x < 0 ||
+          rotated.y < 0 ||
+          rotated.x + rotated.width > normalized.canvas.width + 0.001 ||
+          rotated.y + rotated.height > normalized.canvas.height + 0.001;
+        const crossesSafeArea =
+          rotated.x < 0.35 ||
+          rotated.y < 0.35 ||
+          rotated.x + rotated.width > normalized.canvas.width - 0.35 ||
+          rotated.y + rotated.height > normalized.canvas.height - 0.35;
+        if (outside || crossesSafeArea) {
+          issues.push(
+            issue(
+              "ROTATED_BOUNDS_RISK",
+              outside ? "error" : "warning",
+              outside
+                ? `${element.name} rotates outside the slide canvas.`
+                : `${element.name} crosses the safe area after rotation.`,
+              slide.id,
+              element.id,
+              { ...rotated, rotation: element.rotation },
+            ),
+          );
+        }
+      }
+      if (
+        Math.abs(element.rotation % 360) > 0.001 &&
+        ["chart", "table", "timeline", "metric", "quote"].includes(
+          element.type,
+        )
+      ) {
+        issues.push(
+          issue(
+            "ROTATION_EXPORT_LIMITATION",
+            "warning",
+            `${element.name} rotates in the editor, but its composite/native PowerPoint export cannot preserve that rotation.`,
+            slide.id,
+            element.id,
+            { type: element.type, rotation: element.rotation },
+          ),
+        );
+      }
+      if (
+        element.type === "shape" &&
+        element.shape === "line" &&
+        (!element.style?.stroke ||
+          element.style.stroke.width <= 0 ||
+          (element.style.stroke.opacity ?? 1) <= 0 ||
+          element.opacity <= 0)
+      ) {
+        issues.push(
+          issue(
+            "INVISIBLE_LINE",
+            "error",
+            `${element.name} has no visible stroke and will not appear in PowerPoint.`,
+            slide.id,
+            element.id,
+          ),
+        );
+      }
+      if (element.style?.fill?.type === "gradient") {
+        issues.push(
+          issue(
+            "GRADIENT_EXPORT_APPROXIMATION",
+            "warning",
+            `${element.name} uses a gradient that PowerPoint export approximates with its first color stop.`,
+            slide.id,
+            element.id,
+          ),
+        );
+      }
+      if (nativeObjectStyleIsNotExported(element)) {
+        issues.push(
+          issue(
+            element.type === "chart"
+              ? "CHART_EXPORT_LIMITATION"
+              : "TABLE_EXPORT_LIMITATION",
+            "warning",
+            `${element.name} uses container styling that the editable native ${element.type} export cannot preserve.`,
+            slide.id,
+            element.id,
+          ),
+        );
+      }
+      if (element.hyperlink) {
+        const internalTargetExists = element.hyperlink.slideId
+          ? normalized.slides.some(
+              (candidate) => candidate.id === element.hyperlink?.slideId,
+            )
+          : true;
+        if (
+          !internalTargetExists ||
+          (Boolean(element.hyperlink.url) && Boolean(element.hyperlink.slideId))
+        ) {
+          issues.push(
+            issue(
+              "INVALID_HYPERLINK",
+              "error",
+              !internalTargetExists
+                ? `${element.name} links to a slide that no longer exists.`
+                : `${element.name} must use either an external URL or an internal slide target, not both.`,
+              slide.id,
+              element.id,
+            ),
+          );
+        } else if (element.type === "chart") {
+          issues.push(
+            issue(
+              "HYPERLINK_EXPORT_LIMITATION",
+              "warning",
+              `${element.name} is a native chart; whole-chart hyperlinks are not emitted by the current editable PPTX adapter.`,
+              slide.id,
+              element.id,
+            ),
+          );
+        }
+      }
+      if (
         element.role !== "background" &&
         element.role !== "decorative" &&
         (x < 0.35 ||
@@ -3753,6 +4326,27 @@ export function runStudioQa(document: StudioDocument): StudioQaReport {
           ),
         );
       }
+      if (
+        element.type === "chart" &&
+        (element.series.length > 1 || element.categories.length > 30)
+      ) {
+        const multipleSeries = element.series.length > 1;
+        issues.push(
+          issue(
+            "CHART_PREVIEW_LIMITATION",
+            "warning",
+            multipleSeries
+              ? `${element.name} has multiple series; the lightweight editor preview shows only the first, while editable PPTX export keeps every series.`
+              : `${element.name} exceeds the editor's reliable preview density; inspect the native chart after export.`,
+            slide.id,
+            element.id,
+            {
+              seriesCount: element.series.length,
+              categoryCount: element.categories.length,
+            },
+          ),
+        );
+      }
       if (element.type === "table") {
         const columnCount = element.columns.length;
         const rowCount = element.rows.length + (element.headerVisible ? 1 : 0);
@@ -3773,6 +4367,28 @@ export function runStudioQa(document: StudioDocument): StudioQaReport {
               slide.id,
               element.id,
               { columnCount, rowCount, cellWidth, cellHeight },
+            ),
+          );
+        }
+        if (tableUsesDetailedStyling(element)) {
+          issues.push(
+            issue(
+              "TABLE_PREVIEW_LIMITATION",
+              "info",
+              `${element.name} uses column widths or cell styles that the editor preview simplifies; editable PPTX export preserves column widths and supported cell formatting.`,
+              slide.id,
+              element.id,
+            ),
+          );
+        }
+        if (tableUsesUnsupportedCellExportStyling(element)) {
+          issues.push(
+            issue(
+              "TABLE_EXPORT_LIMITATION",
+              "warning",
+              `${element.name} uses advanced paragraph or overflow properties that native PowerPoint table cells cannot preserve through the current adapter.`,
+              slide.id,
+              element.id,
             ),
           );
         }

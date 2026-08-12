@@ -40,6 +40,22 @@ class MemoryBackend {
   async delete(id) {
     this.values.delete(id);
   }
+  versions = new Map();
+  async getVersions(projectId) {
+    return [...this.versions.values()]
+      .filter((item) => item.projectId === projectId)
+      .map((item) => structuredClone(item));
+  }
+  async getVersion(id) {
+    const value = this.versions.get(id);
+    return value ? structuredClone(value) : undefined;
+  }
+  async putVersion(version) {
+    this.versions.set(version.id, structuredClone(version));
+  }
+  async deleteVersion(id) {
+    this.versions.delete(id);
+  }
 }
 
 function fixture(id = "project-1") {
@@ -141,13 +157,70 @@ test("save, list, open and delete use the complete backend record", async () => 
     (await store.get("first")).document.assets[0].name,
     "Embedded image",
   );
+  await store.createVersion(first, "删除前版本");
 
   const deletion = await store.delete("first");
+  assert.equal(deletion.deleted, true);
   assert.equal(deletion.persistent, true);
   assert.equal(await store.get("first"), undefined);
   assert.deepEqual(
     store.list().map((item) => item.id),
     ["second"],
+  );
+  assert.equal((await store.listVersions("first")).length, 0);
+});
+
+test("failed durable deletion remains visible instead of reappearing after restart", async () => {
+  const storage = new MemoryStorage();
+  const backend = new MemoryBackend();
+  const store = createProjectStore({ backend, storage });
+  await store.initialize();
+  const project = fixture("undeletable");
+  await store.save(project);
+  backend.delete = async () => {
+    throw new Error("transaction blocked");
+  };
+
+  const deletion = await store.delete(project.id);
+  assert.equal(deletion.deleted, false);
+  assert.equal(deletion.persistent, false);
+  assert.match(deletion.warning, /当前页面会话/);
+  assert.equal(store.list().some((item) => item.id === project.id), true);
+  assert.equal((await store.get(project.id)).id, project.id);
+});
+
+test("manual checkpoints are durable, restorable and capped at twenty per project", async () => {
+  const storage = new MemoryStorage();
+  const backend = new MemoryBackend();
+  const store = createProjectStore({ backend, storage });
+  await store.initialize();
+  const project = fixture("versioned");
+  await store.save(project);
+
+  for (let index = 0; index < 22; index += 1) {
+    project.document.title = `Version ${index + 1}`;
+    project.title = project.document.title;
+    project.updatedAt = new Date(
+      Date.parse(project.updatedAt) + 1_000,
+    ).toISOString();
+    project.document.updatedAt = project.updatedAt;
+    const result = await store.createVersion(project, `检查点 ${index + 1}`);
+    assert.equal(result.persistent, true);
+  }
+
+  const versions = await store.listVersions(project.id);
+  assert.equal(versions.length, 20);
+  assert.equal(versions[0].label, "检查点 22");
+  assert.equal(versions.at(-1).label, "检查点 3");
+  assert.ok(versions[0].byteSize > 0);
+
+  const restored = await store.getVersion(versions[5].id);
+  assert.equal(restored.label, "检查点 17");
+  assert.equal(restored.document.title, "Version 17");
+  restored.document.title = "Changed clone";
+  assert.equal(
+    (await store.getVersion(versions[5].id)).document.title,
+    "Version 17",
   );
 });
 
