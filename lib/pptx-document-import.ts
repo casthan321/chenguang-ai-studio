@@ -28,6 +28,11 @@ import type {
   StudioTextStyle,
 } from "./studio-types";
 import type {
+  StudioElementEntrance,
+  StudioMotionDirection,
+  StudioSlideTransition,
+} from "./studio-types";
+import type {
   DeckSlide,
   DeckSpec,
   ImportedTemplateResult,
@@ -87,6 +92,8 @@ export interface PptxImportWarningDetail {
     | "UNSUPPORTED_OBJECT_RETAINED_IN_SOURCE"
     | "ANIMATION_NOT_EDITABLE"
     | "TRANSITION_NOT_EDITABLE"
+    | "ANIMATION_MAPPED_FOR_WEB"
+    | "TRANSITION_MAPPED_FOR_WEB"
     | "HYPERLINK_SCOPE_APPROXIMATED"
     | "FONT_FALLBACK_POSSIBLE"
     | "IMAGE_TOO_LARGE"
@@ -1276,38 +1283,164 @@ function chooseSlideName(elements: StudioElement[], index: number): string {
   return `Slide ${index + 1}`;
 }
 
-function markUnsupportedSlideFeatures(state: ImportState, slide: SlideSource): void {
+function motionDirection(value: string | undefined): StudioMotionDirection {
+  if (value === "l" || value === "left") return "left";
+  if (value === "u" || value === "up") return "up";
+  if (value === "d" || value === "down") return "down";
+  return "right";
+}
+
+function transitionDuration(node: XmlNode): number {
+  const explicit = number(attr(node, "dur"));
+  if (explicit !== undefined)
+    return Math.max(0, Math.min(10_000, explicit));
+  const speed = attr(node, "spd")?.toLowerCase();
+  return speed === "fast" ? 350 : speed === "slow" ? 1_000 : 550;
+}
+
+function mappedSlideTransition(value: unknown): StudioSlideTransition | undefined {
+  const node = record(value);
+  if (!node) return undefined;
+  const type: StudioSlideTransition["type"] | undefined =
+    node.fade !== undefined
+      ? "fade"
+      : node.push !== undefined
+        ? "push"
+        : node.wipe !== undefined
+          ? "wipe"
+          : undefined;
+  if (!type) return undefined;
+  const effect = record(node[type]);
+  return {
+    type,
+    durationMs: transitionDuration(node),
+    direction: motionDirection(attr(effect, "dir")),
+  };
+}
+
+function elementPptxSourceId(element: StudioElement): string | undefined {
+  const source = element.metadata?.pptxSource;
+  if (!source || typeof source !== "object" || Array.isArray(source))
+    return undefined;
+  const objectId = source.objectId;
+  return typeof objectId === "string" ? objectId : undefined;
+}
+
+function timingEntrance(node: XmlNode): StudioElementEntrance {
+  const filter = (attr(node, "filter") ?? attr(node, "presetClass") ?? "")
+    .toLowerCase();
+  const type: StudioElementEntrance["type"] = /fly|float|ascend|descend/u.test(
+    filter,
+  )
+    ? "float-in"
+    : /fade/u.test(filter)
+      ? "fade"
+      : "appear";
+  const conditions = allNodes(node, "cond");
+  const delay = conditions
+    .map((condition) => number(attr(condition, "delay")))
+    .find((value) => value !== undefined);
+  const duration = allNodes(node, "cTn")
+    .map((timeline) => number(attr(timeline, "dur")))
+    .find((value) => value !== undefined);
+  const directionValue = attr(node, "dir") ?? attr(node, "from");
+  const inferredDirection = /left/u.test(filter)
+    ? "left"
+    : /right/u.test(filter)
+      ? "right"
+      : /(?:top|up)/u.test(filter)
+        ? "up"
+        : /(?:bottom|down)/u.test(filter)
+          ? "down"
+          : undefined;
+  return {
+    type,
+    delayMs: Math.max(0, Math.min(60_000, delay ?? 0)),
+    durationMs: Math.max(0, Math.min(10_000, duration ?? 500)),
+    direction: inferredDirection ?? motionDirection(directionValue),
+  };
+}
+
+function mapSupportedEntrances(
+  timing: unknown,
+  elements: StudioElement[],
+): number {
+  const bySourceId = new Map(
+    elements
+      .map((element) => [elementPptxSourceId(element), element] as const)
+      .filter(
+        (entry): entry is readonly [string, StudioElement] => Boolean(entry[0]),
+      ),
+  );
+  let mapped = 0;
+  const candidates = [
+    ...allNodes(timing, "animEffect"),
+    ...allNodes(timing, "set"),
+  ];
+  for (const candidate of candidates) {
+    const transition = attr(candidate, "transition")?.toLowerCase();
+    if (transition && transition !== "in") continue;
+    const targetIds = allNodes(candidate, "spTgt")
+      .map((target) => attr(target, "spid"))
+      .filter((id): id is string => Boolean(id));
+    for (const targetId of targetIds) {
+      const element = bySourceId.get(targetId);
+      if (!element || element.entrance?.type !== undefined) continue;
+      element.entrance = timingEntrance(candidate);
+      mapped += 1;
+    }
+  }
+  return mapped;
+}
+
+function markUnsupportedSlideFeatures(
+  state: ImportState,
+  slide: SlideSource,
+  elements: StudioElement[],
+): StudioSlideTransition | undefined {
   const root = slideRoot(slide);
   if (root.timing !== undefined) {
+    const mappedCount = mapSupportedEntrances(root.timing, elements);
     state.opaqueObjects.push({
       slideId: slide.slideId,
       slidePart: slide.part,
       kind: "animation",
-      reason: "Animation timing remains in the validated source package but is not editable.",
+      reason:
+        "The native animation timeline remains in the validated source package; supported entrances are mapped only to Studio Web preview.",
       relationshipIds: [],
       snapshot: opaqueSnapshot(record(root.timing) ?? {}),
     });
     state.warnings.push({
-      code: "ANIMATION_NOT_EDITABLE",
-      message: "Slide animation timing is retained only in the returned source package.",
+      code: mappedCount ? "ANIMATION_MAPPED_FOR_WEB" : "ANIMATION_NOT_EDITABLE",
+      message: mappedCount
+        ? `${mappedCount} supported entrance effect(s) were mapped to Studio Web preview; the native PowerPoint timeline remains source-package-only.`
+        : "Slide animation timing was detected but could not be mapped safely; it remains only in the returned source package.",
       slideId: slide.slideId,
     });
   }
+  let mappedTransition: StudioSlideTransition | undefined;
   if (root.transition !== undefined) {
+    mappedTransition = mappedSlideTransition(root.transition);
     state.opaqueObjects.push({
       slideId: slide.slideId,
       slidePart: slide.part,
       kind: "transition",
-      reason: "Slide transition remains in the validated source package but is not editable.",
+      reason:
+        "The native transition remains in the validated source package; supported types are mapped only to Studio Web preview.",
       relationshipIds: [],
       snapshot: opaqueSnapshot(record(root.transition) ?? {}),
     });
     state.warnings.push({
-      code: "TRANSITION_NOT_EDITABLE",
-      message: "Slide transition is retained only in the returned source package.",
+      code: mappedTransition
+        ? "TRANSITION_MAPPED_FOR_WEB"
+        : "TRANSITION_NOT_EDITABLE",
+      message: mappedTransition
+        ? `${mappedTransition.type} was mapped to Studio Web preview; editable PPTX re-export remains static.`
+        : "The slide transition was detected but could not be mapped safely; it remains only in the returned source package.",
       slideId: slide.slideId,
     });
   }
+  return mappedTransition;
 }
 
 async function loadSlideSources(
@@ -1426,13 +1559,14 @@ function fidelityReport(
       "font substitution and inherited text styles",
       "chart and table formatting",
       "object layer order when source IDs do not reflect XML order",
+      "supported transitions and simple entrances as Studio Web-preview motion",
     ],
     unsupported: [
       "native group editing",
       "connectors and freeform geometry",
       "SmartArt and diagrams",
       "audio and video",
-      "animations and transitions",
+      "native PowerPoint animation timelines and unsupported transition kinds",
       "comments and collaboration metadata",
       "SVG/EMF/WMF editing",
       "OLE, ActiveX, macros, and custom XML (rejected)",
@@ -1564,7 +1698,7 @@ export async function importPptxDocument(
       );
       ordinal += 1;
     }
-    markUnsupportedSlideFeatures(state, source);
+    const transition = markUnsupportedSlideFeatures(state, source, imported);
     imported.sort((left, right) => left.zIndex - right.zIndex);
     const layout = baseDocument.theme.layouts.find((candidate) => candidate.id === layoutId);
     const slideName = chooseSlideName(imported, slideIndex);
@@ -1579,6 +1713,7 @@ export async function importPptxDocument(
       background: slideBackground(source, state),
       hidden: slideHidden(source),
       notes: await notesForSlide(source, opened.zip),
+      transition,
       sections: [
         {
           id: sectionId,
@@ -1619,15 +1754,17 @@ export async function importPptxDocument(
   }
 
   const report = fidelityReport(state, opened.report, importedSlides.length);
+  const layoutScaleX = pageSize.width / baseDocument.canvas.width;
+  const layoutScaleY = pageSize.height / baseDocument.canvas.height;
   const importedThemeLayouts = baseDocument.theme.layouts.map((layout) => ({
     ...layout,
     regions: layout.regions.map((region) => ({
       ...region,
       frame: {
-        x: (region.frame.x / 13.333) * pageSize.width,
-        y: (region.frame.y / 7.5) * pageSize.height,
-        width: (region.frame.width / 13.333) * pageSize.width,
-        height: (region.frame.height / 7.5) * pageSize.height,
+        x: region.frame.x * layoutScaleX,
+        y: region.frame.y * layoutScaleY,
+        width: region.frame.width * layoutScaleX,
+        height: region.frame.height * layoutScaleY,
       },
     })),
   }));

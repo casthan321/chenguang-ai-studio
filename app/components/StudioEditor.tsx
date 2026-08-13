@@ -37,18 +37,22 @@ import {
   Maximize2,
   MoveHorizontal,
   MoveVertical,
+  Paperclip,
   Palette,
   PanelLeftClose,
   PanelRightClose,
+  Presentation,
   Plus,
   Quote,
   Redo2,
   RotateCcw,
   Save,
   Search,
+  Send,
   Settings2,
   Shapes,
   Sparkles,
+  Square,
   Table2,
   Trash2,
   Type,
@@ -102,6 +106,30 @@ import {
   createStudioUngroupOperations,
   studioGroupMemberIds,
 } from "@/lib/studio-interactions";
+import {
+  appendStudioChatMessage,
+  buildStudioChatTargets,
+  compactStudioChatContext,
+  insertStudioChatMention,
+  normalizeStudioChatMessages,
+  resolveStudioChatTurn,
+  studioChatMentionSuggestions,
+  studioChatStorageKey,
+  studioChatTargetKey,
+  type StudioChatMessage,
+  type StudioChatRequestMeta,
+} from "@/lib/studio-chat";
+import {
+  coreOperationsForVisualPlacementReview,
+  createStudioChatVisualPlacementReview,
+} from "@/lib/studio-chat-visual-assets";
+import {
+  compileStudioChatAttachmentContext,
+  readStudioChatAttachment,
+  STUDIO_CHAT_ATTACHMENT_LIMIT,
+  type StudioChatAttachment,
+} from "@/lib/source-attachments";
+import { fitMobileStudioZoom, STUDIO_MIN_ZOOM } from "@/lib/studio-mobile";
 import { resolveStudioSlideScene } from "@/lib/studio-scene";
 import {
   COMPONENT_RECIPES,
@@ -110,6 +138,7 @@ import {
 } from "@/lib/studio-catalog";
 import type {
   JsonValue,
+  StudioAsset,
   StudioBlock,
   StudioComponent,
   StudioDocument,
@@ -131,6 +160,13 @@ import {
   StudioThemeComponents,
 } from "./StudioAdvancedTools";
 import { StudioCanvas, StudioCanvasThumbnail } from "./StudioCanvas";
+import { StudioPlaybackOverlay } from "./StudioPlayback";
+import { VisualAssetWorkbench } from "./VisualAssetWorkbench";
+import type {
+  VisualAssetBrief,
+  VisualAssetPlacementProposal,
+} from "@/lib/visual-assets";
+import { isVisualAssetPlacementInstruction } from "@/lib/visual-assets";
 
 export type StudioToast = {
   title: string;
@@ -184,6 +220,8 @@ type ProposalState = {
     scope: StudioAiScope;
     selection: ReturnType<typeof buildStudioAiContext>["selection"];
   };
+  /** Local-only core operations keyed by their safe, text-only review row. */
+  directOperationsByReviewId?: Record<string, StudioOperation[]>;
 };
 
 const AI_INTENTS: Array<{
@@ -560,6 +598,8 @@ async function requestStudioAiProposal({
   instruction,
   provider,
   signal,
+  conversationContext,
+  attachmentContext,
 }: {
   document: StudioDocument;
   target: StudioTarget;
@@ -568,14 +608,26 @@ async function requestStudioAiProposal({
   instruction: string;
   provider: StudioProviderSettings;
   signal?: AbortSignal;
+  conversationContext?: string;
+  attachmentContext?: string;
 }): Promise<ProposalState> {
   const base = createStudioProposalBase(document);
   const context = buildStudioAiContext(document, target, scope);
+  const attachmentBudget = attachmentContext ? 10_000 : 0;
+  const contextSummary = [
+    context.contextSummary.slice(0, 18_000 - attachmentBudget),
+    conversationContext?.slice(0, 1_800),
+    attachmentContext?.slice(0, attachmentBudget),
+  ]
+    .filter(Boolean)
+    .join("\n\n")
+    .slice(0, 20_000);
   const request = {
     scope,
     intent,
     instruction,
     ...context,
+    contextSummary,
     audience: {
       description: document.generation.audience,
       knowledgeLevel: "mixed" as const,
@@ -978,6 +1030,70 @@ function PropertyInspector({
             />
           </InspectorField>
         </div>
+        <div className="inspector-section">
+          <h3>网页放映</h3>
+          <label className="inspector-check">
+            <input
+              type="checkbox"
+              checked={document.playback.autoAdvance}
+              onChange={(event) =>
+                onUpdate(
+                  { kind: "document", id: document.id },
+                  ["playback", "autoAdvance"],
+                  event.target.checked,
+                  "切换自动播放",
+                )
+              }
+            />
+            自动翻页
+          </label>
+          <InspectorField label="每页停留（秒）">
+            <NumberInput
+              value={document.playback.autoAdvanceSeconds}
+              min={1}
+              max={300}
+              step={0.5}
+              onChange={(value) =>
+                onUpdate(
+                  { kind: "document", id: document.id },
+                  ["playback", "autoAdvanceSeconds"],
+                  value,
+                  "修改自动翻页间隔",
+                )
+              }
+            />
+          </InspectorField>
+          <label className="inspector-check">
+            <input
+              type="checkbox"
+              checked={document.playback.loop}
+              onChange={(event) =>
+                onUpdate(
+                  { kind: "document", id: document.id },
+                  ["playback", "loop"],
+                  event.target.checked,
+                  "切换循环放映",
+                )
+              }
+            />
+            循环播放
+          </label>
+          <label className="inspector-check">
+            <input
+              type="checkbox"
+              checked={document.playback.showSpeakerNotes}
+              onChange={(event) =>
+                onUpdate(
+                  { kind: "document", id: document.id },
+                  ["playback", "showSpeakerNotes"],
+                  event.target.checked,
+                  "切换放映备注",
+                )
+              }
+            />
+            放映时默认显示讲者备注
+          </label>
+        </div>
         <button
           className="open-template-designer"
           onClick={onOpenTemplateDesigner}
@@ -1064,10 +1180,66 @@ function PropertyInspector({
             />
             <span>放映时隐藏此页</span>
           </label>
+          <div className="inspector-two">
+            <InspectorField label="页面切换">
+              <select
+                value={selection.slide.transition?.type ?? "none"}
+                onChange={(event) =>
+                  update(
+                    ["transition", "type"],
+                    event.target.value,
+                    "修改页面切换效果",
+                  )
+                }
+              >
+                <option value="none">无</option>
+                <option value="fade">淡化</option>
+                <option value="push">推进</option>
+                <option value="wipe">擦除</option>
+              </select>
+            </InspectorField>
+            <InspectorField label="时长（毫秒）">
+              <NumberInput
+                value={selection.slide.transition?.durationMs ?? 550}
+                min={0}
+                max={10_000}
+                step={50}
+                onChange={(value) =>
+                  update(
+                    ["transition", "durationMs"],
+                    value,
+                    "修改页面切换时长",
+                  )
+                }
+              />
+            </InspectorField>
+          </div>
+          <InspectorField label="切换方向">
+            <select
+              value={selection.slide.transition?.direction ?? "right"}
+              onChange={(event) =>
+                update(
+                  ["transition", "direction"],
+                  event.target.value,
+                  "修改页面切换方向",
+                )
+              }
+              disabled={
+                !["push", "wipe"].includes(
+                  selection.slide.transition?.type ?? "none",
+                )
+              }
+            >
+              <option value="left">从左</option>
+              <option value="right">从右</option>
+              <option value="up">从上</option>
+              <option value="down">从下</option>
+            </select>
+          </InspectorField>
           <div className="studio-capability-boundary">
-            <b>切换与对象动画</b>
+            <b>动态效果的导出边界</b>
             <p>
-              当前版本导出静态、可继续编辑的原生 PowerPoint 对象；暂不编辑切换或时间轴动画。导入文稿如含此类效果，会在导入报告中明确列为未保留，绝不静默声称兼容。
+              上述切换会在 Studio 网页放映中播放，并可撤销、保存和再次编辑。当前可编辑 PPTX 导出仍为静态对象；QA 与导入报告会明确标注，不伪称 PowerPoint 原生动画兼容。
             </p>
           </div>
         </div>
@@ -1313,6 +1485,81 @@ function PropertyInspector({
             显示
           </label>
         </div>
+      </div>
+      <div className="inspector-section">
+        <h3>对象入场（网页放映）</h3>
+        <div className="inspector-two">
+          <InspectorField label="效果">
+            <select
+              value={element.entrance?.type ?? "none"}
+              onChange={(event) =>
+                update(
+                  ["entrance", "type"],
+                  event.target.value,
+                  "修改对象入场效果",
+                )
+              }
+            >
+              <option value="none">无</option>
+              <option value="appear">出现</option>
+              <option value="fade">淡入</option>
+              <option value="float-in">浮入</option>
+            </select>
+          </InspectorField>
+          <InspectorField label="方向">
+            <select
+              value={element.entrance?.direction ?? "up"}
+              onChange={(event) =>
+                update(
+                  ["entrance", "direction"],
+                  event.target.value,
+                  "修改对象入场方向",
+                )
+              }
+              disabled={element.entrance?.type !== "float-in"}
+            >
+              <option value="left">从左</option>
+              <option value="right">从右</option>
+              <option value="up">从上</option>
+              <option value="down">从下</option>
+            </select>
+          </InspectorField>
+        </div>
+        <div className="inspector-two">
+          <InspectorField label="时长（毫秒）">
+            <NumberInput
+              value={element.entrance?.durationMs ?? 500}
+              min={0}
+              max={10_000}
+              step={50}
+              onChange={(value) =>
+                update(
+                  ["entrance", "durationMs"],
+                  value,
+                  "修改对象入场时长",
+                )
+              }
+            />
+          </InspectorField>
+          <InspectorField label="延迟（毫秒）">
+            <NumberInput
+              value={element.entrance?.delayMs ?? 0}
+              min={0}
+              max={60_000}
+              step={50}
+              onChange={(value) =>
+                update(
+                  ["entrance", "delayMs"],
+                  value,
+                  "修改对象入场延迟",
+                )
+              }
+            />
+          </InspectorField>
+        </div>
+        <small className="inspector-help">
+          可在顶部“放映”中重播效果。当前 PPTX 导出保持可编辑静态对象。
+        </small>
       </div>
       {element.type === "text" ? (
         <TextInspector
@@ -2688,6 +2935,7 @@ function InsertPanel({
   onFindReplace,
   onUpload,
   onInsertAsset,
+  onOpenVisualAssets,
 }: {
   document: StudioDocument;
   onInsert: (type: StudioElement["type"]) => void;
@@ -2700,6 +2948,7 @@ function InsertPanel({
   ) => void;
   onUpload: (file: File) => void;
   onInsertAsset: (assetId: string, source?: string) => void;
+  onOpenVisualAssets: () => void;
 }) {
   const inputRef = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState("");
@@ -2748,6 +2997,14 @@ function InsertPanel({
             event.currentTarget.value = "";
           }}
         />
+        <button
+          type="button"
+          className="upload-asset visual-asset-launch"
+          onClick={onOpenVisualAssets}
+        >
+          <Sparkles size={15} />
+          AI 图片自动编排
+        </button>
       </div>
       <StudioThemeComponents
         components={document.theme.components}
@@ -2814,6 +3071,7 @@ function AiPanel({
   proposal,
   setProposal,
   onApply,
+  onRegisterSourceImage,
   onNotify,
   externalLoading = false,
 }: {
@@ -2822,27 +3080,76 @@ function AiPanel({
   provider: StudioProviderSettings;
   proposal: ProposalState | null;
   setProposal: React.Dispatch<React.SetStateAction<ProposalState | null>>;
-  onApply: (proposal: ProposalState) => void;
+  onApply: (proposal: ProposalState) => number;
+  onRegisterSourceImage: (file: File) => Promise<string>;
   onNotify: (toast: StudioToast) => void;
   externalLoading?: boolean;
 }) {
+  const readMessages = useCallback((): StudioChatMessage[] => {
+    if (typeof window === "undefined") return [];
+    try {
+      return normalizeStudioChatMessages(
+        JSON.parse(window.localStorage.getItem(studioChatStorageKey(document.id)) ?? "[]"),
+      ).map((message) =>
+        message.status === "pending"
+          ? {
+              ...message,
+              status: "cancelled" as const,
+              content: "上一次请求在离开 AI 面板时已取消，可以重试。",
+            }
+          : message,
+      );
+    } catch {
+      return [];
+    }
+  }, [document.id]);
   const [instruction, setInstruction] = useState("");
-  const [intent, setIntent] = useState<StudioAiIntent>("rewrite");
-  const [scope, setScope] = useState<StudioAiScope>(
-    selection.element
-      ? "element"
-      : selection.block
-        ? "block"
-        : selection.section
-        ? "section"
-        : selection.slide
-          ? "slide"
-          : "deck",
-  );
+  const [intent, setIntent] = useState<StudioAiIntent | "auto">("auto");
+  const [scopeOverride, setScopeOverride] = useState<StudioAiScope | null>(null);
+  const [messages, setMessages] = useState<StudioChatMessage[]>([]);
+  const [chatReady, setChatReady] = useState(false);
+  const [attachments, setAttachments] = useState<StudioChatAttachment[]>([]);
+  const [readingAttachments, setReadingAttachments] = useState(false);
+  const [pinnedTargetKey, setPinnedTargetKey] = useState("auto");
   const [loading, setLoading] = useState(false);
-  const requestRef = useRef<{ id: number; controller?: AbortController }>({
+  const requestRef = useRef<{
+    id: number;
+    controller?: AbortController;
+    pendingMessageId?: string;
+  }>({
     id: 0,
   });
+  const threadEndRef = useRef<HTMLDivElement | null>(null);
+  const attachmentInputRef = useRef<HTMLInputElement | null>(null);
+  const targets = useMemo(
+    () => buildStudioChatTargets(document, selection.slide?.id),
+    [document, selection.slide?.id],
+  );
+  const automaticTarget = useMemo(() => {
+    const target = selectionTarget(selection);
+    return (
+      targets.find((candidate) => candidate.key === studioChatTargetKey(target)) ??
+      targets[0]
+    );
+  }, [selection, targets]);
+  const effectivePinnedTargetKey =
+    pinnedTargetKey !== "auto" &&
+    targets.some((candidate) => candidate.key === pinnedTargetKey)
+      ? pinnedTargetKey
+      : "auto";
+  const pinnedTarget = useMemo(
+    () =>
+      effectivePinnedTargetKey === "auto"
+        ? automaticTarget
+        : targets.find((candidate) => candidate.key === effectivePinnedTargetKey) ??
+          automaticTarget,
+    [automaticTarget, effectivePinnedTargetKey, targets],
+  );
+  const scope = scopeOverride ?? pinnedTarget.scope;
+  const mentionSuggestions = useMemo(
+    () => studioChatMentionSuggestions(instruction, targets),
+    [instruction, targets],
+  );
   const busy = loading || externalLoading;
   const stale = proposal ? !isStudioProposalCurrent(document, proposal) : false;
   const quick = [
@@ -2851,105 +3158,505 @@ function AiPanel({
     { intent: "critique" as const, label: "指出这一页的问题" },
     { intent: "data-to-visual" as const, label: "把数字转成图表" },
   ];
-  useEffect(
-    () => () => requestRef.current.controller?.abort(),
+
+  useEffect(() => {
+    const handle = window.setTimeout(() => {
+      setMessages(readMessages());
+      setChatReady(true);
+    }, 0);
+    return () => window.clearTimeout(handle);
+  }, [readMessages]);
+
+  useEffect(() => {
+    if (!chatReady || typeof window === "undefined") return;
+    try {
+      window.localStorage.setItem(
+        studioChatStorageKey(document.id),
+        JSON.stringify(messages),
+      );
+    } catch {
+      // Chat remains available for the current editor session when storage is full.
+    }
+  }, [chatReady, document.id, messages]);
+
+  useEffect(() => {
+    threadEndRef.current?.scrollIntoView({ block: "nearest" });
+  }, [messages, proposal]);
+
+  useEffect(() => {
+    return () => requestRef.current.controller?.abort();
+  }, []);
+
+  const updateMessage = useCallback(
+    (messageId: string, update: Partial<StudioChatMessage>) =>
+      setMessages((current) =>
+        current.map((message) =>
+          message.id === messageId ? { ...message, ...update } : message,
+        ),
+      ),
     [],
   );
+
+  const cancelRequest = useCallback(() => {
+    const current = requestRef.current;
+    if (!current.controller) return;
+    current.controller.abort();
+    requestRef.current = { id: current.id + 1 };
+    if (current.pendingMessageId)
+      updateMessage(current.pendingMessageId, {
+        status: "cancelled",
+        content: "已取消这次生成。原稿没有发生变化。",
+      });
+    setLoading(false);
+  }, [updateMessage]);
+
+  const runRequest = useCallback(
+    async (requestMeta: StudioChatRequestMeta, appendUser: boolean) => {
+      requestRef.current.controller?.abort();
+      const controller = new AbortController();
+      const requestId = requestRef.current.id + 1;
+      const now = new Date().toISOString();
+      const userMessage: StudioChatMessage = {
+        id: uid("chat-user"),
+        role: "user",
+        content: requestMeta.instruction,
+        createdAt: now,
+        status: "sent",
+        request: requestMeta,
+      };
+      const pendingMessage: StudioChatMessage = {
+        id: uid("chat-assistant"),
+        role: "assistant",
+        content: `正在分析${requestMeta.targetLabel}，并生成可逐项审阅的修改提案…`,
+        createdAt: now,
+        status: "pending",
+        request: requestMeta,
+      };
+      const contextMessages = appendUser
+        ? appendStudioChatMessage(messages, userMessage)
+        : messages;
+      requestRef.current = {
+        id: requestId,
+        controller,
+        pendingMessageId: pendingMessage.id,
+      };
+      setLoading(true);
+      setProposal(null);
+      setMessages((current) => {
+        const dismissed = current.map((message) =>
+          message.status === "proposal"
+            ? { ...message, status: "dismissed" as const }
+            : message,
+        );
+        const withUser = appendUser
+          ? appendStudioChatMessage(dismissed, userMessage)
+          : dismissed;
+        return appendStudioChatMessage(withUser, pendingMessage);
+      });
+      try {
+        const nextProposal = await requestStudioAiProposal({
+          document,
+          target: requestMeta.target,
+          scope: requestMeta.scope,
+          intent: requestMeta.intent,
+          instruction: requestMeta.instruction,
+          provider,
+          signal: controller.signal,
+          conversationContext: compactStudioChatContext(contextMessages),
+          attachmentContext: compileStudioChatAttachmentContext(attachments),
+        });
+        if (requestRef.current.id !== requestId || controller.signal.aborted) return;
+        setProposal(nextProposal);
+        updateMessage(pendingMessage.id, {
+          content: nextProposal.value.summary,
+          status: "proposal",
+          proposalId: nextProposal.value.proposalId,
+          provider: nextProposal.provider,
+        });
+        setInstruction("");
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        const message = error instanceof Error ? error.message : "请稍后重试。";
+        updateMessage(pendingMessage.id, {
+          content: `没有生成提案：${message}`,
+          status: "failed",
+        });
+        onNotify({
+          title: "AI 提案没有完成",
+          message,
+          tone: "error",
+        });
+      } finally {
+        if (requestRef.current.id === requestId) {
+          requestRef.current = { id: requestId };
+          setLoading(false);
+        }
+      }
+    },
+    [attachments, document, messages, onNotify, provider, setProposal, updateMessage],
+  );
+
+  const proposeVisualPlacement = useCallback(
+    (
+      requestMeta: StudioChatRequestMeta,
+      targetSlideId: string,
+      appendUser: boolean,
+    ): boolean => {
+      const result = createStudioChatVisualPlacementReview(
+        document,
+        attachments,
+        targetSlideId,
+        requestMeta.instruction,
+      );
+      const now = new Date().toISOString();
+      const userMessage: StudioChatMessage = {
+        id: uid("chat-user"),
+        role: "user",
+        content: requestMeta.instruction,
+        createdAt: now,
+        status: "sent",
+        request: requestMeta,
+      };
+      if (!result.ok) {
+        const failedMessage: StudioChatMessage = {
+          id: uid("chat-assistant"),
+          role: "assistant",
+          content: `没有生成图片放置提案：${result.message}`,
+          createdAt: now,
+          status: "failed",
+          request: requestMeta,
+          provider: "local-layout",
+        };
+        setProposal(null);
+        setMessages((current) => {
+          const dismissed = current.map((message) =>
+            message.status === "proposal"
+              ? { ...message, status: "dismissed" as const }
+              : message,
+          );
+          const withUser = appendUser
+            ? appendStudioChatMessage(dismissed, userMessage)
+            : dismissed;
+          return appendStudioChatMessage(withUser, failedMessage);
+        });
+        onNotify({
+          title: "图片暂未放置",
+          message: result.message,
+          tone: "warning",
+        });
+        return true;
+      }
+
+      const context = buildStudioAiContext(
+        document,
+        { kind: "slide", id: targetSlideId },
+        "slide",
+      );
+      const state: ProposalState = {
+        value: result.review.proposal,
+        provider: "local-layout",
+        selectedOperationIds: new Set(
+          result.review.proposal.operations.map((operation) => operation.id),
+        ),
+        boundary: { scope: "slide", selection: context.selection },
+        directOperationsByReviewId: result.review.coreOperationsByReviewId,
+        ...createStudioProposalBase(document),
+      };
+      const proposalMessage: StudioChatMessage = {
+        id: uid("chat-assistant"),
+        role: "assistant",
+        content: result.review.proposal.summary,
+        createdAt: now,
+        status: "proposal",
+        request: requestMeta,
+        proposalId: result.review.proposal.proposalId,
+        provider: "local-layout",
+      };
+      setProposal(state);
+      setMessages((current) => {
+        const dismissed = current.map((message) =>
+          message.status === "proposal"
+            ? { ...message, status: "dismissed" as const }
+            : message,
+        );
+        const withUser = appendUser
+          ? appendStudioChatMessage(dismissed, userMessage)
+          : dismissed;
+        return appendStudioChatMessage(withUser, proposalMessage);
+      });
+      setInstruction("");
+      if (result.review.warnings.length)
+        onNotify({
+          title: "部分图片需要确认",
+          message: result.review.warnings[0],
+          tone: "warning",
+        });
+      return true;
+    },
+    [attachments, document, onNotify, setProposal],
+  );
+
   const ask = async (
     overrideIntent?: StudioAiIntent,
     overrideInstruction?: string,
   ) => {
-    const taskIntent = overrideIntent ?? intent;
-    const taskInstruction = overrideInstruction ?? instruction;
-    if (!taskInstruction.trim()) return;
-    requestRef.current.controller?.abort();
-    const controller = new AbortController();
-    const requestId = requestRef.current.id + 1;
-    requestRef.current = { id: requestId, controller };
-    setLoading(true);
-    setProposal(null);
-    try {
-      const nextProposal = await requestStudioAiProposal({
-          document,
-          target: selectionTarget(selection),
-          scope,
-          intent: taskIntent,
-          instruction: taskInstruction,
-          provider,
-          signal: controller.signal,
-        });
-      if (requestRef.current.id !== requestId || controller.signal.aborted)
-        return;
-      setProposal(nextProposal);
-      setInstruction("");
-    } catch (error) {
-      if (controller.signal.aborted) return;
+    const undescribedImage = attachments.find(
+      (attachment) =>
+        attachment.kind === "image" && !attachment.description?.trim(),
+    );
+    if (undescribedImage) {
       onNotify({
-        title: "AI 提案没有完成",
-        message: error instanceof Error ? error.message : "请稍后重试。",
-        tone: "error",
+        title: "请先说明图片内容",
+        message: `应用不会假装识别「${undescribedImage.name}」。请填写“这张图是什么”，再让 AI 使用它。`,
+        tone: "warning",
       });
+      return;
+    }
+    const rawInstruction = overrideInstruction ?? instruction;
+    const resolved = resolveStudioChatTurn(rawInstruction, targets, pinnedTarget, {
+      intent,
+      scope,
+    });
+    const taskInstruction = resolved.instruction;
+    if (!taskInstruction) return;
+    const taskIntent = overrideIntent ?? resolved.intent;
+    const taskScope = resolved.scope;
+    if (resolved.mentioned) {
+      setPinnedTargetKey(resolved.target.key);
+      setScopeOverride(null);
+    }
+    const requestMeta: StudioChatRequestMeta = {
+      instruction: taskInstruction,
+      intent: taskIntent,
+      scope: taskScope,
+      target: resolved.target.target,
+      targetLabel: resolved.target.label,
+      attachmentNames: attachments.map((attachment) => attachment.name),
+    };
+    const targetSlideId =
+      resolved.target.slideId ??
+      (resolved.target.target.kind === "slide"
+        ? resolved.target.target.id
+        : selection.slide?.id);
+    const hasImageAttachment = attachments.some(
+      (attachment) => attachment.kind === "image",
+    );
+    if (
+      isVisualAssetPlacementInstruction(taskInstruction, hasImageAttachment)
+    ) {
+      if (!targetSlideId) {
+        onNotify({
+          title: "请先选择目标页面",
+          message: "图片放置必须限定到一页；请选择页面或使用 @第 N 页 后重试。",
+          tone: "warning",
+        });
+        return;
+      }
+      proposeVisualPlacement(
+        {
+          ...requestMeta,
+          intent: "layout",
+          scope: "slide",
+          target: { kind: "slide", id: targetSlideId },
+        },
+        targetSlideId,
+        true,
+      );
+      return;
+    }
+    await runRequest(requestMeta, true);
+  };
+
+  const dismissProposal = () => {
+    if (proposal)
+      setMessages((current) =>
+        current.map((message) =>
+          message.proposalId === proposal.value.proposalId
+            ? { ...message, status: "dismissed" as const }
+            : message,
+        ),
+      );
+    setProposal(null);
+  };
+
+  const applyReviewedProposal = () => {
+    if (!proposal) return;
+    const appliedCount = onApply(proposal);
+    if (!appliedCount) return;
+    setMessages((current) => {
+      const applied = current.map((message) =>
+        message.proposalId === proposal.value.proposalId
+          ? { ...message, status: "applied" as const }
+          : message,
+      );
+      return appendStudioChatMessage(applied, {
+        id: uid("chat-system"),
+        role: "system",
+        content: `已应用 ${appliedCount} 项经过你确认的修改；可以继续告诉 AI 下一步怎么改。`,
+        createdAt: new Date().toISOString(),
+        status: "applied",
+      });
+    });
+  };
+
+  const clearConversation = () => {
+    if (
+      messages.length &&
+      typeof window !== "undefined" &&
+      !window.confirm("清空这份文稿的 AI 对话记录？未应用的提案也会关闭。")
+    )
+      return;
+    cancelRequest();
+    setMessages([]);
+    setAttachments([]);
+    setProposal(null);
+    if (typeof window !== "undefined")
+      window.localStorage.removeItem(studioChatStorageKey(document.id));
+  };
+
+  const retryMessage = (message: StudioChatMessage) => {
+    if (!message.request) return;
+    const target = targets.find(
+      (candidate) => candidate.key === studioChatTargetKey(message.request!.target),
+    );
+    if (!target) {
+      onNotify({
+        title: "原编辑目标已不存在",
+        message: "请选择当前页面或对象后重新发送这条要求。",
+        tone: "warning",
+      });
+      return;
+    }
+    const requestMeta = {
+      ...message.request,
+      target: target.target,
+      targetLabel: target.label,
+    };
+    const hasImageAttachment = attachments.some(
+      (attachment) => attachment.kind === "image",
+    );
+    if (
+      target.slideId &&
+      isVisualAssetPlacementInstruction(
+        requestMeta.instruction,
+        hasImageAttachment,
+      )
+    ) {
+      proposeVisualPlacement(
+        {
+          ...requestMeta,
+          intent: "layout",
+          scope: "slide",
+          target: { kind: "slide", id: target.slideId },
+        },
+        target.slideId,
+        false,
+      );
+      return;
+    }
+    void runRequest(requestMeta, false);
+  };
+
+  const addAttachments = async (files: FileList | null) => {
+    if (!files?.length) return;
+    setReadingAttachments(true);
+    const next = [...attachments];
+    const errors: string[] = [];
+    try {
+      for (const file of Array.from(files)) {
+        if (next.length >= STUDIO_CHAT_ATTACHMENT_LIMIT) {
+          errors.push(`每次对话最多附加 ${STUDIO_CHAT_ATTACHMENT_LIMIT} 个文件。`);
+          break;
+        }
+        const result = await readStudioChatAttachment(file);
+        if (!result.ok) {
+          errors.push(result.error);
+          continue;
+        }
+        if (next.some((attachment) => attachment.id === result.attachment.id)) {
+          errors.push(`${file.name} 已附加。`);
+          continue;
+        }
+        let attachment = result.attachment;
+        if (attachment.kind === "image") {
+          try {
+            const assetId = await onRegisterSourceImage(file);
+            attachment = { ...attachment, assetId };
+          } catch (error) {
+            errors.push(
+              `${file.name} 无法加入项目素材：${error instanceof Error ? error.message : "请重试。"}`,
+            );
+          }
+        }
+        next.push(attachment);
+      }
+      setAttachments(next);
+      if (errors.length)
+        onNotify({
+          title: "部分附件未能加入",
+          message: errors.slice(0, 3).join(" "),
+          tone: "warning",
+        });
     } finally {
-      if (requestRef.current.id === requestId) setLoading(false);
+      setReadingAttachments(false);
     }
   };
+
+  const updateAttachment = (
+    id: string,
+    changes: Partial<StudioChatAttachment>,
+  ) =>
+    setAttachments((current) =>
+      current.map((attachment) =>
+        attachment.id === id ? { ...attachment, ...changes } : attachment,
+      ),
+    );
+
   return (
     <div className="ai-director-panel">
       <PanelHeader
         icon={<WandSparkles size={17} />}
-        title="AI 演示导演"
-        subtitle={`${provider.provider === "local" ? "本地确定性模式" : provider.provider} · 先预览再应用`}
+        title="AI 对话编辑"
+        subtitle={`${provider.provider === "local" ? "本地确定性模式" : provider.provider} · 对话生成提案，不会静默改稿`}
       />
       <div className="ai-context-chip">
         <span>
           <Sparkles size={13} />
         </span>
         <div>
-          <b>当前上下文</b>
-          <small>
-            {selection.element
-              ? `元素「${selection.element.name}」`
-              : selection.block
-                ? `板块「${selection.block.name}」`
-                : selection.section
-                  ? `区块「${selection.section.name}」`
-                  : selection.slide
-                    ? `页面「${selection.slide.name}」`
-                    : "整份演示文稿"}
-          </small>
+          <b>{effectivePinnedTargetKey === "auto" ? "跟随当前选区" : "已固定编辑目标"}</b>
+          <small>{pinnedTarget.label}</small>
         </div>
       </div>
       <div className="ai-scope-row">
         <label>
-          <span>作用范围</span>
+          <span>目标（支持 @）</span>
           <select
-            value={scope}
-            onChange={(event) => setScope(event.target.value as StudioAiScope)}
+            aria-label="AI 编辑目标"
+            value={effectivePinnedTargetKey}
+            onChange={(event) => {
+              const key = event.target.value;
+              setPinnedTargetKey(key);
+              setScopeOverride(null);
+            }}
           >
-            {[
-              "deck",
-              "story",
-              "slide",
-              "section",
-              "block",
-              "element",
-              "template",
-              "qa",
-            ].map((item) => (
-              <option key={item} value={item}>
-                {item}
+            <option value="auto">自动 · {automaticTarget.label}</option>
+            {targets.map((target) => (
+              <option key={target.key} value={target.key}>
+                {target.label} · {target.detail}
               </option>
             ))}
           </select>
         </label>
         <label>
-          <span>动作</span>
+          <span>动作意图</span>
           <select
             value={intent}
             onChange={(event) =>
-              setIntent(event.target.value as StudioAiIntent)
+              setIntent(event.target.value as StudioAiIntent | "auto")
             }
           >
+            <option value="auto">自动判断</option>
             {AI_INTENTS.map((item) => (
               <option key={item.id} value={item.id}>
                 {item.label}
@@ -2958,6 +3665,71 @@ function AiPanel({
           </select>
         </label>
       </div>
+      <label className="ai-scope-control">
+        <span>安全作用范围</span>
+        <select
+          aria-label="AI 安全作用范围"
+          value={scope}
+          onChange={(event) => setScopeOverride(event.target.value as StudioAiScope)}
+        >
+          {["deck", "story", "slide", "section", "block", "element", "template", "qa"].map(
+            (item) => (
+              <option key={item} value={item}>
+                {item}
+              </option>
+            ),
+          )}
+        </select>
+      </label>
+
+      <div className="ai-chat-thread" role="log" aria-live="polite" aria-label="AI 对话记录">
+        {!messages.length ? (
+          <div className="ai-welcome">
+            <span>
+              <Bot size={18} />
+            </span>
+            <p>
+              直接说“把标题改成董事会结论”，或输入 @ 选择某一页、当前页对象。AI 只会生成可审阅提案，确认前原稿不会变化。
+            </p>
+          </div>
+        ) : null}
+        {messages.map((message) => (
+          <article
+            className={`ai-chat-message ${message.role} ${message.status}`}
+            key={message.id}
+            aria-label={`${message.role === "user" ? "你" : message.role === "assistant" ? "AI" : "系统"}消息`}
+          >
+            <header>
+              <b>{message.role === "user" ? "你" : message.role === "assistant" ? "AI" : "系统"}</b>
+              {message.request ? <span>{message.request.targetLabel}</span> : null}
+              {message.provider ? <span>{message.provider}</span> : null}
+            </header>
+            <p>{message.content}</p>
+            {message.request?.attachmentNames?.length ? (
+              <small>
+                附件：{message.request.attachmentNames.join("、")}
+              </small>
+            ) : null}
+            {message.status === "pending" ? (
+              <small>正在生成结构化修改，不会自动应用</small>
+            ) : null}
+            {message.status === "applied" ? <small>已由你确认应用</small> : null}
+            {message.status === "dismissed" ? <small>提案已放弃</small> : null}
+            {(message.status === "failed" || message.status === "cancelled") && message.request ? (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => retryMessage(message)}
+              >
+                <RotateCcw size={13} />
+                重试这条请求
+              </button>
+            ) : null}
+          </article>
+        ))}
+        <div ref={threadEndRef} />
+      </div>
+
       {proposal ? (
         <div className="proposal-review">
           <div className="proposal-title">
@@ -2970,7 +3742,7 @@ function AiPanel({
             </div>
             <button
               aria-label="关闭 AI 提案"
-              onClick={() => setProposal(null)}
+              onClick={dismissProposal}
             >
               <X size={15} />
             </button>
@@ -3043,80 +3815,199 @@ function AiPanel({
             ))}
           </div>
           <div className="proposal-actions">
-            <button onClick={() => setProposal(null)}>放弃</button>
+            <button onClick={dismissProposal}>放弃</button>
             <button
               disabled={!proposal.selectedOperationIds.size || stale}
-              onClick={() => onApply(proposal)}
+              onClick={applyReviewedProposal}
             >
               <Check size={15} />
               应用 {proposal.selectedOperationIds.size} 项
             </button>
           </div>
         </div>
-      ) : (
-        <>
-          <div className="ai-welcome">
+      ) : null}
+
+      <div className="ai-quick-grid" aria-label="AI 快捷请求">
+        {quick.map((item) => (
+          <button
+            key={item.intent}
+            disabled={busy}
+            onClick={() => void ask(item.intent, item.label)}
+          >
             <span>
-              <Bot size={18} />
-            </span>
-            <p>
-              {busy
-                ? "正在读取真实对象、相邻页面、证据和模板约束并生成提案…"
-                : "我会结合当前选区、故事线、受众、品牌和模板约束提出对象级修改。原稿在你确认前不会变化。"}
-            </p>
-          </div>
-          <div className="ai-quick-grid">
-            {quick.map((item) => (
-              <button
-                key={item.intent}
-                disabled={busy}
-                onClick={() => ask(item.intent, item.label)}
-              >
-                <span>
-                  {item.intent === "layout" ? (
-                    <LayoutTemplate size={15} />
-                  ) : item.intent === "data-to-visual" ? (
-                    <BarChart3 size={15} />
-                  ) : item.intent === "critique" ? (
-                    <CircleHelp size={15} />
-                  ) : (
-                    <Sparkles size={15} />
-                  )}
-                </span>
-                {item.label}
-              </button>
-            ))}
-          </div>
-          <div className="ai-spacer" />
-          <div className="ai-director-composer">
-            <textarea
-              rows={4}
-              value={instruction}
-              onChange={(event) => setInstruction(event.target.value)}
-              placeholder="例如：保留数字，把标题改成更适合董事会决策的一句话；不要编造原因。"
-              onKeyDown={(event) => {
-                if ((event.ctrlKey || event.metaKey) && event.key === "Enter")
-                  void ask();
-              }}
-            />
-            <button
-              aria-label={busy ? "正在生成 AI 提案" : "生成 AI 提案"}
-              disabled={busy || !instruction.trim()}
-              onClick={() => void ask()}
-            >
-              {busy ? (
-                <RotateCcw className="spin" size={17} />
+              {item.intent === "layout" ? (
+                <LayoutTemplate size={15} />
+              ) : item.intent === "data-to-visual" ? (
+                <BarChart3 size={15} />
+              ) : item.intent === "critique" ? (
+                <CircleHelp size={15} />
               ) : (
-                <ArrowRight size={17} />
+                <Sparkles size={15} />
               )}
+            </span>
+            {item.label}
+          </button>
+        ))}
+      </div>
+      {attachments.length ? (
+        <div className="ai-chat-attachments" aria-label="待发送资料附件">
+          {attachments.map((attachment) => (
+            <article className="ai-chat-attachment" key={attachment.id}>
+              <header>
+                <Paperclip size={14} />
+                <span>
+                  <b>{attachment.name}</b>
+                  <small>
+                    {attachment.kind.toUpperCase()} · {(attachment.size / 1024).toFixed(1)}KB
+                    {attachment.truncated ? " · 已按上限截断" : ""}
+                  </small>
+                </span>
+                <button
+                  type="button"
+                  aria-label={`移除附件 ${attachment.name}`}
+                  onClick={() =>
+                    setAttachments((current) =>
+                      current.filter((item) => item.id !== attachment.id),
+                    )
+                  }
+                >
+                  <X size={14} />
+                </button>
+              </header>
+              {attachment.kind === "image" ? (
+                <div className="ai-image-attachment-fields">
+                  <label>
+                    <span>这张图是什么</span>
+                    <input
+                      value={attachment.description ?? ""}
+                      maxLength={1_000}
+                      onChange={(event) =>
+                        updateAttachment(attachment.id, {
+                          description: event.target.value,
+                        })
+                      }
+                      placeholder="例如：蓝色桌面端产品截图，展示数据看板"
+                    />
+                  </label>
+                  <label>
+                    <span>用途</span>
+                    <input
+                      value={attachment.use ?? ""}
+                      maxLength={500}
+                      onChange={(event) =>
+                        updateAttachment(attachment.id, { use: event.target.value })
+                      }
+                      placeholder="例如：功能页右侧主图 / 替换当前图片"
+                    />
+                  </label>
+                  <label>
+                    <span>优先级</span>
+                    <select
+                      value={attachment.priority ?? "normal"}
+                      onChange={(event) =>
+                        updateAttachment(attachment.id, {
+                          priority: event.target.value as "low" | "normal" | "high",
+                        })
+                      }
+                    >
+                      <option value="low">低</option>
+                      <option value="normal">普通</option>
+                      <option value="high">高</option>
+                    </select>
+                  </label>
+                </div>
+              ) : null}
+              {attachment.warning ? <p>{attachment.warning}</p> : null}
+            </article>
+          ))}
+        </div>
+      ) : null}
+      <div className="ai-director-composer">
+        <textarea
+          rows={4}
+          maxLength={4_000}
+          value={instruction}
+          onChange={(event) => setInstruction(event.target.value)}
+          placeholder="告诉 AI 哪部分怎么改。输入 @ 可选择页面或当前页对象；Ctrl/⌘ + Enter 发送。"
+          aria-label="告诉 AI 哪部分需要怎样修改"
+          onKeyDown={(event) => {
+            if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+              event.preventDefault();
+              void ask();
+            }
+          }}
+        />
+        <button
+          type="button"
+          aria-label="添加资料附件"
+          title="添加 TXT、MD、CSV、DOCX、XLSX、PPTX、PDF 或图片"
+          disabled={
+            readingAttachments || attachments.length >= STUDIO_CHAT_ATTACHMENT_LIMIT
+          }
+          onClick={() => attachmentInputRef.current?.click()}
+        >
+          {readingAttachments ? (
+            <RotateCcw className="spin" size={16} />
+          ) : (
+            <Paperclip size={16} />
+          )}
+        </button>
+        {loading ? (
+          <button type="button" aria-label="取消 AI 生成" onClick={cancelRequest}>
+            <Square size={16} />
+          </button>
+        ) : (
+          <button
+            type="button"
+            aria-label="发送给 AI 并生成可审阅提案"
+            disabled={busy || !instruction.trim()}
+            onClick={() => void ask()}
+          >
+            <Send size={17} />
+          </button>
+        )}
+      </div>
+      <input
+        ref={attachmentInputRef}
+        hidden
+        multiple
+        type="file"
+        accept=".txt,.md,.markdown,.csv,.docx,.xlsx,.pptx,.pdf,image/png,image/jpeg,image/gif"
+        onChange={(event) => {
+          void addAttachments(event.target.files);
+          event.currentTarget.value = "";
+        }}
+      />
+      {mentionSuggestions.length ? (
+        <div className="ai-mention-suggestions" role="listbox" aria-label="可引用目标">
+          {mentionSuggestions.map((target) => (
+            <button
+              type="button"
+              role="option"
+              aria-selected={target.key === effectivePinnedTargetKey}
+              key={target.key}
+              onClick={() => {
+                setInstruction((current) => insertStudioChatMention(current, target));
+                setPinnedTargetKey(target.key);
+                setScopeOverride(null);
+              }}
+            >
+              <b>@{target.label}</b>
+              <small>{target.detail}</small>
             </button>
-          </div>
-          <p className="ai-footnote">
-            <Lock size={12} />
-            结构化提案 · 可逐项选择 · 可撤销
-          </p>
-        </>
-      )}
+          ))}
+        </div>
+      ) : null}
+      <div className="ai-footnote">
+        <span>
+          <Lock size={12} />
+          选区上下文 · 有界对话记忆 · 逐项确认 · 可撤销
+        </span>
+        <button type="button" disabled={!messages.length && !proposal} onClick={clearConversation}>
+          <Trash2 size={12} />
+          清空对话
+        </button>
+      </div>
     </div>
   );
 }
@@ -3241,18 +4132,31 @@ export function StudioEditor({
   const [leftOpen, setLeftOpen] = useState(true);
   const [rightOpen, setRightOpen] = useState(true);
   const [zoom, setZoom] = useState(78);
+  const [showPlayback, setShowPlayback] = useState(false);
+  const [showVisualAssets, setShowVisualAssets] = useState(false);
+  const [visualAssets, setVisualAssets] = useState<VisualAssetBrief[]>([]);
 
   useEffect(() => {
     const compactViewport = window.matchMedia("(max-width: 720px)");
-    const closeDockedPanels = () => {
+    const fitCompactCanvas = () => {
+      if (!compactViewport.matches) return;
+      const viewportWidth = window.visualViewport?.width ?? window.innerWidth;
+      const fitZoom = fitMobileStudioZoom(viewportWidth);
+      setZoom(fitZoom);
+    };
+    const enterCompactStudio = () => {
       if (!compactViewport.matches) return;
       setLeftOpen(false);
       setRightOpen(false);
-      setZoom((value) => Math.min(value, 35));
+      fitCompactCanvas();
     };
-    closeDockedPanels();
-    compactViewport.addEventListener("change", closeDockedPanels);
-    return () => compactViewport.removeEventListener("change", closeDockedPanels);
+    enterCompactStudio();
+    compactViewport.addEventListener("change", enterCompactStudio);
+    window.addEventListener("resize", fitCompactCanvas);
+    return () => {
+      compactViewport.removeEventListener("change", enterCompactStudio);
+      window.removeEventListener("resize", fitCompactCanvas);
+    };
   }, []);
 
   const toggleLeftPanel = () => {
@@ -3718,6 +4622,53 @@ export function StudioEditor({
     [activeSlide, commit, onNotify],
   );
 
+  const registerAiSourceImage = useCallback(
+    async (file: File): Promise<string> => {
+      if (!/^image\/(png|jpeg|gif)$/iu.test(file.type))
+        throw new Error("只支持 PNG、JPEG 或 GIF 图片。");
+      if (file.size > 8 * 1024 * 1024)
+        throw new Error("用于 PPT 的图片不能超过 8MB。");
+      const source = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () =>
+          typeof reader.result === "string"
+            ? resolve(reader.result)
+            : reject(new Error("图片读取结果无效。"));
+        reader.onerror = () => reject(new Error("图片读取失败。"));
+        reader.readAsDataURL(file);
+      });
+      const dimensions = await readImageDimensions(source);
+      const assetId = uid("asset-ai-source");
+      const asset: StudioAsset = {
+        id: assetId,
+        kind: "image",
+        name: file.name,
+        source,
+        mediaType: file.type,
+        width: dimensions?.width,
+        height: dimensions?.height,
+        tags: ["uploaded", "ai-source"],
+      };
+      const current = documentRef.current;
+      commit(
+        [
+          {
+            id: uid("op-ai-source-image"),
+            type: "update",
+            actor: "user",
+            label: "保存 AI 对话图片素材",
+            target: { kind: "document", id: current.id },
+            path: ["assets"],
+            value: asJson([...current.assets, asset]),
+          },
+        ],
+        "图片已加入项目素材",
+      );
+      return assetId;
+    },
+    [commit],
+  );
+
   const replaceImage = useCallback(
     (elementId: string, file: File) => {
       if (!/^image\/(png|jpeg|gif)$/i.test(file.type)) {
@@ -4151,7 +5102,39 @@ export function StudioEditor({
             "文稿在提案生成后已经变化。请重新生成提案，避免覆盖刚完成的修改。",
           tone: "warning",
         });
-        return;
+        return 0;
+      }
+      if (state.directOperationsByReviewId) {
+        const directOperations = coreOperationsForVisualPlacementReview(
+          state.directOperationsByReviewId,
+          state.selectedOperationIds,
+        );
+        if (!directOperations.length) {
+          onNotify({
+            title: "没有选中图片放置操作",
+            message: "请至少勾选一项图片位置后再应用。",
+            tone: "warning",
+          });
+          return 0;
+        }
+        try {
+          // Revalidate locks and object targets against the current document.
+          // `commit` performs the real transaction only after this succeeds.
+          applyStudioOperations(document, directOperations);
+        } catch (error) {
+          onNotify({
+            title: "图片放置提案不能应用",
+            message:
+              error instanceof Error
+                ? error.message
+                : "页面对象或锁定状态已经变化，请重新生成提案。",
+            tone: "warning",
+          });
+          return 0;
+        }
+        commit(directOperations, "附件图片放置提案已应用");
+        setProposal(null);
+        return directOperations.length;
       }
       const operations = state.value.operations.filter((operation) =>
         state.selectedOperationIds.has(operation.id),
@@ -4174,7 +5157,7 @@ export function StudioEditor({
           message: adapted.warnings[0] || "没有可自动应用的安全对象操作。",
           tone: "warning",
         });
-        return;
+        return 0;
       }
       commit(adapted.operations, "AI 提案已应用");
       setProposal(null);
@@ -4184,6 +5167,7 @@ export function StudioEditor({
           message: adapted.warnings[0],
           tone: "warning",
         });
+      return adapted.operations.length;
     },
     [document, commit, onNotify],
   );
@@ -4230,6 +5214,7 @@ export function StudioEditor({
 
   useEffect(() => {
     const keydown = (event: KeyboardEvent) => {
+      if (showPlayback) return;
       const editable =
         event.target instanceof HTMLInputElement ||
         event.target instanceof HTMLTextAreaElement ||
@@ -4340,6 +5325,7 @@ export function StudioEditor({
     activeSlide,
     writableElementIds,
     document.slides,
+    showPlayback,
   ]);
 
   if (!activeSlide) return null;
@@ -4382,10 +5368,22 @@ export function StudioEditor({
           </small>
         </div>
         <div className="studio-top-actions">
-          <button onClick={undo} disabled={!past.length} title="撤销 Ctrl+Z">
+          <button
+            className="studio-mobile-keep"
+            onClick={undo}
+            disabled={!past.length}
+            title="撤销 Ctrl+Z"
+            aria-label="撤销"
+          >
             <Undo2 size={17} />
           </button>
-          <button onClick={redo} disabled={!future.length} title="重做 Ctrl+Y">
+          <button
+            className="studio-mobile-keep"
+            onClick={redo}
+            disabled={!future.length}
+            title="重做 Ctrl+Y"
+            aria-label="重做"
+          >
             <Redo2 size={17} />
           </button>
           <span className="studio-divider" />
@@ -4406,6 +5404,15 @@ export function StudioEditor({
           <button onClick={onOpenTemplateDesigner}>
             <Palette size={16} />
             <span>模板设计</span>
+          </button>
+          <button
+            className="studio-playback-open"
+            onClick={() => setShowPlayback(true)}
+            title="从当前页开始网页放映"
+            aria-label="从当前页开始放映"
+          >
+            <Presentation size={16} />
+            <span>放映</span>
           </button>
           <button
             className="studio-save"
@@ -4567,13 +5574,15 @@ export function StudioEditor({
         <div className="studio-zoom">
           <button
             aria-label="缩小画布"
-            onClick={() => setZoom((value) => Math.max(35, value - 10))}
+            onClick={() =>
+              setZoom((value) => Math.max(STUDIO_MIN_ZOOM, value - 10))
+            }
           >
             <ZoomOut size={15} />
           </button>
           <input
             type="range"
-            min="35"
+            min={STUDIO_MIN_ZOOM}
             max="140"
             value={zoom}
             onChange={(event) => setZoom(Number(event.target.value))}
@@ -4713,6 +5722,7 @@ export function StudioEditor({
                 onInsertAsset={(assetId, source) =>
                   insertElement("image", source, assetId)
                 }
+                onOpenVisualAssets={() => setShowVisualAssets(true)}
               />
             ) : null}
           </div>
@@ -4800,13 +5810,14 @@ export function StudioEditor({
           ) : null}
           {rightTab === "ai" ? (
             <AiPanel
-              key={`${selection.kind}:${selection.id ?? "document"}`}
+              key={document.id}
               document={document}
               selection={selection}
               provider={provider}
               proposal={proposal}
               setProposal={setProposal}
               onApply={applyProposal}
+              onRegisterSourceImage={registerAiSourceImage}
               onNotify={onNotify}
               externalLoading={externalAiLoading}
             />
@@ -4820,6 +5831,108 @@ export function StudioEditor({
             />
           ) : null}
         </aside>
+      ) : null}
+      <nav className="studio-mobile-dock" aria-label="手机编辑主导航">
+        <button
+          type="button"
+          className={leftOpen && leftTab === "slides" ? "active" : ""}
+          aria-pressed={leftOpen && leftTab === "slides"}
+          onClick={() => {
+            const close = leftOpen && leftTab === "slides";
+            setLeftTab("slides");
+            setRightOpen(false);
+            setLeftOpen(!close);
+          }}
+        >
+          <FileText size={20} />
+          <span>页面</span>
+        </button>
+        <button
+          type="button"
+          className={leftOpen && leftTab === "insert" ? "active" : ""}
+          aria-pressed={leftOpen && leftTab === "insert"}
+          onClick={() => {
+            const close = leftOpen && leftTab === "insert";
+            setLeftTab("insert");
+            setRightOpen(false);
+            setLeftOpen(!close);
+          }}
+        >
+          <Plus size={20} />
+          <span>插入</span>
+        </button>
+        <button
+          type="button"
+          className={rightOpen && rightTab === "ai" ? "active" : ""}
+          aria-pressed={rightOpen && rightTab === "ai"}
+          onClick={() => {
+            const close = rightOpen && rightTab === "ai";
+            setRightTab("ai");
+            setLeftOpen(false);
+            setRightOpen(!close);
+          }}
+        >
+          <Sparkles size={20} />
+          <span>AI 助理</span>
+        </button>
+        <button
+          type="button"
+          className={rightOpen && rightTab === "design" ? "active" : ""}
+          aria-pressed={rightOpen && rightTab === "design"}
+          onClick={() => {
+            const close = rightOpen && rightTab === "design";
+            setRightTab("design");
+            setLeftOpen(false);
+            setRightOpen(!close);
+          }}
+        >
+          <Settings2 size={20} />
+          <span>属性</span>
+        </button>
+        <button
+          type="button"
+          className="studio-mobile-present"
+          onClick={() => {
+            setLeftOpen(false);
+            setRightOpen(false);
+            setShowPlayback(true);
+          }}
+        >
+          <Presentation size={20} />
+          <span>放映</span>
+        </button>
+      </nav>
+      {showPlayback ? (
+        <StudioPlaybackOverlay
+          document={document}
+          initialSlideId={activeSlide.id}
+          onNavigate={selectSlide}
+          onClose={() => setShowPlayback(false)}
+        />
+      ) : null}
+      {showVisualAssets ? (
+        <div className="visual-asset-modal" role="dialog" aria-modal="true">
+          <div className="visual-asset-modal-card">
+            <VisualAssetWorkbench
+              document={document}
+              assets={visualAssets}
+              activeSlideId={activeSlide.id}
+              mode="edit"
+              onAssetsChange={setVisualAssets}
+              onApply={(visualProposal: VisualAssetPlacementProposal) => {
+                const ready = visualProposal.placements.filter(
+                  (item) => item.status === "ready",
+                ).length;
+                commit(
+                  visualProposal.operations,
+                  `已应用 ${ready} 张图片的智能编排`,
+                );
+                setShowVisualAssets(false);
+              }}
+              onClose={() => setShowVisualAssets(false)}
+            />
+          </div>
+        </div>
       ) : null}
     </main>
   );

@@ -209,6 +209,8 @@ export function createGenerationUserPrompt(
     citationPolicy: input.citationPolicy ?? null,
     qaThreshold: input.qaThreshold ?? null,
     customInstructions: input.customInstructions ?? null,
+    sourceContext: input.sourceContext ?? null,
+    sourceNames: input.sourceNames ?? null,
     reasoning: input.reasoning ?? null,
   });
 }
@@ -232,11 +234,14 @@ async function fetchWithTimeout(
 
   try {
     // Never forward provider credentials through a redirect to an unvalidated host.
-    return await fetch(url, {
+    const response = await fetch(url, {
       ...init,
-      redirect: "error",
+      redirect: "manual",
       signal: controller.signal,
     });
+    if (response.status >= 300 && response.status < 400)
+      throw new RouteError("AI 服务不允许重定向，请使用最终 HTTPS API 地址。", 502);
+    return response;
   } catch (error) {
     if (timedOut)
       throw new RouteError(
@@ -470,6 +475,9 @@ async function generateWithChatCompletions(
       },
       body: JSON.stringify({
         model: settings.model ?? defaultModel,
+        ...(provider === "deepseek"
+          ? { thinking: { type: "disabled" as const } }
+          : {}),
         messages: [
           {
             role: "system",
@@ -555,6 +563,14 @@ export async function POST(request: Request) {
     try {
       await assertSafeOutboundUrl(baseUrl, {
         allowLoopback: provider === "codex-bridge",
+        trustedHostname:
+          provider === "deepseek" &&
+          baseUrl.hostname.toLowerCase() === "api.deepseek.com"
+            ? "api.deepseek.com"
+            : provider === "openai" &&
+                baseUrl.hostname.toLowerCase() === "api.openai.com"
+              ? "api.openai.com"
+              : undefined,
         signal: request.signal,
       });
     } catch (error) {
@@ -567,26 +583,36 @@ export async function POST(request: Request) {
       throw error;
     }
     const language = normalizeLanguage(input.language);
-    const result = await runRemoteGenerationPipeline(input, provider, () =>
-      provider === "openai"
-        ? generateWithOpenAI(
-            request,
-            input,
-            apiKey,
-            settings,
-            baseUrl,
-            language,
-          )
-        : generateWithChatCompletions(
-            request,
-            input,
-            apiKey,
-            settings,
-            baseUrl,
-            provider,
-            language,
-          ),
-    );
+    let result;
+    try {
+      result = await runRemoteGenerationPipeline(input, provider, () =>
+        provider === "openai"
+          ? generateWithOpenAI(
+              request,
+              input,
+              apiKey,
+              settings,
+              baseUrl,
+              language,
+            )
+          : generateWithChatCompletions(
+              request,
+              input,
+              apiKey,
+              settings,
+              baseUrl,
+              provider,
+              language,
+            ),
+      );
+    } catch (error) {
+      if (request.signal.aborted) throw error;
+      return localResponse(input, {
+        requestedProvider: provider,
+        fallbackReason:
+          "Remote AI did not return a valid deck, so generation completed with the deterministic local pipeline. Check the API key, model, quota, or network before retrying remote generation.",
+      });
+    }
 
     return Response.json(attachPipelineReport(result), {
       headers: { "x-deck-provider": provider },

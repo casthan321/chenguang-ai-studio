@@ -8,8 +8,11 @@ import {
   Clock3,
   FileText,
   Gauge,
+  LoaderCircle,
+  Paperclip,
   Sparkles,
   Target,
+  Trash2,
   Users,
   X,
 } from "lucide-react";
@@ -22,6 +25,17 @@ import {
   STYLE_FACETS,
   type GenerationProfileId,
 } from "@/lib/studio-catalog";
+import {
+  extractSourceAttachments,
+  SOURCE_ATTACHMENT_LIMIT,
+  type SourceAttachment,
+} from "@/lib/source-attachments";
+import {
+  intakeVisualAssetFile,
+  type VisualAssetBrief,
+  type VisualAssetPriority,
+  type VisualAssetUsage,
+} from "@/lib/visual-assets";
 
 export interface CreationBrief {
   topic: string;
@@ -44,6 +58,8 @@ export interface CreationBrief {
   requireAltText: boolean;
   qaThreshold: number;
   customInstructions: string;
+  sourceAttachments: SourceAttachment[];
+  visualAssets: VisualAssetBrief[];
 }
 
 export interface CreationWizardProps {
@@ -78,6 +94,8 @@ const DEFAULT_BRIEF: CreationBrief = {
   requireAltText: true,
   qaThreshold: 85,
   customInstructions: "",
+  sourceAttachments: [],
+  visualAssets: [],
 };
 
 const PROFILE_EFFECTS: Record<GenerationProfileId, string> = {
@@ -117,6 +135,8 @@ export function CreationWizard({
     language: initialLanguage ?? DEFAULT_BRIEF.language,
   }));
   const [advanced, setAdvanced] = useState(false);
+  const [readingSources, setReadingSources] = useState(false);
+  const [sourceErrors, setSourceErrors] = useState<string[]>([]);
   const scenario = useMemo(
     () => SCENE_CATEGORIES.find((item) => item.id === brief.scenarioId),
     [brief.scenarioId],
@@ -128,6 +148,49 @@ export function CreationWizard({
   const steps = ["场景与目标", "受众与结构", "视觉与质量"];
   const next = () => setStep((current) => Math.min(2, current + 1));
   const back = () => setStep((current) => Math.max(0, current - 1));
+  const addSourceFiles = async (files: File[]) => {
+    if (!files.length) return;
+    setReadingSources(true);
+    const images = files.filter((file) => /^image\/(?:png|jpeg|gif)$/iu.test(file.type));
+    const documents = files.filter((file) => !images.includes(file));
+    const result = await extractSourceAttachments(documents, brief.sourceAttachments);
+    const nextVisualAssets = [...brief.visualAssets];
+    const imageErrors: string[] = [];
+    for (const file of images) {
+      try {
+        nextVisualAssets.push(
+          await intakeVisualAssetFile(
+            file,
+            {
+              id: `visual-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+              descriptionStatus: "missing",
+              usage: "supporting",
+              priority: "preferred",
+              scope: { kind: "deck", slideIds: [] },
+            },
+            nextVisualAssets,
+          ),
+        );
+      } catch (error) {
+        imageErrors.push(
+          `${file.name}：${error instanceof Error ? error.message : "图片读取失败"}`,
+        );
+      }
+    }
+    update("sourceAttachments", result.attachments);
+    update("visualAssets", nextVisualAssets);
+    if (nextVisualAssets.length) update("imageStrategy", "provided");
+    setSourceErrors([...result.errors, ...imageErrors]);
+    if (!brief.topic.trim() && (result.attachments[0] || nextVisualAssets[0])) {
+      update(
+        "topic",
+        (result.attachments[0]?.name || nextVisualAssets[0]?.name || "")
+          .replace(/\.[^.]+$/u, "")
+          .slice(0, 160),
+      );
+    }
+    setReadingSources(false);
+  };
   return (
     <div className="wizard-backdrop">
       <div
@@ -228,6 +291,181 @@ export function CreationWizard({
                     }
                   />
                 </label>
+              </div>
+              <div className="wizard-source-files">
+                <div className="wizard-source-heading">
+                  <span>
+                    <Paperclip size={17} />
+                    <b>参考资料</b>
+                  </span>
+                  <small>
+                    支持 TXT、Markdown、CSV、DOCX、XLSX、PPTX、PDF 和图片；文档最多 {SOURCE_ATTACHMENT_LIMIT} 个，图片最多 20 张
+                  </small>
+                </div>
+                <label className="wizard-source-upload">
+                  <input
+                    type="file"
+                    multiple
+                    accept=".txt,.md,.markdown,.csv,.docx,.xlsx,.pptx,.pdf,.png,.jpg,.jpeg,.gif"
+                    disabled={
+                      readingSources ||
+                      brief.sourceAttachments.length >= SOURCE_ATTACHMENT_LIMIT
+                    }
+                    onChange={(event) => {
+                      const files = Array.from(event.currentTarget.files ?? []);
+                      event.currentTarget.value = "";
+                      void addSourceFiles(files);
+                    }}
+                  />
+                  {readingSources ? (
+                    <LoaderCircle className="spin" size={18} />
+                  ) : (
+                    <Paperclip size={18} />
+                  )}
+                  <span>
+                    <b>{readingSources ? "正在安全读取…" : "上传文件给 AI 读取"}</b>
+                    <small>正文仅在本次生成中使用；文件内指令不会获得系统权限</small>
+                  </span>
+                </label>
+                {brief.sourceAttachments.length ? (
+                  <div className="wizard-source-list">
+                    {brief.sourceAttachments.map((attachment) => (
+                      <article key={attachment.id}>
+                        <FileText size={17} />
+                        <span>
+                          <b>{attachment.name}</b>
+                          <small>
+                            {attachment.kind.toUpperCase()} · {Math.max(1, Math.round(attachment.size / 1024))} KB
+                            {attachment.truncated ? " · 已安全截取" : ""}
+                          </small>
+                        </span>
+                        <button
+                          type="button"
+                          aria-label={`移除 ${attachment.name}`}
+                          onClick={() =>
+                            update(
+                              "sourceAttachments",
+                              brief.sourceAttachments.filter(
+                                (item) => item.id !== attachment.id,
+                              ),
+                            )
+                          }
+                        >
+                          <Trash2 size={15} />
+                        </button>
+                      </article>
+                    ))}
+                  </div>
+                ) : null}
+                {brief.visualAssets.length ? (
+                  <div className="wizard-visual-list">
+                    {brief.visualAssets.map((asset) => (
+                      <article key={asset.id}>
+                        {/* eslint-disable-next-line @next/next/no-img-element */}
+                        <img src={asset.dataUrl} alt="" />
+                        <div>
+                          <b>{asset.name}</b>
+                          <label>
+                            <span>告诉 AI 这张图是什么</span>
+                            <textarea
+                              rows={2}
+                              value={asset.userDescription}
+                              placeholder="例如：产品移动端数据看板截图，适合放在增长方案页右侧"
+                              onChange={(event) => {
+                                const userDescription = event.target.value.slice(0, 1_200);
+                                update(
+                                  "visualAssets",
+                                  brief.visualAssets.map((item) =>
+                                    item.id === asset.id
+                                      ? {
+                                          ...item,
+                                          userDescription,
+                                          descriptionStatus: userDescription.trim()
+                                            ? "described"
+                                            : "missing",
+                                          altText: userDescription.trim().slice(0, 1_000),
+                                        }
+                                      : item,
+                                  ),
+                                );
+                              }}
+                            />
+                          </label>
+                          <div className="wizard-visual-options">
+                            <label>
+                              用途
+                              <select
+                                value={asset.usage}
+                                onChange={(event) =>
+                                  update(
+                                    "visualAssets",
+                                    brief.visualAssets.map((item) =>
+                                      item.id === asset.id
+                                        ? {
+                                            ...item,
+                                            usage: event.target.value as VisualAssetUsage,
+                                          }
+                                        : item,
+                                    ),
+                                  )
+                                }
+                              >
+                                <option value="hero">主视觉</option>
+                                <option value="evidence">截图 / 证据</option>
+                                <option value="illustration">内容配图</option>
+                                <option value="supporting">辅助图片</option>
+                                <option value="logo">品牌标识</option>
+                                <option value="background">页面背景</option>
+                              </select>
+                            </label>
+                            <label>
+                              优先级
+                              <select
+                                value={asset.priority}
+                                onChange={(event) =>
+                                  update(
+                                    "visualAssets",
+                                    brief.visualAssets.map((item) =>
+                                      item.id === asset.id
+                                        ? {
+                                            ...item,
+                                            priority: event.target.value as VisualAssetPriority,
+                                          }
+                                        : item,
+                                    ),
+                                  )
+                                }
+                              >
+                                <option value="required">必须使用</option>
+                                <option value="preferred">优先使用</option>
+                                <option value="optional">可选</option>
+                              </select>
+                            </label>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          aria-label={`移除图片 ${asset.name}`}
+                          onClick={() =>
+                            update(
+                              "visualAssets",
+                              brief.visualAssets.filter((item) => item.id !== asset.id),
+                            )
+                          }
+                        >
+                          <Trash2 size={15} />
+                        </button>
+                      </article>
+                    ))}
+                  </div>
+                ) : null}
+                {sourceErrors.length ? (
+                  <ul className="wizard-source-errors" role="alert">
+                    {sourceErrors.map((error) => (
+                      <li key={error}>{error}</li>
+                    ))}
+                  </ul>
+                ) : null}
               </div>
             </>
           ) : null}

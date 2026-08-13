@@ -121,7 +121,14 @@ async function fetchWithDeadline(
   const abort = () => controller.abort();
   request.signal.addEventListener("abort", abort, { once: true });
   try {
-    return await fetch(url, { ...init, redirect: "error", signal: controller.signal });
+    const response = await fetch(url, {
+      ...init,
+      redirect: "manual",
+      signal: controller.signal,
+    });
+    if (response.status >= 300 && response.status < 400)
+      throw new StudioRouteError("AI 服务不允许重定向，请使用最终 HTTPS API 地址。", 502);
+    return response;
   } catch (error) {
     if (timedOut) {
       throw new StudioRouteError(`AI 服务在 ${Math.ceil(timeoutMs / 1_000)} 秒内未响应。`, 504);
@@ -300,6 +307,9 @@ async function providerProposal(
       headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
       body: JSON.stringify({
         model: settings.model ?? defaultModel,
+        ...(provider === "deepseek"
+          ? { thinking: { type: "disabled" as const } }
+          : {}),
         messages: [
           { role: "system", content: prompt.system },
           { role: "user", content: `${prompt.task}\n${prompt.context}` },
@@ -314,9 +324,13 @@ async function providerProposal(
   return validateProposal(chatProposal(await readProviderJson(response)), input);
 }
 
-function response(proposal: StudioProposal, provider: StudioProvider): Response {
+function response(
+  proposal: StudioProposal,
+  provider: StudioProvider,
+  fallbackReason?: string,
+): Response {
   return Response.json(
-    { proposal, provider },
+    { proposal, provider, ...(fallbackReason ? { fallbackReason } : {}) },
     {
       headers: {
         "cache-control": "no-store",
@@ -362,6 +376,14 @@ export async function POST(request: Request) {
     try {
       await assertSafeOutboundUrl(baseUrl, {
         allowLoopback: input.provider === "codex-bridge",
+        trustedHostname:
+          input.provider === "deepseek" &&
+          baseUrl.hostname.toLowerCase() === "api.deepseek.com"
+            ? "api.deepseek.com"
+            : input.provider === "openai" &&
+                baseUrl.hostname.toLowerCase() === "api.openai.com"
+              ? "api.openai.com"
+              : undefined,
         signal: request.signal,
       });
     } catch (error) {
@@ -371,15 +393,30 @@ export async function POST(request: Request) {
       throw error;
     }
 
-    const proposal = await providerProposal(
-      request,
-      input,
-      input.provider,
-      apiKey,
-      settings,
-      baseUrl,
-    );
-    return response(proposal, input.provider);
+    try {
+      const proposal = await providerProposal(
+        request,
+        input,
+        input.provider,
+        apiKey,
+        settings,
+        baseUrl,
+      );
+      return response(proposal, input.provider);
+    } catch (error) {
+      if (request.signal.aborted) throw error;
+      const fallbackReason =
+        "远程 AI 未能返回有效提案，已自动使用本地确定性 AI；请检查密钥、模型、额度或网络。";
+      const local = createLocalStudioProposal({ ...input, provider: "local" });
+      return response(
+        {
+          ...local,
+          risks: [...new Set([...local.risks, fallbackReason])],
+        },
+        "local",
+        fallbackReason,
+      );
+    }
   } catch (error) {
     if (error instanceof StudioRouteError) {
       return Response.json({ error: error.message }, { status: error.status });

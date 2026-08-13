@@ -64,6 +64,17 @@ test("provider address policy blocks SSRF targets and preserves Codex Bridge loo
   await security.assertSafeOutboundUrl(new URL("https://model.example.net/v1"), {
     resolver: async () => ["93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"],
   });
+  await security.assertSafeOutboundUrl(new URL("https://api.deepseek.com/v1"), {
+    trustedHostname: "api.deepseek.com",
+    resolver: async () => ["10.0.0.9"],
+  });
+  await assert.rejects(
+    security.assertSafeOutboundUrl(new URL("https://deepseek.attacker.example/v1"), {
+      trustedHostname: "api.deepseek.com",
+      resolver: async () => ["10.0.0.9"],
+    }),
+    security.OutboundUrlError,
+  );
 });
 
 test("artifact registry validates requests, generated artifacts, and exports", {
@@ -102,9 +113,12 @@ test("artifact registry validates requests, generated artifacts, and exports", {
   }), ArtifactRegistryError);
 });
 
-test("AI route defaults DeepSeek to the UI model and disables redirects", async () => {
+test("AI route defaults DeepSeek to the UI model and rejects manual redirects", async () => {
   const route = await readFile(new URL("../app/api/generate/route.ts", import.meta.url), "utf8");
   assert.match(route, /\? "deepseek-v4-flash"/);
-  assert.match(route, /redirect:\s*"error"/);
+  assert.match(route, /thinking:\s*\{\s*type:\s*"disabled"/);
+  assert.match(route, /deterministic local pipeline/);
+  assert.match(route, /redirect:\s*"manual"/);
+  assert.match(route, /response\.status >= 300 && response\.status < 400/);
   assert.match(route, /assertSafeOutboundUrl/);
 });

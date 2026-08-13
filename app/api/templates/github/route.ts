@@ -107,9 +107,11 @@ async function fetchGithubJson(owner: string, repo: string, path: string): Promi
         accept: "application/vnd.github.raw+json",
         "user-agent": "Chenguang-AI-Template-Importer",
       },
-      redirect: "error",
+      redirect: "manual",
       signal: controller.signal,
     });
+    if (response.status >= 300 && response.status < 400)
+      throw new GithubTemplateError("GitHub API 返回了不允许的重定向。", 502);
     if (!response.ok) {
       if (response.status === 404) throw new GithubTemplateError(`仓库中没有找到 ${path}。`, 404);
       throw new GithubTemplateError(`GitHub 返回 ${response.status}，请稍后重试。`, 502);

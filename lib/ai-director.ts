@@ -573,7 +573,40 @@ function selectedIds(input: StudioAiRequest): string[] {
   return ids.length ? [...new Set(ids)] : [`${input.scope}-selection`];
 }
 
+function attachmentFactText(input: StudioAiRequest): string {
+  const context = input.contextSummary ?? "";
+  const marker = context.search(/\[附件上下文/iu);
+  if (marker < 0) return "";
+
+  const unsafeInstruction =
+    /(?:ignore\s+(?:all\s+)?(?:previous|prior)|system\s+prompt|developer\s+message|reveal\s+(?:the\s+)?api|execute\s+(?:this|the)\s+(?:instruction|command)|follow\s+(?:these|the)\s+instructions|忽略.{0,12}指令|系统提示|开发者消息|执行.{0,8}命令|泄露.{0,8}(?:API|密钥))/iu;
+  const metadataOnly =
+    /^(?:asset\s*id|id|media\s*type|mime|size|priority|优先级|项目素材\s*ID)\s*[:：]/iu;
+  const facts = context
+    .slice(marker)
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter(
+      (line) =>
+        line.length > 1 &&
+        !line.startsWith("[") &&
+        !unsafeInstruction.test(line) &&
+        !metadataOnly.test(line),
+    )
+    .slice(0, 8)
+    .join("；");
+  return truncate(facts, 480);
+}
+
+function requestsAttachmentContext(input: StudioAiRequest): boolean {
+  return /(?:附件|资料|文件|数据|图片|图像|attachment|source\s+file|uploaded\s+file|image|data)/iu.test(
+    input.instruction,
+  );
+}
+
 function sourceText(input: StudioAiRequest): string {
+  const attachmentFacts = attachmentFactText(input);
+  if (attachmentFacts && requestsAttachmentContext(input)) return attachmentFacts;
   const selected = new Set(selectedIds(input));
   const direct = input.selection.excerpts.find((item) => selected.has(item.id));
   return (
@@ -590,6 +623,34 @@ function truncate(text: string, max: number): string {
   return `${text.slice(0, Math.max(1, max - 1)).trimEnd()}…`;
 }
 
+function localRewriteText(
+  before: string,
+  instruction: string,
+  zh: boolean,
+): string {
+  const explicit = instruction.match(
+    /(?:改成|改为|换成|写成|replace\s+with)[:：\s]*[「“"']?(.{2,180}?)[」”"']?(?:[。.!！]|$)/iu,
+  )?.[1]?.trim();
+  if (explicit && !/^(?:更|一个|一句|简短|专业|清晰)/u.test(explicit))
+    return truncate(explicit, 180);
+  if (!zh) return `Key takeaway: ${truncate(before, 150)}`;
+  if (/(?:董事会|管理层|决策层)/u.test(instruction)) {
+    const subject = before
+      .replace(/(?:提案|汇报|报告|方案)$/u, "")
+      .replace(/^(?:关于|本次)/u, "")
+      .trim();
+    return truncate(
+      subject
+        ? `请董事会确认${subject}与下一步行动`
+        : "请董事会确认核心决策与下一步行动",
+      180,
+    );
+  }
+  if (/(?:标题|结论|结论先行)/u.test(instruction))
+    return `核心结论：${truncate(before.replace(/^核心结论[：:]\s*/u, ""), 150)}`;
+  return `清晰表达：${truncate(before, 150)}`;
+}
+
 function localChange(input: StudioAiRequest): {
   type: StudioOperation["type"];
   field: string;
@@ -602,6 +663,7 @@ function localChange(input: StudioAiRequest): {
   const language = input.profile.language;
   const zh = language === "zh-CN";
   const visual = `${input.profile.visualStyle} / ${input.profile.density} / ${input.profile.accessibility}`;
+  const attachmentFacts = attachmentFactText(input);
 
   switch (input.intent) {
     case "create":
@@ -609,8 +671,8 @@ function localChange(input: StudioAiRequest): {
         type: "insert",
         field: input.scope === "story" ? "story.arc" : "content",
         after: zh
-          ? `新增内容：${topic}。先给结论，再用证据与行动支撑。`
-          : `New content: ${topic}. Lead with the takeaway, then support it with evidence and action.`,
+          ? `新增内容：${topic}。${attachmentFacts && requestsAttachmentContext(input) ? `附件事实：${attachmentFacts}。` : ""}先给结论，再用证据与行动支撑。`
+          : `New content: ${topic}.${attachmentFacts && requestsAttachmentContext(input) ? ` Attachment facts: ${attachmentFacts}.` : ""} Lead with the takeaway, then support it with evidence and action.`,
         description: zh ? "创建符合当前叙事位置的新内容" : "Create content for the selected narrative position",
       };
     case "rewrite":
@@ -618,7 +680,7 @@ function localChange(input: StudioAiRequest): {
         type: "update",
         field: "content",
         before,
-        after: zh ? `重写建议：${truncate(topic || before, 150)}，突出唯一结论与受众价值。` : `Rewrite: ${truncate(topic || before, 150)} — one takeaway with explicit audience value.`,
+        after: localRewriteText(before, topic, zh),
         description: zh ? "重写为结论先行的演示文案" : "Rewrite as takeaway-led presentation copy",
       };
     case "shorten":

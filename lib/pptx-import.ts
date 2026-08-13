@@ -4,8 +4,11 @@ import { openValidatedPptxPackage } from "./pptx-package-validator";
 import type {
   HexColor,
   ImportedPptxElementType,
+  ImportedPptxExtractionEvidence,
   ImportedPptxLayoutRegion,
   ImportedPptxLayoutSummary,
+  ImportedPptxMasterSummary,
+  ImportedPptxPreviewPrimitive,
   ImportedTemplateResult,
   PptxImportWarning,
   Template,
@@ -434,6 +437,196 @@ function extractFrame(
   };
 }
 
+function extractFrameWithEvidence(
+  shape: XmlNode,
+  role: ImportedPptxLayoutRegion["role"],
+  pageSize: TemplatePageSize,
+  index: number,
+): {
+  frame: ImportedPptxLayoutRegion["frame"];
+  source: "observed" | "inferred";
+} {
+  const shapeProperties = asRecord(first(shape.spPr));
+  const transform =
+    asRecord(first(shapeProperties?.xfrm)) ?? asRecord(first(shape.xfrm));
+  const offset = asRecord(first(transform?.off));
+  const extent = asRecord(first(transform?.ext));
+  const values = [
+    Number(asString(offset?.["@_x"])),
+    Number(asString(offset?.["@_y"])),
+    Number(asString(extent?.["@_cx"])),
+    Number(asString(extent?.["@_cy"])),
+  ];
+  const observed =
+    values.every(Number.isFinite) && values[2] > 0 && values[3] > 0;
+  return {
+    frame: extractFrame(shape, role, pageSize, index),
+    source: observed ? "observed" : "inferred",
+  };
+}
+
+function schemeAwareColor(
+  value: unknown,
+  themeColors: Record<string, string>,
+): HexColor | undefined {
+  const record = asRecord(first(value));
+  if (!record) return undefined;
+  const direct = extractColor(record);
+  if (direct) return direct;
+  const scheme = asRecord(first(record.schemeClr));
+  const key = asString(scheme?.["@_val"]);
+  return key ? themeColors[key] : undefined;
+}
+
+function shapeText(shape: XmlNode): string | undefined {
+  const values: string[] = [];
+  const visit = (value: unknown): void => {
+    if (Array.isArray(value)) {
+      value.forEach(visit);
+      return;
+    }
+    if (!isRecord(value)) return;
+    for (const [key, child] of Object.entries(value)) {
+      if (key === "t") {
+        const candidates = Array.isArray(child) ? child : [child];
+        for (const candidate of candidates) {
+          const text = isRecord(candidate)
+            ? asString(candidate["#text"])
+            : asString(candidate);
+          if (text?.trim()) values.push(text.trim());
+        }
+      } else visit(child);
+    }
+  };
+  visit(shape);
+  const text = values.join(" ").replace(/\s+/g, " ").trim();
+  return text ? text.slice(0, 160) : undefined;
+}
+
+function structuralPreviewPrimitives(
+  commonSlideData: XmlNode | undefined,
+  source: ImportedPptxPreviewPrimitive["source"],
+  pageSize: TemplatePageSize,
+  themeColors: Record<string, string>,
+): ImportedPptxPreviewPrimitive[] {
+  const nodes: Array<{ node: XmlNode; kind: "shape" | "media" | "data" }> = [
+    ...allNodes(commonSlideData, "sp").map((node) => ({ node, kind: "shape" as const })),
+    ...allNodes(commonSlideData, "pic").map((node) => ({ node, kind: "media" as const })),
+    ...allNodes(commonSlideData, "graphicFrame").map((node) => ({ node, kind: "data" as const })),
+  ];
+  return nodes.slice(0, 120).map(({ node, kind }, index) => {
+    const nonVisual =
+      asRecord(first(node.nvSpPr)) ??
+      asRecord(first(node.nvGraphicFramePr)) ??
+      asRecord(first(node.nvPicPr));
+    const properties = asRecord(first(nonVisual?.cNvPr));
+    const application = asRecord(first(nonVisual?.nvPr));
+    const placeholder = asRecord(first(application?.ph));
+    const placeholderType = asString(placeholder?.["@_type"])?.trim();
+    const contract = placeholderContract(placeholderType || "custom");
+    const geometry = extractFrameWithEvidence(node, contract.role, pageSize, index);
+    const shapeProperties = asRecord(first(node.spPr));
+    const presetGeometry = asString(
+      asRecord(first(shapeProperties?.prstGeom))?.["@_prst"],
+    )?.trim();
+    const supportedPreset =
+      !presetGeometry ||
+      [
+        "rect",
+        "roundRect",
+        "ellipse",
+        "line",
+        "triangle",
+        "rtTriangle",
+        "hexagon",
+        "rightArrow",
+        "leftArrow",
+        "upArrow",
+        "downArrow",
+      ].includes(presetGeometry);
+    const fill = schemeAwareColor(shapeProperties?.solidFill, themeColors);
+    const line = asRecord(first(shapeProperties?.ln));
+    const stroke = schemeAwareColor(line?.solidFill, themeColors);
+    const text = shapeText(node);
+    return {
+      id: `${source}-primitive-${index + 1}`,
+      source,
+      kind: placeholder ? "placeholder" : text ? "text" : kind,
+      name:
+        asString(properties?.["@_name"])?.trim().slice(0, 160) ||
+        `${source === "master" ? "母版" : "版式"}对象 ${index + 1}`,
+      frame: geometry.frame,
+      fill,
+      stroke,
+      text,
+      placeholderType: placeholderType?.slice(0, 40),
+      presetGeometry: presetGeometry?.slice(0, 80),
+      structuralOnly:
+        geometry.source === "inferred" ||
+        kind === "media" ||
+        kind === "data" ||
+        !supportedPreset,
+      unsupportedReason: !supportedPreset
+        ? `不支持的 PowerPoint 预设几何：${presetGeometry}`
+        : undefined,
+    };
+  });
+}
+
+function relationshipEntryName(partName: string): string {
+  const separator = partName.lastIndexOf("/");
+  const directory = separator >= 0 ? partName.slice(0, separator) : "";
+  const fileName = separator >= 0 ? partName.slice(separator + 1) : partName;
+  return `${directory}/_rels/${fileName}.rels`.replace(/^\//, "");
+}
+
+function resolvePartTarget(partName: string, target: string): string | undefined {
+  if (!target || /^[a-z][a-z0-9+.-]*:/i.test(target) || target.startsWith("//"))
+    return undefined;
+  const base = partName.split("/").slice(0, -1);
+  for (const segment of target.replace(/\\/g, "/").split("/")) {
+    if (!segment || segment === ".") continue;
+    if (segment === "..") {
+      if (!base.length) return undefined;
+      base.pop();
+      continue;
+    }
+    base.push(segment);
+  }
+  const resolved = base.join("/");
+  return resolved.startsWith("ppt/") ? resolved : undefined;
+}
+
+async function relatedPart(
+  entries: JSZip.JSZipObject[],
+  partName: string,
+  relationshipType: string,
+): Promise<string | undefined> {
+  const relationshipEntry = entries.find(
+    (entry) => entry.name === relationshipEntryName(partName),
+  );
+  if (!relationshipEntry) return undefined;
+  const relationships = allNodes(await readXml(relationshipEntry), "Relationship");
+  const relation = relationships.find((candidate) =>
+    (asString(candidate["@_Type"]) || "").endsWith(`/${relationshipType}`),
+  );
+  return relation
+    ? resolvePartTarget(partName, relationTarget(relation))
+    : undefined;
+}
+
+function commonSlideBackground(
+  commonSlideData: XmlNode | undefined,
+  themeColors: Record<string, string>,
+): HexColor | undefined {
+  const background = asRecord(first(commonSlideData?.bg));
+  const properties = asRecord(first(background?.bgPr));
+  const direct = schemeAwareColor(properties?.solidFill, themeColors);
+  if (direct) return direct;
+  const reference = asRecord(first(background?.bgRef));
+  return schemeAwareColor(reference, themeColors);
+}
+
 function layoutCategory(type: string): string {
   if (["title", "tx"].includes(type)) return "cover";
   if (["titleOnly", "secHead"].includes(type)) return "section";
@@ -460,6 +653,8 @@ function extractLayoutSummary(
   entryName: string,
   pageSize: TemplatePageSize,
   ordinal: number,
+  themeColors: Record<string, string>,
+  masterId?: string,
 ): ImportedPptxLayoutSummary | undefined {
   const layout = asRecord(first(asRecord(layoutXml)?.sldLayout));
   if (!layout) return undefined;
@@ -489,32 +684,78 @@ function extractLayoutSummary(
     const placeholderType =
       asString(placeholder?.["@_type"])?.trim() || "custom";
     const contract = placeholderContract(placeholderType);
+    const geometry = extractFrameWithEvidence(
+      shape,
+      contract.role,
+      pageSize,
+      index,
+    );
     const shapeName = asString(drawingProperties?.["@_name"])?.trim();
     const regionName = shapeName || `${contract.role} ${index + 1}`;
     regions.push({
       id: `${layoutKey}-region-${index + 1}`,
       name: regionName.slice(0, 160),
       role: contract.role,
-      frame: extractFrame(shape, contract.role, pageSize, index),
+      frame: geometry.frame,
       accepts: [...contract.accepts],
       required: contract.required,
       placeholderType: placeholder ? placeholderType.slice(0, 40) : undefined,
+      geometrySource: geometry.source,
     });
   });
   return {
     id: `pptx-${layoutKey}`.slice(0, 160),
     name: name.slice(0, 160),
     category: layoutCategory(type),
+    sourceEntry: entryName,
+    masterId,
     regions,
+    previewPrimitives: structuralPreviewPrimitives(
+      commonSlideData,
+      "layout",
+      pageSize,
+      themeColors,
+    ),
     minElements: regions.filter((region) => region.required).length,
     maxElements: Math.max(regions.length, 1) * 4,
   };
 }
 
-async function extractLayoutSummaries(
+async function extractTemplateStructure(
   entries: JSZip.JSZipObject[],
   pageSize: TemplatePageSize,
-): Promise<ImportedPptxLayoutSummary[]> {
+  themeColors: Record<string, string>,
+): Promise<{
+  masters: ImportedPptxMasterSummary[];
+  layouts: ImportedPptxLayoutSummary[];
+}> {
+  const masterEntries = entries
+    .filter((entry) => /^ppt\/slideMasters\/slideMaster\d+\.xml$/i.test(entry.name))
+    .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+  const masterPathToId = new Map<string, string>();
+  const masters: ImportedPptxMasterSummary[] = [];
+  for (const [index, entry] of masterEntries.slice(0, 100).entries()) {
+    const xml = await readXml(entry);
+    const master = asRecord(first(asRecord(xml)?.sldMaster));
+    const commonSlideData = asRecord(first(master?.cSld));
+    const id = `pptx-master-${slug(entry.name.replace(/^.*\//, "").replace(/\.xml$/i, ""))}`;
+    masterPathToId.set(entry.name, id);
+    masters.push({
+      id,
+      name:
+        asString(commonSlideData?.["@_name"])?.trim().slice(0, 160) ||
+        `母版 ${index + 1}`,
+      sourceEntry: entry.name,
+      background: commonSlideBackground(commonSlideData, themeColors),
+      layoutIds: [],
+      previewPrimitives: structuralPreviewPrimitives(
+        commonSlideData,
+        "master",
+        pageSize,
+        themeColors,
+      ),
+    });
+  }
   const layoutEntries = entries
     .filter((entry) =>
       /^ppt\/slideLayouts\/slideLayout\d+\.xml$/i.test(entry.name),
@@ -522,15 +763,126 @@ async function extractLayoutSummaries(
     .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
   const summaries: ImportedPptxLayoutSummary[] = [];
   for (const [index, entry] of layoutEntries.slice(0, 200).entries()) {
+    const masterPath = await relatedPart(entries, entry.name, "slideMaster");
+    const masterId = masterPath ? masterPathToId.get(masterPath) : undefined;
     const summary = extractLayoutSummary(
       await readXml(entry),
       entry.name,
       pageSize,
       index,
+      themeColors,
+      masterId,
     );
-    if (summary) summaries.push(summary);
+    if (summary) {
+      summaries.push(summary);
+      if (masterId) {
+        const master = masters.find((candidate) => candidate.id === masterId);
+        master?.layoutIds.push(summary.id);
+      }
+    }
   }
-  return summaries;
+  return { masters, layouts: summaries };
+}
+
+function extractionEvidence(options: {
+  slideCount: number;
+  pageSize: TemplatePageSize;
+  themeName?: string;
+  colors: Record<string, string>;
+  headingFont?: string;
+  bodyFont?: string;
+  masters: ImportedPptxMasterSummary[];
+  layouts: ImportedPptxLayoutSummary[];
+  observedLayoutCount: number;
+}): ImportedPptxExtractionEvidence[] {
+  const placeholderCount = options.layouts.reduce(
+    (total, layout) => total + layout.regions.filter((region) => region.placeholderType).length,
+    0,
+  );
+  const inferredGeometryCount = options.layouts.reduce(
+    (total, layout) =>
+      total + layout.regions.filter((region) => region.geometrySource === "inferred").length,
+    0,
+  );
+  const unsupportedPrimitiveCount = [
+    ...options.masters.flatMap((master) => master.previewPrimitives),
+    ...options.layouts.flatMap((layout) => layout.previewPrimitives ?? []),
+  ].filter((primitive) => primitive.unsupportedReason).length;
+  const evidence: ImportedPptxExtractionEvidence[] = [
+    {
+      level: "observed",
+      category: "package",
+      summary: `从 PPTX 包中读取到 ${options.slideCount} 张幻灯片。`,
+    },
+    {
+      level: "observed",
+      category: "page",
+      summary: `页面尺寸为 ${options.pageSize.width.toFixed(2)} × ${options.pageSize.height.toFixed(2)} 英寸。`,
+    },
+    {
+      level: options.themeName ? "observed" : "inferred",
+      category: "theme",
+      summary: options.themeName
+        ? `读取到 Office 主题“${options.themeName}”及 ${Object.keys(options.colors).length} 个主题色。`
+        : "未读取到命名 Office 主题；模板色使用安全回退。",
+    },
+    {
+      level: options.headingFont && options.bodyFont ? "observed" : "inferred",
+      category: "font",
+      summary:
+        options.headingFont && options.bodyFont
+          ? `主题字体：标题 ${options.headingFont}，正文 ${options.bodyFont}。`
+          : "缺失的主题字体会回退到 Aptos 系列；不代表设备已安装源字体。",
+    },
+    {
+      level: "observed",
+      category: "master",
+      summary: `读取到 ${options.masters.length} 个母版与实际母版—版式关系。`,
+      detail: "缩略图来自 OOXML 中的母版背景、对象几何和直接颜色。",
+    },
+    {
+      level: "observed",
+      category: "layout",
+      summary: `读取到 ${options.observedLayoutCount} 个原生版式和 ${placeholderCount} 个可用结构占位区。`,
+    },
+    {
+      level: "inferred",
+      category: "placeholder",
+      summary: "标题、正文、媒体、数据和页脚等语义角色由 PowerPoint 占位符类型推断。",
+    },
+    {
+      level: "unsupported",
+      category: "visual",
+      summary: "复杂母版艺术、图片填充、SmartArt、视频和特殊效果只显示结构边界，不会伪装成像素级预览。",
+    },
+    {
+      level: "unsupported",
+      category: "behavior",
+      summary: "动画、切换、宏、ActiveX、OLE 与外部媒体不会执行或写入个人模板。",
+    },
+  ];
+  if (!options.observedLayoutCount) {
+    evidence.splice(evidence.length - 2, 0, {
+      level: "inferred",
+      category: "layout",
+      summary: "源文件未暴露可复用版式；已建立封面、内容、数据和结尾四类安全版式供试套用。",
+    });
+  }
+  if (inferredGeometryCount) {
+    evidence.splice(evidence.length - 2, 0, {
+      level: "inferred",
+      category: "layout",
+      summary: `${inferredGeometryCount} 个无显式几何的占位区使用语义安全框作为预览。`,
+    });
+  }
+  if (unsupportedPrimitiveCount) {
+    evidence.push({
+      level: "unsupported",
+      category: "visual",
+      summary: `${unsupportedPrimitiveCount} 个不支持的预设几何仅保留边界预览，不会降级复制为普通矩形。`,
+    });
+  }
+  return evidence;
 }
 
 function fallbackColors(colors: Record<string, string>) {
@@ -540,6 +892,169 @@ function fallbackColors(colors: Record<string, string>) {
   const text = colors.dk1 ?? colors.dk2 ?? "15182B";
   const secondary = colors.accent3 ?? colors.accent2 ?? primary;
   return { primary, accent, background, text, secondary };
+}
+
+function fallbackTemplateLayouts(
+  pageSize: TemplatePageSize,
+): ImportedPptxLayoutSummary[] {
+  const margin = Math.min(0.75, pageSize.width * 0.06);
+  const titleHeight = Math.min(1.05, pageSize.height * 0.16);
+  const contentTop = margin + titleHeight + Math.min(0.4, pageSize.height * 0.05);
+  const contentHeight = Math.max(0.8, pageSize.height - contentTop - margin);
+  const create = (
+    category: "cover" | "content" | "data" | "closing",
+    name: string,
+    regions: ImportedPptxLayoutRegion[],
+  ): ImportedPptxLayoutSummary => ({
+    id: `pptx-inferred-${category}`,
+    name,
+    category,
+    sourceEntry: "inferred:safe-fallback",
+    regions,
+    previewPrimitives: regions.map((region) => ({
+      id: `preview-${region.id}`,
+      source: "layout",
+      kind: "placeholder",
+      name: region.name,
+      frame: region.frame,
+      placeholderType: region.placeholderType || region.role,
+      structuralOnly: true,
+    })),
+    minElements: regions.filter((region) => region.required).length,
+    maxElements: Math.max(8, regions.length * 4),
+  });
+  const region = (
+    category: string,
+    role: ImportedPptxLayoutRegion["role"],
+    name: string,
+    frame: ImportedPptxLayoutRegion["frame"],
+    accepts: ImportedPptxElementType[],
+    required = false,
+  ): ImportedPptxLayoutRegion => ({
+    id: `pptx-inferred-${category}-${role}`,
+    name,
+    role,
+    frame,
+    accepts,
+    required,
+    placeholderType: role,
+    geometrySource: "inferred",
+  });
+  return [
+    create("cover", "推断 · 封面", [
+      region(
+        "cover",
+        "title",
+        "封面标题",
+        {
+          x: margin,
+          y: pageSize.height * 0.23,
+          width: pageSize.width - margin * 2,
+          height: pageSize.height * 0.24,
+        },
+        ["text"],
+        true,
+      ),
+      region(
+        "cover",
+        "body",
+        "封面副标题",
+        {
+          x: margin,
+          y: pageSize.height * 0.52,
+          width: pageSize.width * 0.68,
+          height: pageSize.height * 0.14,
+        },
+        ["text"],
+      ),
+    ]),
+    create("content", "推断 · 标题与内容", [
+      region(
+        "content",
+        "title",
+        "页面标题",
+        { x: margin, y: margin, width: pageSize.width - margin * 2, height: titleHeight },
+        ["text"],
+        true,
+      ),
+      region(
+        "content",
+        "body",
+        "正文",
+        { x: margin, y: contentTop, width: pageSize.width - margin * 2, height: contentHeight },
+        ["text", "shape", "image", "icon", "timeline", "quote"],
+      ),
+    ]),
+    create("data", "推断 · 数据证据", [
+      region(
+        "data",
+        "title",
+        "数据标题",
+        { x: margin, y: margin, width: pageSize.width - margin * 2, height: titleHeight },
+        ["text"],
+        true,
+      ),
+      region(
+        "data",
+        "body",
+        "数据说明",
+        { x: margin, y: contentTop, width: pageSize.width * 0.28, height: contentHeight },
+        ["text", "metric"],
+      ),
+      region(
+        "data",
+        "data",
+        "证据区域",
+        {
+          x: pageSize.width * 0.35,
+          y: contentTop,
+          width: pageSize.width - pageSize.width * 0.35 - margin,
+          height: contentHeight,
+        },
+        ["chart", "table", "metric"],
+      ),
+    ]),
+    create("closing", "推断 · 结尾", [
+      region(
+        "closing",
+        "title",
+        "结尾标题",
+        {
+          x: margin,
+          y: pageSize.height * 0.27,
+          width: pageSize.width - margin * 2,
+          height: pageSize.height * 0.2,
+        },
+        ["text"],
+        true,
+      ),
+      region(
+        "closing",
+        "body",
+        "行动说明",
+        {
+          x: margin,
+          y: pageSize.height * 0.52,
+          width: pageSize.width - margin * 2,
+          height: pageSize.height * 0.18,
+        },
+        ["text"],
+      ),
+    ]),
+  ];
+}
+
+function packageFingerprint(bytes: Uint8Array): string {
+  let firstHash = 0x811c9dc5;
+  let secondHash = 0x9e3779b9;
+  for (let index = 0; index < bytes.length; index += 1) {
+    const value = bytes[index];
+    firstHash ^= value;
+    firstHash = Math.imul(firstHash, 0x01000193) >>> 0;
+    secondHash ^= value + (index & 0xff);
+    secondHash = Math.imul(secondHash, 0x85ebca6b) >>> 0;
+  }
+  return `${firstHash.toString(36)}${secondHash.toString(36)}`.padStart(13, "0");
 }
 
 async function inflateBudgetCheck(entries: JSZip.JSZipObject[]): Promise<void> {
@@ -572,8 +1087,9 @@ export async function importPptxTemplate(
   validateInput(file);
   let zip: JSZip;
   let packageHyperlinks = 0;
+  const packageBytes = new Uint8Array(await file.arrayBuffer());
   try {
-    const opened = await openValidatedPptxPackage(await file.arrayBuffer(), {
+    const opened = await openValidatedPptxPackage(packageBytes, {
       maxInputBytes: MAX_FILE_BYTES,
       maxEntryBytes: 64 * 1024 * 1024,
       maxXmlBytes: MAX_ENTRY_BYTES,
@@ -616,7 +1132,6 @@ export async function importPptxTemplate(
     throw new Error("文件缺少 ppt/presentation.xml，不是有效的 PPTX。");
   const presentationXml = await readXml(presentationEntry);
   const pageSize = extractPageSize(presentationXml);
-  const inferredLayouts = await extractLayoutSummaries(entries, pageSize);
   const slideCount = entries.filter((entry) =>
     /^ppt\/slides\/slide\d+\.xml$/i.test(entry.name),
   ).length;
@@ -651,11 +1166,30 @@ export async function importPptxTemplate(
       message: "字体信息不完整，缺失字体已回退到 Aptos。",
     });
   }
+  const structure = await extractTemplateStructure(
+    entries,
+    pageSize,
+    extracted.colors,
+  );
+  const inferredLayouts = structure.layouts.length
+    ? structure.layouts
+    : fallbackTemplateLayouts(pageSize);
+  const evidence = extractionEvidence({
+    slideCount,
+    pageSize,
+    themeName: extracted.name,
+    colors: extracted.colors,
+    headingFont: extracted.headingFont,
+    bodyFont: extracted.bodyFont,
+    masters: structure.masters,
+    layouts: inferredLayouts,
+    observedLayoutCount: structure.layouts.length,
+  });
   const aspectRatio = pageSize.width / pageSize.height;
   if (Math.abs(aspectRatio - 16 / 9) > 0.035) {
     warnings.push({
       code: "NON_WIDESCREEN",
-      message: `原文件比例为 ${aspectRatio.toFixed(2)}:1；生成时将适配为 16:9。`,
+      message: `原文件比例为 ${aspectRatio.toFixed(2)}:1；已作为模板画布比例保留，应用前请核对目标播放设备。`,
     });
   }
   if (ignoredExternalLinks) {
@@ -664,7 +1198,7 @@ export async function importPptxTemplate(
       message: "原文件中的网页超链接未被复制到模板。",
     });
   }
-  if (inferredLayouts.length) {
+  if (structure.layouts.length) {
     warnings.push({
       code: "LAYOUTS_STRUCTURALLY_INFERRED",
       message: `已从 ${inferredLayouts.length} 套原始版式中安全推断占位区域与几何结构，可继续在 Studio 中编辑。`,
@@ -678,7 +1212,7 @@ export async function importPptxTemplate(
     warnings.push({
       code: "LAYOUTS_NOT_COPIED",
       message:
-        "未找到可识别的版式结构；媒体、动画、宏与外部关系不会执行或复制。",
+        "未找到可识别的原生版式结构；已建立四类安全推断版式，媒体、动画、宏与外部关系不会执行或复制。",
     });
   }
 
@@ -686,7 +1220,7 @@ export async function importPptxTemplate(
   const importedAt = new Date().toISOString();
   const name = baseName(file.name);
   const template: Template = {
-    id: `custom-${slug(name)}-${Date.now().toString(36)}`,
+    id: `custom-${slug(name)}-${packageFingerprint(packageBytes)}`,
     name,
     description: `从 ${file.name} 安全提取的自定义视觉主题`,
     category: "自定义",
@@ -728,8 +1262,10 @@ export async function importPptxTemplate(
     },
     studioDesignSystem: {
       source: "pptx-inferred",
-      inferenceVersion: "1.0",
+      inferenceVersion: "2.0",
       layouts: inferredLayouts,
+      importedMasters: structure.masters,
+      extractionEvidence: evidence,
     },
   };
 
@@ -744,7 +1280,9 @@ export async function importPptxTemplate(
       themeColors: extracted.colors,
       headingFont: extracted.headingFont,
       bodyFont: extracted.bodyFont,
+      masters: structure.masters,
       inferredLayouts,
+      extractionEvidence: evidence,
     },
     warnings: warnings.map((warning) => warning.message),
     warningDetails: warnings,

@@ -21,6 +21,8 @@ type OutlineInput = Pick<
   | "pageCount"
   | "language"
   | "theme"
+  | "sourceContext"
+  | "sourceNames"
 >;
 
 const zhContent = [
@@ -151,6 +153,34 @@ function uniquePoints(values: Array<string | undefined>, limit: number): string[
   return result;
 }
 
+function sourceEvidencePoints(input: OutlineInput): string[] {
+  if (!input.sourceContext) return [];
+  const names = new Set(input.sourceNames ?? []);
+  // Image metadata guides visual planning, but must never be promoted into a
+  // slide as documentary evidence. Remote prompts still receive that bounded
+  // manifest; the deterministic fallback keeps it out of body copy.
+  const evidenceContext = input.sourceContext.split(
+    /\n*\[用户图片素材文本清单[^\]]*\]\n?/u,
+  )[0];
+  const raw = evidenceContext
+    .split(/\n+/u)
+    .map((line) => line.replace(/^\[[^\]]+\]\s*/u, "").trim())
+    .filter(
+      (line) =>
+        line.length >= 6 &&
+        !line.startsWith("[") &&
+        !names.has(line) &&
+        !/^(附件|类型|用户说明|指定用途|优先级|素材ID)[=:：]/u.test(line),
+    )
+    .map((line) => clip(line.replace(/\t+/gu, " · "), 220));
+  const informative = raw.filter((line) =>
+    /[\d%％¥￥$€]|结论|目标|增长|下降|问题|风险|计划|建议|预算|成本|收入|客户|用户|市场|result|goal|risk|plan|budget|cost|revenue|customer|market/iu.test(
+      line,
+    ),
+  );
+  return [...new Set([...informative, ...raw])].slice(0, 12);
+}
+
 function contentPointLimit(input: OutlineInput): number {
   const densityLimit =
     input.density === "airy" ? 2 : input.density === "dense" ? 4 : 3;
@@ -230,8 +260,9 @@ function buildMiddleSlide(
       : index === middleCount - 1
         ? input.desiredOutcome
         : undefined;
+  const sourcePoint = sourceEvidencePoints(input)[index];
   const points = uniquePoints(
-    [storyStep?.purpose, briefPoint, ...item.points, context],
+    [storyStep?.purpose, sourcePoint, briefPoint, ...item.points, context],
     contentPointLimit(input),
   );
   const noteParts = isEnglish

@@ -168,3 +168,15 @@ export function createArtifactRegistry(
   for (const generator of generators) registry.register(generator);
   return registry;
 }
+
+/**
+ * Registry with the product's production-ready second artifact enabled.
+ * Presentation registration remains owned by the presentation adapter so this
+ * factory never advertises a generator that cannot export its native format.
+ */
+export async function createBuiltInArtifactRegistry(): Promise<ArtifactRegistry> {
+  const { workbookArtifactGenerator } = await import("@/lib/workbook-artifact");
+  const registry = new ArtifactRegistry();
+  registry.register(workbookArtifactGenerator);
+  return registry;
+}

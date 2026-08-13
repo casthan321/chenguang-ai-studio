@@ -27,6 +27,12 @@ export interface OutboundUrlOptions {
   resolver?: HostnameResolver;
   signal?: AbortSignal;
   dnsTimeoutMs?: number;
+  /**
+   * Official provider hosts are fixed by application code. Hosted runtimes may
+   * expose a resolver view that is different from the fetch network; callers
+   * may skip the redundant DNS lookup only after an exact hostname match.
+   */
+  trustedHostname?: string;
 }
 
 const BLOCKED_HOST_SUFFIXES = [
@@ -308,6 +314,12 @@ export async function assertSafeOutboundUrl(
 ): Promise<void> {
   const hostname = canonicalHostname(url.hostname);
   if (options.allowLoopback === true && isAllowedLoopback(hostname)) return;
+  if (
+    options.trustedHostname &&
+    hostname === canonicalHostname(options.trustedHostname) &&
+    url.protocol === "https:"
+  )
+    return;
   if (isIP(hostname) > 0) {
     if (isBlockedIpAddress(hostname)) {
       throw new OutboundUrlError(

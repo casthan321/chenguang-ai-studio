@@ -31,6 +31,10 @@ import {
   type StudioGuide,
   type StudioResizeHandle,
 } from "@/lib/studio-interactions";
+import {
+  normalizeStudioElementEntrance,
+  studioMotionOffset,
+} from "@/lib/studio-motion";
 
 type DragState = {
   elementIds: string[];
@@ -643,6 +647,140 @@ export function StudioCanvasThumbnail({
               top: `${(element.frame.y / studioDocument.canvas.height) * 100}%`,
               width: `${(element.frame.width / studioDocument.canvas.width) * 100}%`,
               height: `${(element.frame.height / studioDocument.canvas.height) * 100}%`,
+            }}
+          >
+            <ElementContent
+              element={element}
+              pixelsPerInch={pixelsPerInch}
+              imageSource={
+                element.type === "image"
+                  ? element.source ||
+                    studioDocument.assets.find(
+                      (asset) => asset.id === element.assetId,
+                    )?.source
+                  : undefined
+              }
+            />
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+/** Responsive, non-editing slide renderer used by the slideshow player. It
+ * shares the exact scene/token/image renderer with the editor canvas. */
+export function StudioSlidePreview({
+  document: studioDocument,
+  slide,
+  motionRunKey,
+}: {
+  document: StudioDocument;
+  slide: StudioSlide;
+  motionRunKey: string | number;
+}) {
+  const previewRef = useRef<HTMLDivElement>(null);
+  const [previewWidth, setPreviewWidth] = useState(960);
+  const [enteredMotionKey, setEnteredMotionKey] = useState<
+    string | number | null
+  >(null);
+  const [reducedMotion, setReducedMotion] = useState(false);
+  const scene = useMemo(
+    () => resolveStudioSlideScene(studioDocument, slide),
+    [slide, studioDocument],
+  );
+
+  useEffect(() => {
+    const preview = previewRef.current;
+    if (!preview || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(([entry]) => {
+      if (entry?.contentRect.width > 0) setPreviewWidth(entry.contentRect.width);
+    });
+    observer.observe(preview);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    const media = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+    const update = () => setReducedMotion(Boolean(media?.matches));
+    update();
+    media?.addEventListener?.("change", update);
+    return () => media?.removeEventListener?.("change", update);
+  }, []);
+
+  useEffect(() => {
+    if (reducedMotion) return;
+    let secondFrame = 0;
+    const firstFrame = window.requestAnimationFrame(() => {
+      secondFrame = window.requestAnimationFrame(() =>
+        setEnteredMotionKey(motionRunKey),
+      );
+    });
+    return () => {
+      window.cancelAnimationFrame(firstFrame);
+      if (secondFrame) window.cancelAnimationFrame(secondFrame);
+    };
+  }, [motionRunKey, reducedMotion]);
+
+  const entered = reducedMotion || enteredMotionKey === motionRunKey;
+
+  const pixelsPerInch = previewWidth / studioDocument.canvas.width;
+  const background =
+    scene.background?.type === "solid"
+      ? color(
+          scene.background.color,
+          color(studioDocument.theme.colors.background, "#fff"),
+        )
+      : color(studioDocument.theme.colors.background, "#fff");
+  return (
+    <div
+      ref={previewRef}
+      className="studio-playback-slide-preview"
+      style={{
+        position: "relative",
+        width: "100%",
+        aspectRatio: `${studioDocument.canvas.width}/${studioDocument.canvas.height}`,
+        overflow: "hidden",
+        background,
+      }}
+      role="img"
+      aria-label={`放映页面：${slide.name}`}
+    >
+      {scene.elements.map((sceneElement) => {
+        if (!sceneElement.effectiveVisible) return null;
+        const element = resolveStudioElementTokens(
+          sceneElement.element,
+          studioDocument.theme,
+        );
+        const entrance = normalizeStudioElementEntrance(element.entrance);
+        const entranceEnabled =
+          sceneElement.source === "slide" &&
+          entrance.type !== "none" &&
+          !reducedMotion;
+        const offset = studioMotionOffset(entrance.direction);
+        const initialTransform =
+          entrance.type === "float-in"
+            ? `translate(${offset.x}px, ${offset.y}px) rotate(${element.rotation}deg)`
+            : `rotate(${element.rotation}deg)`;
+        const transition = entranceEnabled
+          ? entrance.type === "appear"
+            ? `opacity 1ms step-end ${entrance.delayMs}ms`
+            : `opacity ${entrance.durationMs}ms ease ${entrance.delayMs}ms, transform ${entrance.durationMs}ms cubic-bezier(.22,.78,.26,1) ${entrance.delayMs}ms`
+          : undefined;
+        return (
+          <div
+            key={`${motionRunKey}:${sceneElement.source}:${element.id}`}
+            className={`studio-playback-element studio-motion-${entrance.type}`}
+            style={{
+              ...elementBoxStyle(element, element.frame, pixelsPerInch),
+              transition,
+              opacity:
+                entranceEnabled && !entered ? 0 : Math.max(0, element.opacity),
+              transform:
+                entranceEnabled && !entered
+                  ? initialTransform
+                  : `rotate(${element.rotation}deg)`,
+              pointerEvents: "none",
             }}
           >
             <ElementContent

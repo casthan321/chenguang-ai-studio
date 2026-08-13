@@ -40,6 +40,7 @@ yarn-error.log*
 /work/
 
 # local test artifacts
+/.codex-tmp/
 /.tmp-*
 /tmp/
 /tsconfig.tsbuildinfo

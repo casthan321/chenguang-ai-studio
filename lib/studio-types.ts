@@ -98,6 +98,30 @@ export interface StudioTokenBindings {
   iconColor?: string;
 }
 
+/** Motion is intentionally a Web-preview contract until a native PPTX
+ * adapter can prove that it preserves the corresponding OOXML timeline. */
+export type StudioMotionDirection = "left" | "right" | "up" | "down";
+
+export interface StudioElementEntrance {
+  type: "none" | "appear" | "fade" | "float-in";
+  durationMs: number;
+  delayMs: number;
+  direction?: StudioMotionDirection;
+}
+
+export interface StudioSlideTransition {
+  type: "none" | "fade" | "push" | "wipe";
+  durationMs: number;
+  direction?: StudioMotionDirection;
+}
+
+export interface StudioPlaybackSettings {
+  autoAdvance: boolean;
+  autoAdvanceSeconds: number;
+  loop: boolean;
+  showSpeakerNotes: boolean;
+}
+
 export interface StudioElementBase {
   id: StudioId;
   name: string;
@@ -131,6 +155,8 @@ export interface StudioElementBase {
   hyperlink?: StudioHyperlink;
   tokenBindings?: StudioTokenBindings;
   style?: StudioElementStyle;
+  /** Editable Studio entrance used by the Web player. PPTX export is static. */
+  entrance?: StudioElementEntrance;
   metadata?: Record<string, JsonValue>;
 }
 
@@ -282,6 +308,8 @@ export interface StudioSlide {
   background?: StudioFill;
   hidden: boolean;
   notes: string;
+  /** Editable Studio transition used by the Web player. PPTX export is static. */
+  transition?: StudioSlideTransition;
   sections: StudioSection[];
   /**
    * Normalized flat projection of every block element, ordered by z-index.
@@ -450,6 +478,7 @@ export interface StudioDocument {
   assets: StudioAsset[];
   brand: StudioBrandAssets;
   generation: StudioGenerationSettings;
+  playback: StudioPlaybackSettings;
   legacy?: {
     deck: DeckSpec;
     template?: Template;
@@ -564,7 +593,8 @@ export interface StudioQaIssue {
     | "CHART_EXPORT_LIMITATION"
     | "TABLE_EXPORT_LIMITATION"
     | "INVALID_HYPERLINK"
-    | "HYPERLINK_EXPORT_LIMITATION";
+    | "HYPERLINK_EXPORT_LIMITATION"
+    | "MOTION_EXPORT_LIMITATION";
   severity: StudioQaSeverity;
   message: string;
   slideId: StudioId;

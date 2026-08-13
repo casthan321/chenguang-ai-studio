@@ -35,6 +35,7 @@ import {
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import type { GenerationPipelineReport } from "@/lib/generation-pipeline";
+import { buildGenerationSourcePayload } from "@/lib/generation-source-context";
 import type { PptxDocumentFidelityReport } from "@/lib/pptx-document-import";
 import {
   createProjectStore,
@@ -72,8 +73,10 @@ import type { StudioDocument, StudioQaReport } from "@/lib/studio-types";
 import type {
   DeckSpec,
   ImportedPptxMetadata,
+  ImportedTemplateResult,
   Template,
 } from "@/lib/types";
+import { planVisualAssetPlacements } from "@/lib/visual-assets";
 import {
   CLEAN_SAVE_STATE,
   createRestoredWorkingCopy,
@@ -92,11 +95,17 @@ import {
   type StudioToast,
 } from "./StudioEditor";
 import { TemplateDesigner } from "./TemplateDesigner";
+import {
+  TemplateImportWorkbench,
+  TemplateStructuralPreview,
+} from "./TemplateImportWorkbench";
+import { WorkbookStudio } from "./WorkbookStudio";
 
 type View =
   | "home"
   | "templates"
   | "library"
+  | "workbook"
   | "settings"
   | "editor"
   | "template-designer";
@@ -108,11 +117,13 @@ type ProjectStorageState = {
 };
 
 type PreparedPptxImport = {
+  kind: "document" | "template";
   template: Template;
   document?: StudioDocument;
   metadata: ImportedPptxMetadata;
   warnings: string[];
   fidelity?: PptxDocumentFidelityReport;
+  templateResult?: ImportedTemplateResult;
 };
 
 type ProviderSettings = StudioProviderSettings & {
@@ -228,6 +239,30 @@ function TemplateArtwork({
   template: Template;
   large?: boolean;
 }) {
+  const importedLayout = template.studioDesignSystem?.layouts?.[0];
+  const importedMaster = importedLayout?.masterId
+    ? template.studioDesignSystem?.importedMasters?.find(
+        (master) => master.id === importedLayout.masterId,
+      )
+    : template.studioDesignSystem?.importedMasters?.[0];
+  if (template.pageSize && (importedLayout || importedMaster)) {
+    return (
+      <div
+        className={`template-art template-art-structural ${large ? "template-art-large" : ""}`}
+        aria-label={`${template.name} 已提取结构预览`}
+      >
+        <TemplateStructuralPreview
+          pageSize={template.pageSize}
+          master={importedMaster}
+          layout={importedLayout}
+          label={`${template.name} 的实际母版与版式结构`}
+        />
+        <span className="template-art-structure-label">
+          {importedLayout?.name || importedMaster?.name || "已提取结构"}
+        </span>
+      </div>
+    );
+  }
   return (
     <div
       className={`template-art ${large ? "template-art-large" : ""}`}
@@ -301,6 +336,15 @@ function Header({
         >
           我的演示
         </button>
+        <button
+          className={view === "workbook" ? "active" : ""}
+          onClick={() => {
+            onView("workbook");
+            setMobileOpen(false);
+          }}
+        >
+          Excel 工作簿
+        </button>
       </nav>
       <div className="header-actions">
         <button
@@ -337,6 +381,7 @@ function HomeView({
   onCreate,
   onTemplates,
   onImport,
+  onWorkbook,
   importedName,
 }: {
   topic: string;
@@ -346,6 +391,7 @@ function HomeView({
   onCreate: () => void;
   onTemplates: () => void;
   onImport: () => void;
+  onWorkbook: () => void;
   importedName?: string;
 }) {
   return (
@@ -380,6 +426,10 @@ function HomeView({
               <button onClick={onImport}>
                 <Upload size={15} />
                 导入 PPTX
+              </button>
+              <button onClick={onWorkbook}>
+                <Grid3X3 size={15} />
+                Excel 工作簿
               </button>
             </div>
             <textarea
@@ -929,6 +979,55 @@ function SettingsView({
   const [tab, setTab] = useState<
     "ai" | "generation" | "privacy" | "export" | "experimental"
   >("ai");
+  const [testingProvider, setTestingProvider] = useState(false);
+  const [providerTest, setProviderTest] = useState<{
+    tone: "success" | "error" | "warning";
+    message: string;
+  } | null>(null);
+  const testProviderConnection = async () => {
+    setTestingProvider(true);
+    setProviderTest(null);
+    try {
+      const response = await fetch("/api/providers/test", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...(settings.apiKey ? { "x-ai-api-key": settings.apiKey } : {}),
+        },
+        body: JSON.stringify({
+          provider: settings.provider,
+          ...(settings.baseUrl ? { baseUrl: settings.baseUrl } : {}),
+          ...(settings.model ? { model: settings.model } : {}),
+        }),
+      });
+      const payload = (await response.json()) as {
+        ok?: boolean;
+        models?: string[];
+        modelAvailable?: boolean;
+        latencyMs?: number;
+        error?: string;
+      };
+      if (!response.ok || !payload.ok)
+        throw new Error(payload.error || "连接测试失败。");
+      const selected = settings.model.trim();
+      const unavailable = selected && payload.modelAvailable === false;
+      setProviderTest({
+        tone: unavailable ? "warning" : "success",
+        message: unavailable
+          ? `服务连接成功，但模型「${selected}」不在当前账户返回的模型列表中。`
+          : `连接成功${payload.latencyMs ? ` · ${payload.latencyMs} ms` : ""}${
+              payload.models?.length ? ` · 可用模型 ${payload.models.length} 个` : ""
+            }。`,
+      });
+    } catch (error) {
+      setProviderTest({
+        tone: "error",
+        message: error instanceof Error ? error.message : "连接测试失败，请稍后重试。",
+      });
+    } finally {
+      setTestingProvider(false);
+    }
+  };
   const providers: Array<{
     id: ProviderSettings["provider"];
     name: string;
@@ -1070,11 +1169,31 @@ function SettingsView({
                   <label>
                     模型
                     <input
+                      list={
+                        settings.provider === "deepseek"
+                          ? "deepseek-model-options"
+                          : undefined
+                      }
                       value={settings.model}
                       onChange={(event) =>
                         onChange({ ...settings, model: event.target.value })
                       }
                     />
+                    {settings.provider === "deepseek" ? (
+                      <>
+                        <datalist id="deepseek-model-options">
+                          <option value="deepseek-v4-flash">
+                            V4 Flash · 默认 / 省额度
+                          </option>
+                          <option value="deepseek-v4-pro">
+                            V4 Pro · 质量优先
+                          </option>
+                        </datalist>
+                        <small>
+                          默认使用 V4 Flash；也可选择 V4 Pro 或输入服务端支持的自定义模型 ID。
+                        </small>
+                      </>
+                    ) : null}
                   </label>
                   <label>
                     超时（毫秒）
@@ -1134,6 +1253,33 @@ function SettingsView({
                         </select>
                       </label>
                     </>
+                  ) : null}
+                  <div className="provider-test-row">
+                    <Button
+                      onClick={() => void testProviderConnection()}
+                      disabled={testingProvider}
+                    >
+                      {testingProvider ? (
+                        <LoaderCircle className="spin" size={16} />
+                      ) : (
+                        <Zap size={16} />
+                      )}
+                      {testingProvider ? "正在测试…" : "测试连接与模型"}
+                    </Button>
+                    <small>读取模型列表，不发起内容生成，不消耗生成 token。</small>
+                  </div>
+                  {providerTest ? (
+                    <div
+                      className={`provider-test-result ${providerTest.tone}`}
+                      role="status"
+                    >
+                      {providerTest.tone === "success" ? (
+                        <Check size={16} />
+                      ) : (
+                        <CircleHelp size={16} />
+                      )}
+                      <span>{providerTest.message}</span>
+                    </div>
                   ) : null}
                 </div>
               ) : (
@@ -1291,15 +1437,25 @@ function SettingsView({
                   </div>
                   <em>已启用</em>
                 </article>
-                <article>
+                <article className="ready">
                   <span>
                     <Grid3X3 />
                   </span>
                   <div>
                     <b>Workbook / Excel</b>
-                    <small>注册接口已预留；生成器尚未接入</small>
+                    <small>预算、项目计划与数据分析已接入；可编辑单元格、公式、图表并导出 XLSX</small>
                   </div>
-                  <em>未启用</em>
+                  <em>已启用</em>
+                </article>
+                <article>
+                  <span>
+                    <FilePlus2 />
+                  </span>
+                  <div>
+                    <b>Document / Report</b>
+                    <small>共用 Artifact 注册、校验与导出契约；后续可独立接入文档生成器</small>
+                  </div>
+                  <em>架构就绪</em>
                 </article>
               </div>
             </>
@@ -1319,6 +1475,7 @@ function ImportDialog({
 }) {
   const inputRef = useRef<HTMLInputElement>(null);
   const requestEpochRef = useRef(0);
+  const [mode, setMode] = useState<"document" | "template">("document");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [prepared, setPrepared] = useState<PreparedPptxImport | null>(null);
@@ -1333,29 +1490,52 @@ function ImportDialog({
     setError("");
     setPrepared(null);
     try {
-      const { importPptxDocument } = await import(
-        "@/lib/pptx-document-import"
-      );
-      const result = await importPptxDocument(file);
-      if (epoch !== requestEpochRef.current) return;
-      setPrepared({
-        template: normalizeImportedTemplate(result.template, 0),
-        document: result.document,
-        metadata: result.templateResult.metadata,
-        warnings: [
-          ...new Set([
-            ...result.templateResult.warnings,
-            ...result.fidelity.warnings.map((warning) => warning.message),
-          ]),
-        ],
-        fidelity: result.fidelity,
-      });
+      if (mode === "document") {
+        const { importPptxDocument } = await import(
+          "@/lib/pptx-document-import"
+        );
+        const result = await importPptxDocument(file);
+        if (epoch !== requestEpochRef.current) return;
+        setPrepared({
+          kind: "document",
+          template: normalizeImportedTemplate(result.template, 0),
+          document: result.document,
+          metadata: result.templateResult.metadata,
+          warnings: [
+            ...new Set([
+              ...result.templateResult.warnings,
+              ...result.fidelity.warnings.map((warning) => warning.message),
+            ]),
+          ],
+          fidelity: result.fidelity,
+          templateResult: result.templateResult,
+        });
+      } else {
+        const { importPptxTemplate } = await import("@/lib/pptx-import");
+        const result = await importPptxTemplate(file);
+        if (epoch !== requestEpochRef.current) return;
+        setPrepared({
+          kind: "template",
+          template: normalizeImportedTemplate(result.template, 0),
+          metadata: result.metadata,
+          warnings: result.warnings,
+          templateResult: result,
+        });
+      }
     } catch (error) {
       if (epoch !== requestEpochRef.current) return;
       setError(error instanceof Error ? error.message : "PPTX 读取失败");
     } finally {
       if (epoch === requestEpochRef.current) setBusy(false);
     }
+  };
+  const switchMode = (next: "document" | "template") => {
+    requestEpochRef.current += 1;
+    setMode(next);
+    setBusy(false);
+    setError("");
+    setPrepared(null);
+    if (inputRef.current) inputRef.current.value = "";
   };
   const metadata = prepared?.metadata;
   const fidelity = prepared?.fidelity;
@@ -1368,7 +1548,7 @@ function ImportDialog({
       }
     >
       <div
-        className="modal"
+        className={`modal ${mode === "template" ? "modal-template-workbench" : ""}`}
         role="dialog"
         aria-modal="true"
         aria-labelledby="import-title"
@@ -1379,10 +1559,32 @@ function ImportDialog({
         <div className="modal-icon">
           <Upload size={24} />
         </div>
-        <h2 id="import-title">从普通 PPTX 提取设计系统</h2>
+        <h2 id="import-title">导入 PPTX</h2>
         <p>
-          在浏览器中读取比例、主题色、字体和版式信号，生成可以继续详细调整的个人模板。正文和备注不会自动发布。
+          “导入整稿编辑”保留页面内容进入编辑器；“提取为模板”只读取可复用设计结构，并在保存前完成四类代表页试套用。
         </p>
+        <div className="pptx-import-mode" role="tablist" aria-label="PPTX 导入方式">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === "document"}
+            className={mode === "document" ? "active" : ""}
+            onClick={() => switchMode("document")}
+          >
+            <FileText size={18} />
+            <span><b>导入整稿编辑</b><small>页面、备注与可支持对象进入项目</small></span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === "template"}
+            className={mode === "template" ? "active" : ""}
+            onClick={() => switchMode("template")}
+          >
+            <LayoutGrid size={18} />
+            <span><b>提取为模板</b><small>母版、版式、占位区与主题令牌</small></span>
+          </button>
+        </div>
         {!prepared ? (
           <button
             className="dropzone"
@@ -1394,7 +1596,15 @@ function ImportDialog({
             ) : (
               <FilePlus2 size={26} />
             )}
-            <b>{busy ? "正在安全分析…" : "选择 .pptx 文件"}</b>
+            <b>
+              {busy
+                ? mode === "document"
+                  ? "正在导入整稿并建立可编辑对象…"
+                  : "正在提取母版、版式与主题…"
+                : mode === "document"
+                  ? "选择要导入编辑的 .pptx"
+                  : "选择要提取为模板的 .pptx"}
+            </b>
             <span>拒绝 PPTM、宏、OLE、ActiveX 与异常压缩包；不支持对象会在报告中列明</span>
           </button>
         ) : null}
@@ -1418,7 +1628,7 @@ function ImportDialog({
             </div>
           </div>
         ) : null}
-        {prepared && metadata ? (
+        {prepared?.kind === "document" && metadata ? (
           <div style={{ maxHeight: "min(52vh, 460px)", overflow: "auto" }}>
             <div className="wizard-summary" role="status">
               <Check size={18} />
@@ -1491,15 +1701,34 @@ function ImportDialog({
             ) : null}
           </div>
         ) : null}
-        {prepared ? (
+        {prepared?.kind === "template" && prepared.templateResult ? (
+          <div className="template-import-scroll">
+            <div className="page-actions template-reselect-action">
+              <Button onClick={() => inputRef.current?.click()}>
+                <Upload size={16} />
+                重新选择文件
+              </Button>
+            </div>
+            <TemplateImportWorkbench
+              imported={prepared.templateResult}
+              onSave={(template) =>
+                onImported(
+                  {
+                    ...prepared,
+                    template: normalizeImportedTemplate(template, 0),
+                  },
+                  false,
+                )
+              }
+            />
+          </div>
+        ) : null}
+        {prepared?.kind === "document" ? (
           <div className="page-actions" style={{ marginTop: 18 }}>
             <Button onClick={() => inputRef.current?.click()}>重新选择</Button>
-            <Button onClick={() => onImported(prepared, false)}>
-              仅保存模板
-            </Button>
             {prepared.document ? (
               <Button variant="primary" onClick={() => onImported(prepared, true)}>
-                导入并编辑演示
+                打开整稿编辑
               </Button>
             ) : null}
           </div>
@@ -2207,6 +2436,10 @@ export function ChenguangApp() {
       );
       const effectiveProvider =
         provider.privacyMode === "strict" ? "local" : provider.provider;
+      const generationSources = buildGenerationSourcePayload(
+        brief.sourceAttachments,
+        brief.visualAssets,
+      );
       const response = await fetch("/api/generate", {
         method: "POST",
         signal: controller.signal,
@@ -2238,6 +2471,8 @@ export function ChenguangApp() {
           citationPolicy: brief.citationPolicy,
           qaThreshold: brief.qaThreshold,
           customInstructions: brief.customInstructions || undefined,
+          sourceContext: generationSources.sourceContext,
+          sourceNames: generationSources.sourceNames,
           reasoning: {
             effort: provider.reasoningEffort,
             mode: provider.reasoningMode,
@@ -2326,6 +2561,8 @@ export function ChenguangApp() {
       }));
       let normalized = normalizeStudioDocument(studio);
       let recipeWarning = "";
+      let visualAssetNotice = "";
+      let visualAssetWarning = "";
       const recipe = brief.recipeId
         ? LAYOUT_RECIPES.find((item) => item.id === brief.recipeId)
         : undefined;
@@ -2353,6 +2590,48 @@ export function ChenguangApp() {
               : "指定版式未能应用，已保留自动版式。";
         }
       }
+      if (brief.visualAssets.length) {
+        const visualProposal = planVisualAssetPlacements(
+          normalized,
+          brief.visualAssets,
+          { mode: "new-deck", maxAssetsPerSlide: 2 },
+        );
+        const ready = visualProposal.placements.filter(
+          (placement) => placement.status === "ready",
+        );
+        const missingDescription = visualProposal.placements.filter(
+          (placement) => placement.status === "needs-description",
+        );
+        const blocked = visualProposal.placements.filter(
+          (placement) => placement.status === "blocked",
+        );
+        if (ready.length && visualProposal.operations.length) {
+          try {
+            normalized = applyStudioOperations(
+              normalized,
+              visualProposal.operations,
+            ).document;
+            visualAssetNotice = `已按用户说明自动放置 ${ready.length} 张图片`;
+          } catch (error) {
+            visualAssetWarning = `图片自动放置未能安全应用：${
+              error instanceof Error ? error.message : "请在编辑器中预览后确认"
+            }`;
+          }
+        }
+        const boundaryWarnings = [
+          missingDescription.length
+            ? `${missingDescription.length} 张图片缺少说明，未自动放置`
+            : "",
+          blocked.length
+            ? `${blocked.length} 张图片没有不遮挡内容的安全位置，未自动放置`
+            : "",
+        ].filter(Boolean);
+        if (boundaryWarnings.length) {
+          visualAssetWarning = [visualAssetWarning, ...boundaryWarnings]
+            .filter(Boolean)
+            .join("；");
+        }
+      }
       if (
         controller.signal.aborted ||
         !generationGateRef.current.isCurrent(requestEpoch)
@@ -2361,14 +2640,19 @@ export function ChenguangApp() {
       markDocumentChanged(normalized);
       setWizardOpen(false);
       setView("editor");
+      const generationWarning =
+        recipeWarning || visualAssetWarning || pipeline?.warnings[0] || "";
+      const generationNotice = visualAssetNotice
+        ? `；${visualAssetNotice}`
+        : "";
       setToast({
-        title: pipeline?.warnings.length || recipeWarning
+        title: generationWarning
           ? "专业创作项目已建立，仍有边界提示"
           : "专业创作项目已建立",
-        message: pipeline?.warnings.length || recipeWarning
-          ? `${normalized.slides.length} 页已进入对象级工作台；${recipeWarning || pipeline?.warnings[0]}`
-          : `${normalized.slides.length} 页已进入对象级工作台；可继续编辑每个区块与元素。`,
-        tone: pipeline?.warnings.length || recipeWarning ? "warning" : "success",
+        message: generationWarning
+          ? `${normalized.slides.length} 页已进入对象级工作台${generationNotice}；${generationWarning}`
+          : `${normalized.slides.length} 页已进入对象级工作台${generationNotice}；可继续编辑每个区块与元素。`,
+        tone: generationWarning ? "warning" : "success",
       });
     } catch (error) {
       if (
@@ -2763,6 +3047,24 @@ export function ChenguangApp() {
         )}
       </>
     );
+  if (view === "workbook")
+    return (
+      <>
+        <WorkbookStudio
+          onBack={() => setView("home")}
+          onNotify={(message, tone = "info") =>
+            setToast({
+              title: tone === "error" ? "Excel 操作未完成" : "Excel 工作簿",
+              message,
+              tone: tone === "info" ? undefined : tone,
+            })
+          }
+        />
+        {toast ? (
+          <ToastView toast={toast} onClose={() => setToast(null)} />
+        ) : null}
+      </>
+    );
 
   return (
     <div className="app-shell">
@@ -2783,6 +3085,7 @@ export function ChenguangApp() {
           }}
           onTemplates={() => setView("templates")}
           onImport={() => setImportOpen(true)}
+          onWorkbook={() => setView("workbook")}
           importedName={customTemplates[0]?.name}
         />
       ) : null}
@@ -2935,7 +3238,7 @@ export function ChenguangApp() {
       ) : null}
       <footer className="site-footer">
         <Logo />
-        <span>AI 原生、对象级可控的专业演示工作台</span>
+        <span>AI 原生、对象级可控的演示与工作簿工作台</span>
         <div>
           <a
             href="/templates/README"

@@ -72,15 +72,61 @@ export interface ImportedPptxLayoutRegion {
   required?: boolean;
   /** Original OOXML placeholder type, retained only as inert metadata. */
   placeholderType?: string;
+  /** Whether the geometry came directly from OOXML or a semantic fallback. */
+  geometrySource?: "observed" | "inferred";
+}
+
+export interface ImportedPptxPreviewPrimitive {
+  id: string;
+  source: "master" | "layout";
+  kind: "shape" | "text" | "placeholder" | "media" | "data";
+  name: string;
+  frame: { x: number; y: number; width: number; height: number };
+  fill?: HexColor;
+  stroke?: HexColor;
+  text?: string;
+  placeholderType?: string;
+  presetGeometry?: string;
+  /** True when unsupported rendering was reduced to a bounded structural box. */
+  structuralOnly?: boolean;
+  unsupportedReason?: string;
+}
+
+export interface ImportedPptxMasterSummary {
+  id: string;
+  name: string;
+  sourceEntry: string;
+  background?: HexColor;
+  layoutIds: string[];
+  previewPrimitives: ImportedPptxPreviewPrimitive[];
 }
 
 export interface ImportedPptxLayoutSummary {
   id: string;
   name: string;
   category: string;
+  sourceEntry?: string;
+  masterId?: string;
   regions: ImportedPptxLayoutRegion[];
+  previewPrimitives?: ImportedPptxPreviewPrimitive[];
   minElements?: number;
   maxElements?: number;
+}
+
+export interface ImportedPptxExtractionEvidence {
+  level: "observed" | "inferred" | "unsupported";
+  category:
+    | "package"
+    | "page"
+    | "theme"
+    | "font"
+    | "master"
+    | "layout"
+    | "placeholder"
+    | "visual"
+    | "behavior";
+  summary: string;
+  detail?: string;
 }
 
 /**
@@ -94,6 +140,9 @@ export interface TemplateStudioDesignSystem {
   theme?: StudioTheme;
   brand?: StudioBrandAssets;
   layouts?: ImportedPptxLayoutSummary[];
+  /** Inert OOXML-derived inventory used by the extraction workbench. */
+  importedMasters?: ImportedPptxMasterSummary[];
+  extractionEvidence?: ImportedPptxExtractionEvidence[];
 }
 
 export interface Template {
@@ -112,8 +161,8 @@ export interface Template {
   palette: TemplatePalette;
   typography: TemplateTypography;
   /**
-   * Imported size is retained as useful metadata. Generated decks are always
-   * normalised to an editable 16:9 canvas by the PPTX renderer.
+   * Imported size is retained and used as the editable canvas for documents
+   * created from this template.
    */
   pageSize?: TemplatePageSize;
   source: TemplateSource;
@@ -233,7 +282,9 @@ export interface ImportedPptxMetadata {
   themeColors: Record<string, HexColor>;
   headingFont?: string;
   bodyFont?: string;
+  masters: ImportedPptxMasterSummary[];
   inferredLayouts: ImportedPptxLayoutSummary[];
+  extractionEvidence: ImportedPptxExtractionEvidence[];
 }
 
 export interface ImportedTemplateResult {

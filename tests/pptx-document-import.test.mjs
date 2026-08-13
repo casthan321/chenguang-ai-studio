@@ -240,6 +240,29 @@ async function unsupportedPresetShapeFixture() {
   });
 }
 
+async function webMotionMappingFixture() {
+  const blob = await exportStudioPptxBlob(richStudioDocument());
+  const zip = await JSZip.loadAsync(await blob.arrayBuffer());
+  const slidePath = "ppt/slides/slide1.xml";
+  const slideXml = await zip.file(slidePath).async("string");
+  const objectId = [...slideXml.matchAll(/<p:cNvPr\b[^>]*\bid="(\d+)"/gi)]
+    .map((match) => match[1])
+    .find((id) => id !== "1");
+  assert.ok(objectId, "fixture needs a source shape id");
+  const motionXml = `<p:transition spd="fast"><p:fade/></p:transition>
+    <p:timing><p:tnLst><p:par><p:cTn dur="500"><p:childTnLst>
+      <p:animEffect transition="in" filter="fade"><p:cBhvr>
+        <p:cTn dur="420"><p:stCondLst><p:cond delay="80"/></p:stCondLst></p:cTn>
+        <p:tgtEl><p:spTgt spid="${objectId}"/></p:tgtEl>
+      </p:cBhvr></p:animEffect>
+    </p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>`;
+  zip.file(slidePath, slideXml.replace("</p:sld>", `${motionXml}</p:sld>`));
+  const bytes = await zip.generateAsync({ type: "uint8array" });
+  return new File([bytes], "motion-mapping.pptx", {
+    type: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  });
+}
+
 test("opens a normal editable PPTX as a StudioDocument with explicit fidelity boundaries", async () => {
   const source = richStudioDocument();
   const blob = await exportStudioPptxBlob(source);
@@ -323,6 +346,37 @@ test("opens a normal editable PPTX as a StudioDocument with explicit fidelity bo
   assert.equal(reexportValidation.chartCount, 1);
   assert.equal(reexportValidation.chartWorkbookCount, 1);
   assert.equal(reexportValidation.mediaCount, 1);
+});
+
+test("detects PPTX motion, maps safe effects to Web preview, and keeps re-export boundary explicit", async () => {
+  const imported = await importPptxDocument(await webMotionMappingFixture());
+  const firstSlide = imported.document.slides[0];
+  assert.deepEqual(firstSlide.transition, {
+    type: "fade",
+    durationMs: 350,
+    direction: "right",
+  });
+  const animated = firstSlide.elements.filter(
+    (element) => element.entrance?.type !== "none",
+  );
+  assert.equal(animated.length, 1);
+  assert.deepEqual(animated[0].entrance, {
+    type: "fade",
+    durationMs: 420,
+    delayMs: 80,
+    direction: "right",
+  });
+  const warningCodes = new Set(imported.fidelity.warnings.map((item) => item.code));
+  assert.equal(warningCodes.has("TRANSITION_MAPPED_FOR_WEB"), true);
+  assert.equal(warningCodes.has("ANIMATION_MAPPED_FOR_WEB"), true);
+  assert.match(imported.fidelity.approximated.join(" "), /Web-preview motion/i);
+  assert.match(imported.fidelity.unsupported.join(" "), /native PowerPoint animation/i);
+
+  const reexported = await exportStudioPptxBlob(imported.document);
+  const outputZip = await JSZip.loadAsync(await reexported.arrayBuffer());
+  const outputSlide = await outputZip.file("ppt/slides/slide1.xml").async("string");
+  assert.doesNotMatch(outputSlide, /<p:transition\b/i);
+  assert.doesNotMatch(outputSlide, /<p:timing\b/i);
 });
 
 test("uses presentation relationship order, original 4:3 size, hidden state, and notes", async () => {

@@ -125,6 +125,8 @@ export const generateRequestSchema = z
     citationPolicy: citationPolicySchema.optional(),
     qaThreshold: z.coerce.number().int().min(60).max(100).optional(),
     customInstructions: z.string().trim().max(8_000).optional(),
+    sourceContext: z.string().trim().max(20_000).optional(),
+    sourceNames: z.array(z.string().trim().min(1).max(180)).max(6).optional(),
     reasoning: generationReasoningSchema.optional(),
     ...providerSettingsShape,
     provider: z

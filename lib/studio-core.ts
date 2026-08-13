@@ -25,6 +25,11 @@ import type {
 } from "./studio-types";
 import { resolveStudioSlideScene } from "./studio-scene";
 import { resolveStudioElementTokens } from "./studio-tokens";
+import {
+  normalizeStudioElementEntrance,
+  normalizeStudioPlaybackSettings,
+  normalizeStudioSlideTransition,
+} from "./studio-motion";
 
 export const STUDIO_CANVAS = Object.freeze({
   width: 13.333,
@@ -549,6 +554,7 @@ function normalizeBase(
     hyperlink: normalizeHyperlink(raw.hyperlink),
     tokenBindings,
     style,
+    entrance: normalizeStudioElementEntrance(raw.entrance),
     metadata: isRecord(raw.metadata)
       ? (sanitizeJsonValue(raw.metadata) as Record<string, JsonValue>)
       : undefined,
@@ -1006,7 +1012,10 @@ function defaultLayouts(themeId: string): StudioLayout[] {
   }));
 }
 
-function themeFromTemplate(template: Template): StudioTheme {
+function themeFromTemplate(
+  template: Template,
+  canvas: { width: number; height: number } = STUDIO_CANVAS,
+): StudioTheme {
   if (template.studioDesignSystem?.theme) {
     return safeClone(template.studioDesignSystem.theme);
   }
@@ -1071,17 +1080,150 @@ function themeFromTemplate(template: Template): StudioTheme {
       },
     ],
   };
+  if (
+    Math.abs(canvas.width - STUDIO_CANVAS.width) > 0.001 ||
+    Math.abs(canvas.height - STUDIO_CANVAS.height) > 0.001
+  ) {
+    const scaleX = canvas.width / STUDIO_CANVAS.width;
+    const scaleY = canvas.height / STUDIO_CANVAS.height;
+    theme.layouts = theme.layouts.map((layout) => ({
+      ...layout,
+      regions: layout.regions.map((region) => ({
+        ...region,
+        frame: {
+          x: region.frame.x * scaleX,
+          y: region.frame.y * scaleY,
+          width: region.frame.width * scaleX,
+          height: region.frame.height * scaleY,
+        },
+      })),
+    }));
+  }
   const inferredLayouts = template.studioDesignSystem?.layouts;
   if (inferredLayouts?.length) {
     const sourceWidth = template.pageSize?.width || STUDIO_CANVAS.width;
     const sourceHeight = template.pageSize?.height || STUDIO_CANVAS.height;
-    const scaleX = STUDIO_CANVAS.width / sourceWidth;
-    const scaleY = STUDIO_CANVAS.height / sourceHeight;
+    const scaleX = canvas.width / sourceWidth;
+    const scaleY = canvas.height / sourceHeight;
+    const importedMasterIds = new Map<string, string>();
+    const importedMasters = template.studioDesignSystem?.importedMasters ?? [];
+    if (importedMasters.length) {
+      theme.masters = importedMasters.map((master, masterIndex) => {
+        const masterId = createStableId(
+          "master",
+          `${id}:${master.id}:${masterIndex}`,
+        );
+        importedMasterIds.set(master.id, masterId);
+        const elements = master.previewPrimitives
+          .filter(
+            (primitive) =>
+              !primitive.structuralOnly &&
+              primitive.kind !== "placeholder" &&
+              primitive.kind !== "media" &&
+              primitive.kind !== "data" &&
+              (primitive.fill || primitive.stroke || primitive.text),
+          )
+          .map((primitive, primitiveIndex): StudioElement => {
+            const frame = {
+              x: primitive.frame.x * scaleX,
+              y: primitive.frame.y * scaleY,
+              width: primitive.frame.width * scaleX,
+              height: primitive.frame.height * scaleY,
+            };
+            const elementId = createStableId(
+              "master-element",
+              `${masterId}:${primitive.id}:${primitiveIndex}`,
+            );
+            if (primitive.text && !primitive.fill && !primitive.stroke) {
+              return {
+                ...textElement(
+                  theme,
+                  elementId,
+                  primitive.name,
+                  primitive.text,
+                  frame,
+                  "decorative",
+                  undefined,
+                  {
+                    fontFamily: theme.fonts.body,
+                    fontSize: 12,
+                    color: theme.colors.muted,
+                    overflow: "shrink",
+                  },
+                  primitiveIndex,
+                ),
+                locked: true,
+                metadata: {
+                  pptxTemplateSource: "master",
+                  pptxStructuralPrimitiveId: primitive.id,
+                },
+              };
+            }
+            return {
+              ...baseElement(
+                elementId,
+                primitive.name,
+                "shape",
+                frame,
+                "decorative",
+                undefined,
+                primitiveIndex,
+              ),
+              type: "shape",
+              shape:
+                primitive.presetGeometry === "roundRect"
+                  ? "rounded-rectangle"
+                  : primitive.presetGeometry === "ellipse"
+                    ? "ellipse"
+                    : primitive.presetGeometry === "line"
+                      ? "line"
+                      : primitive.presetGeometry === "triangle" ||
+                          primitive.presetGeometry === "rtTriangle"
+                        ? "triangle"
+                        : primitive.presetGeometry === "hexagon"
+                          ? "hexagon"
+                          : primitive.presetGeometry?.endsWith("Arrow")
+                            ? "arrow"
+                            : "rectangle",
+              locked: true,
+              text: primitive.text,
+              textStyle: primitive.text
+                ? {
+                    ...defaultTextStyle(theme, "caption"),
+                    fontSize: 12,
+                    verticalAlign: "middle",
+                  }
+                : undefined,
+              style: {
+                fill: primitive.fill
+                  ? solidFill(primitive.fill)
+                  : { type: "none" },
+                stroke: primitive.stroke
+                  ? { color: primitive.stroke, width: 1 }
+                  : undefined,
+              },
+              metadata: {
+                pptxTemplateSource: "master",
+                pptxStructuralPrimitiveId: primitive.id,
+              },
+            };
+          });
+        return {
+          id: masterId,
+          name: safeString(master.name, `Imported master ${masterIndex + 1}`, 160),
+          background: solidFill(master.background || colors.background),
+          elements,
+        };
+      });
+    }
     theme.layouts = inferredLayouts.map((layout, layoutIndex) => ({
       id: createStableId("layout", `${id}:${layout.id}:${layoutIndex}`),
       name: safeString(layout.name, `Imported layout ${layoutIndex + 1}`, 160),
       category: safeString(layout.category, "imported", 160),
-      masterId: theme.masters[0]?.id,
+      masterId:
+        (layout.masterId
+          ? importedMasterIds.get(layout.masterId)
+          : undefined) ?? theme.masters[0]?.id,
       regions: layout.regions.map((region, regionIndex) => ({
         id: createStableId(
           "region",
@@ -2186,7 +2328,14 @@ export function createStudioDocument(
       "A valid template is required.",
     );
   }
-  const theme = themeFromTemplate(template);
+  const canvas = template.pageSize
+    ? {
+        width: template.pageSize.width,
+        height: template.pageSize.height,
+        unit: "inches" as const,
+      }
+    : STUDIO_CANVAS;
+  const theme = themeFromTemplate(template, canvas);
   const slides = deck.slides
     .slice(0, 500)
     .map((slide, index) => createStudioSlide(safeClone(slide), theme, index));
@@ -2209,7 +2358,7 @@ export function createStudioDocument(
     language: deck.language || "zh-CN",
     createdAt: now,
     updatedAt: now,
-    canvas: STUDIO_CANVAS,
+    canvas,
     theme,
     storySections: buildStorySections(slides),
     slides,
@@ -2416,6 +2565,7 @@ function normalizeSlide(
       background,
       hidden: safeBoolean(raw.hidden, false),
       notes: safeString(raw.notes, "", 20_000),
+      transition: normalizeStudioSlideTransition(raw.transition),
       sections,
       elements,
       legacy:
@@ -2747,6 +2897,7 @@ export function normalizeStudioDocument(value: unknown): StudioDocument {
           ? undefined
           : safeString(generationRaw.customInstructions, "", 20_000),
     },
+    playback: normalizeStudioPlaybackSettings(value.playback),
     legacy:
       legacyRaw && isRecord(legacyRaw.deck)
         ? {
@@ -4071,6 +4222,29 @@ export function runStudioQa(document: StudioDocument): StudioQaReport {
       scene.background?.type === "solid"
         ? canonicalQaColor(scene.background.color)
         : undefined;
+    const webEntranceCount = elements.filter(
+      (element) => element.entrance?.type && element.entrance.type !== "none",
+    ).length;
+    if (
+      (slide.transition?.type && slide.transition.type !== "none") ||
+      webEntranceCount
+    ) {
+      issues.push(
+        issue(
+          "MOTION_EXPORT_LIMITATION",
+          "info",
+          `This slide uses Studio Web motion (${slide.transition?.type ?? "none"} transition, ${webEntranceCount} entrances); the current editable PowerPoint export is intentionally static.`,
+          slide.id,
+          undefined,
+          {
+            transition: slide.transition?.type ?? "none",
+            entranceCount: webEntranceCount,
+            previewTarget: "studio-web-player",
+            pptxExport: "static",
+          },
+        ),
+      );
+    }
     if (scene.background?.type === "gradient") {
       issues.push(
         issue(
