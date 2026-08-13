@@ -87,9 +87,23 @@ export interface GenerationPipelineResult {
 }
 
 export class GenerationPipelineError extends Error {
-  constructor(message: string) {
+  readonly code: string;
+  readonly retryable: boolean;
+  readonly details?: Record<string, string | number | boolean>;
+
+  constructor(
+    message: string,
+    options: {
+      code?: string;
+      retryable?: boolean;
+      details?: Record<string, string | number | boolean>;
+    } = {},
+  ) {
     super(message);
     this.name = "GenerationPipelineError";
+    this.code = options.code ?? "PROVIDER_GENERATION_REJECTED";
+    this.retryable = options.retryable ?? true;
+    this.details = options.details;
   }
 }
 
@@ -211,6 +225,219 @@ function validatePipelineDeck(value: unknown, pageCount: number): DeckSpec {
   return parsed.data;
 }
 
+const ALIGNMENT_SYNONYMS: ReadonlyArray<readonly [RegExp, string]> = [
+  [/(?:power\s*point|pptx?|slide\s*deck|presentation\s+software|presentation|slides?|演示文稿|演示软件|幻灯片|简报软件)/giu, "演示软件"],
+  [/(?:commerciali[sz]ation|moneti[sz]ation|go-to-market|商业化|商业落地|变现)/giu, "商业化"],
+  [/(?:launch|release|上线|上市|推出|发布)/giu, "发布"],
+  [/(?:go\s*\/\s*no-go|decision|decide|approval|决策|判断|批准|决议|拍板)/giu, "决策"],
+  [/(?:readiness|criteria|criterion|gate|threshold|门槛|准入|条件|标准)/giu, "条件"],
+  [/(?:roadmap|action(?:s)?|initiative(?:s)?|行动|动作|举措|计划|路线图)/giu, "动作"],
+  [/(?:eight[-\s]?week(?:s)?|8\s*周|八周)/giu, "八周"],
+  [/(?:artificial\s+intelligence|人工智能)/giu, "ai"],
+];
+
+const ALIGNMENT_STOP_UNITS = new Set([
+  "ai",
+  "的",
+  "与",
+  "及",
+  "和",
+  "对",
+  "为",
+  "the",
+  "and",
+  "for",
+  "with",
+  "from",
+]);
+
+function canonicalAlignmentText(value: string): string {
+  let normalized = value.normalize("NFKC").toLocaleLowerCase();
+  for (const [pattern, replacement] of ALIGNMENT_SYNONYMS) {
+    normalized = normalized.replace(pattern, replacement);
+  }
+  return normalized
+    .replace(/[\p{P}\p{S}\s_]+/gu, " ")
+    .replace(/\s+/gu, " ")
+    .trim();
+}
+
+function alignmentUnits(value: string): Map<string, number> {
+  const canonical = canonicalAlignmentText(value);
+  const units = new Map<string, number>();
+  const add = (unit: string, weight: number) => {
+    if (!unit || ALIGNMENT_STOP_UNITS.has(unit)) return;
+    units.set(unit, Math.max(units.get(unit) ?? 0, weight));
+  };
+  for (const token of canonical.match(/[a-z0-9]+/giu) ?? []) {
+    if (token.length >= 2) add(token, token.length >= 5 ? 2 : 1);
+  }
+  for (const sequence of canonical.match(/[\p{Script=Han}0-9]+/gu) ?? []) {
+    if (sequence.length <= 2) add(sequence, 1);
+    for (const size of [2, 3]) {
+      for (let index = 0; index <= sequence.length - size; index += 1) {
+        add(sequence.slice(index, index + size), size === 3 ? 2 : 1);
+      }
+    }
+  }
+  return units;
+}
+
+function alignmentCoverage(anchor: string | undefined, corpus: string): number {
+  if (!anchor?.trim()) return 1;
+  const canonicalAnchor = canonicalAlignmentText(anchor).replaceAll(" ", "");
+  const canonicalCorpus = canonicalAlignmentText(corpus).replaceAll(" ", "");
+  if (canonicalAnchor && canonicalCorpus.includes(canonicalAnchor)) return 1;
+  const units = alignmentUnits(anchor);
+  if (!units.size) return 0;
+  const corpusUnits = alignmentUnits(corpus);
+  let matched = 0;
+  let total = 0;
+  for (const [unit, weight] of units) {
+    total += weight;
+    if (corpusUnits.has(unit) || canonicalCorpus.includes(unit)) matched += weight;
+  }
+  return total ? matched / total : 0;
+}
+
+export interface BriefAlignmentReport {
+  passed: boolean;
+  score: number;
+  topicTitleScore: number;
+  topicBodyScore: number;
+  objectiveScore: number;
+  desiredOutcomeScore: number;
+  failedAnchors: Array<"topic" | "objective" | "desiredOutcome" | "body">;
+}
+
+/**
+ * Deterministic semantic guard for paid-provider output. It combines bilingual
+ * concept canonicalisation with Unicode character n-grams, so Chinese briefs
+ * do not depend on a fragile word segmenter or on one exact phrase.
+ */
+export function evaluateBriefAlignment(
+  deck: DeckSpec,
+  input: GenerateRequest,
+): BriefAlignmentReport {
+  const cover = deck.slides[0];
+  const titleCorpus = [deck.title, deck.subtitle, cover?.title, cover?.subtitle]
+    .filter((value): value is string => Boolean(value))
+    .join(" ");
+  const bodyCorpus = [
+    deck.story?.centralClaim,
+    deck.story?.audienceBeliefAfter,
+    ...deck.slides.slice(1).flatMap((slide) => [
+      slide.title,
+      slide.subtitle,
+      ...slide.content,
+      slide.insight,
+    ]),
+  ]
+    .filter((value): value is string => Boolean(value))
+    .join(" ");
+  const allCorpus = `${titleCorpus} ${bodyCorpus}`;
+  const topicTitleScore = alignmentCoverage(input.topic, titleCorpus);
+  const topicBodyScore = alignmentCoverage(input.topic, bodyCorpus);
+  const objectiveScore = alignmentCoverage(input.objective, allCorpus);
+  const desiredOutcomeScore = alignmentCoverage(input.desiredOutcome, allCorpus);
+  const failedAnchors: BriefAlignmentReport["failedAnchors"] = [];
+
+  if (topicTitleScore < 0.32) failedAnchors.push("topic");
+  const topicSignalWeight = [...alignmentUnits(input.topic).values()].reduce(
+    (total, weight) => total + weight,
+    0,
+  );
+  // Very short labels such as “AI 战略” do not contain enough independent
+  // semantic signal for a meaningful body n-gram check. Their exact title
+  // anchor remains mandatory; richer briefs must also stay anchored in-body.
+  if (topicSignalWeight >= 4 && topicBodyScore < 0.16) failedAnchors.push("body");
+  if (input.objective && objectiveScore < 0.18) failedAnchors.push("objective");
+  if (input.desiredOutcome && desiredOutcomeScore < 0.18) {
+    failedAnchors.push("desiredOutcome");
+  }
+  const requiredScores = [topicTitleScore, topicBodyScore];
+  if (input.objective) requiredScores.push(objectiveScore);
+  if (input.desiredOutcome) requiredScores.push(desiredOutcomeScore);
+  const score = Math.round(
+    (requiredScores.reduce((total, value) => total + value, 0) /
+      requiredScores.length) *
+      100,
+  );
+  return {
+    passed: failedAnchors.length === 0 && score >= 28,
+    score,
+    topicTitleScore,
+    topicBodyScore,
+    objectiveScore,
+    desiredOutcomeScore,
+    failedAnchors,
+  };
+}
+
+const INDUSTRY_EXAMPLE_TERMS = [
+  "制造业",
+  "制造工厂",
+  "金融业",
+  "银行",
+  "保险",
+  "医疗",
+  "零售",
+  "教育",
+  "物流",
+  "汽车",
+  "能源",
+  "政务",
+  "地产",
+  "manufacturing",
+  "factory",
+  "banking",
+  "insurance",
+  "healthcare",
+  "retail",
+] as const;
+
+function unsupportedProvidedOnlyClaims(
+  deck: DeckSpec,
+  input: GenerateRequest,
+): Array<{ slideId: string; claim: string }> {
+  if ((input.sourcePolicy ?? "provided-only") !== "provided-only") return [];
+  const supplied = canonicalAlignmentText(
+    [
+      input.topic,
+      input.audience,
+      input.scenario,
+      input.objective,
+      input.desiredOutcome,
+      input.customInstructions,
+      input.sourceContext,
+    ]
+      .filter((value): value is string => Boolean(value))
+      .join(" "),
+  );
+  const unsupported: Array<{ slideId: string; claim: string }> = [];
+  const externalClaimPattern =
+    /(?:(?:客户|行业|应用|成功|真实|标杆|典型|制造|金融).{0,8}案例|案例.{0,8}(?:证明|显示|表明|已经|已实现|提升|降低)|客户实践|客户成功|某(?:公司|企业|银行|工厂)|研究表明|数据显示|行业平均|领先企业|case stud(?:y|ies)|customer success|research shows|industry average)/iu;
+  for (const slide of deck.slides) {
+    const claims = [slide.title, slide.subtitle, ...slide.content, slide.insight]
+      .filter((value): value is string => Boolean(value));
+    for (const claim of claims) {
+      const canonicalClaim = canonicalAlignmentText(claim);
+      const unsuppliedIndustry = INDUSTRY_EXAMPLE_TERMS.find(
+        (term) => canonicalClaim.includes(canonicalAlignmentText(term)) &&
+          !supplied.includes(canonicalAlignmentText(term)),
+      );
+      if ((externalClaimPattern.test(claim) && !externalClaimPattern.test(supplied)) || unsuppliedIndustry) {
+        unsupported.push({ slideId: slide.id, claim: claim.slice(0, 160) });
+      }
+    }
+  }
+  return unsupported.filter(
+    (item, index) => unsupported.findIndex(
+      (candidate) => candidate.slideId === item.slideId && candidate.claim === item.claim,
+    ) === index,
+  );
+}
+
 function unsupportedQuantitativeClaims(deck: DeckSpec, input: GenerateRequest): string[] {
   const evidence = [
     input.topic,
@@ -319,6 +546,11 @@ function runQa(
   input: GenerateRequest,
   threshold: number,
   unverifiedQuantitativeClaims: string[],
+  options: {
+    remote: boolean;
+    webVerificationPerformed: boolean;
+    unsupportedProvidedOnlyClaims: Array<{ slideId: string; claim: string }>;
+  },
 ) {
   const issues: GenerationQaIssue[] = [];
   const slideIds = new Set<string>();
@@ -417,6 +649,57 @@ function runQa(
     });
   }
 
+  for (const unsupported of options.unsupportedProvidedOnlyClaims) {
+    issues.push({
+      code: "unsupported-provided-only-claim",
+      severity: "error",
+      message: `Slide ${unsupported.slideId} introduces an industry, customer case, or external attribution absent from the provided brief: ${unsupported.claim}`,
+      slideId: unsupported.slideId,
+    });
+  }
+
+  if (options.remote) {
+    for (const slide of deck.slides) {
+      if (slide.type === "cover" || slide.type === "closing") continue;
+      const slideText = [slide.title, slide.subtitle, ...slide.content, slide.insight]
+        .filter((value): value is string => Boolean(value))
+        .join(" ");
+      const explicitPlaceholder =
+        /(?:\[(?:ai\s*)?(?:image|图片)?\s*placeholder|占位符|待补(?:充|数据|来源)|tbd|insert\s+(?:data|source|image)\s+here)/iu.test(
+          `${slideText} ${slide.visualHint ?? ""}`,
+        );
+      if (explicitPlaceholder) {
+        issues.push({
+          code: "unresolved-placeholder",
+          severity: "warning",
+          message: `Slide ${slide.id} still contains an unresolved delivery placeholder.`,
+          slideId: slide.id,
+        });
+      }
+      if (
+        slide.evidenceStatus === "placeholder" &&
+        (slide.type === "data" || slide.type === "quote")
+      ) {
+        issues.push({
+          code: "missing-source",
+          severity: "warning",
+          message: `Slide ${slide.id} is evidence-led but still has placeholder evidence status.`,
+          slideId: slide.id,
+        });
+      }
+    }
+    if (
+      (input.sourcePolicy ?? "provided-only") === "verified-web" &&
+      !options.webVerificationPerformed
+    ) {
+      issues.push({
+        code: "missing-source-verification",
+        severity: "warning",
+        message: "Verified sources were requested, but no source connector completed verification.",
+      });
+    }
+  }
+
   const penalty = issues.reduce(
     (total, issue) => total + (issue.severity === "error" ? 18 : issue.severity === "warning" ? 4 : 1),
     0,
@@ -439,6 +722,7 @@ function reportFor(
   const requestedProvider = options.requestedProvider ?? effectiveProvider;
   const remote = effectiveProvider !== "local";
   const unsupportedClaims = unsupportedQuantitativeClaims(deck, input);
+  const unsupportedProvidedClaims = unsupportedProvidedOnlyClaims(deck, input);
   const completeVisualContracts = deck.slides.filter(
     (slide) =>
       Boolean(slide.purpose) &&
@@ -645,6 +929,11 @@ function reportFor(
     input,
     policy.qaThreshold,
     webPerformed ? [] : unsupportedClaims,
+    {
+      remote,
+      webVerificationPerformed: webPerformed,
+      unsupportedProvidedOnlyClaims: unsupportedProvidedClaims,
+    },
   );
   const qaWarnings = quality.passed
     ? []
@@ -703,6 +992,8 @@ export function generationPipelineInstructions(input: GenerateRequest): string {
     `Source policy: ${policy.sourcePolicy}.`,
     `Citation placement: ${policy.citationPolicy}. Do not invent URLs, publications, authors, dates, or citations.`,
     `Quality target: ${policy.qaThreshold}/100.`,
+    `IMMUTABLE BRIEF ANCHORS — topic: ${JSON.stringify(input.topic)}; objective: ${JSON.stringify(input.objective ?? null)}; desiredOutcome: ${JSON.stringify(input.desiredOutcome ?? null)}. The deck will be rejected after this single call if its title, story, and actions do not preserve these meanings.`,
+    "The deck title and cover must name the requested topic, not a broader adjacent trend. The body must answer the requested objective, and the closing must deliver the desiredOutcome when one is provided.",
     "First choose one coherent story arc and define the audience belief before/after, central claim, strongest supplied evidence, and main objection in deck.story.",
     "Give every slide exactly one job. title and takeawayHeadline must be the same concise conclusion-style claim, not a topic label. purpose explains why the slide exists in the argument.",
     "Choose layoutIntent from the content relationship: statement for one claim, comparison for two alternatives, timeline for change over time, process for steps/dependencies, matrix for two-dimensional choices, metrics/chart only for supplied quantitative evidence, and image-led only when an image adds evidence or emotional context.",
@@ -713,7 +1004,7 @@ export function generationPipelineInstructions(input: GenerateRequest): string {
     "Internally consider brief, story, slide sequence, copy, visual composition, asset plan, fact boundaries, and QA, but return exactly one DeckSpec JSON object.",
   ];
   if (policy.sourcePolicy === "provided-only") {
-    instructions.push("Use only facts explicitly present in the user brief; phrase other material as proposals or editorial guidance.");
+    instructions.push("Use only facts explicitly present in the user brief/sourceContext. Do not invent customer stories, named or anonymous cases, industries, benchmarks, deployments, outcomes, citations, or external facts. If evidence is absent, write an explicit proposed action or decision criterion—not a fake example or factual claim.");
   } else if (policy.sourcePolicy === "verified-web") {
     instructions.push("No web connector is available in this call. Leave unverifiable factual claims out or label them for later verification.");
   } else {
@@ -757,20 +1048,57 @@ export async function runRemoteGenerationPipeline(
     applyVisualBoundary(generated, input, policy, options.capabilities ?? {}),
     input.pageCount,
   );
+  const alignment = evaluateBriefAlignment(deck, input);
+  if (!alignment.passed) {
+    throw new GenerationPipelineError(
+      `Provider output drifted from the requested brief (${alignment.failedAnchors.join(", ") || "overall alignment"}); retry with the same brief.`,
+      {
+        code: "PROVIDER_BRIEF_MISMATCH",
+        retryable: true,
+        details: {
+          alignmentScore: alignment.score,
+          failedAnchors: alignment.failedAnchors.join(","),
+          topicTitleScore: Number(alignment.topicTitleScore.toFixed(3)),
+          topicBodyScore: Number(alignment.topicBodyScore.toFixed(3)),
+          objectiveScore: Number(alignment.objectiveScore.toFixed(3)),
+          desiredOutcomeScore: Number(alignment.desiredOutcomeScore.toFixed(3)),
+        },
+      },
+    );
+  }
   const unsupportedStructuredClaims = unsupportedStructuredDataClaims(deck, input);
   if (unsupportedStructuredClaims.length) {
     const first = unsupportedStructuredClaims[0];
     throw new GenerationPipelineError(
       `Provider returned structured chart value “${first?.token ?? "unknown"}” on ${first?.slideId ?? "a slide"}, but that value is absent from the supplied brief. Structured quantitative visuals were rejected to prevent fabricated data.`,
+      { code: "PROVIDER_UNSUPPORTED_STRUCTURED_DATA", retryable: true },
     );
   }
-  return {
+  const result = {
     deck,
     pipeline: reportFor(input, deck, provider, {
       ...options,
       requestedProvider: options.requestedProvider ?? provider,
     }),
   };
+  if (!result.pipeline.quality.passed) {
+    const blockingIssues = result.pipeline.quality.issues
+      .filter((issue) => issue.severity !== "info")
+      .map((issue) => issue.code);
+    throw new GenerationPipelineError(
+      `Provider output failed deterministic QA (${result.pipeline.quality.score}/${result.pipeline.quality.threshold}): ${unique(blockingIssues).join(", ") || "quality threshold"}.`,
+      {
+        code: "PROVIDER_QA_REJECTED",
+        retryable: true,
+        details: {
+          score: result.pipeline.quality.score,
+          threshold: result.pipeline.quality.threshold,
+          issueCodes: unique(blockingIssues).join(","),
+        },
+      },
+    );
+  }
+  return result;
 }
 
 export function attachPipelineReport(result: GenerationPipelineResult): DeckWithPipeline {

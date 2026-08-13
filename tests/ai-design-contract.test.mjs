@@ -7,6 +7,7 @@ import {
   normalizeDeckSpecForValidation,
 } from "../lib/ai-schema.ts";
 import {
+  evaluateBriefAlignment,
   generationPipelineInstructions,
   runLocalGenerationPipeline,
 } from "../lib/generation-pipeline.ts";
@@ -106,6 +107,163 @@ test("provider instructions prohibit text-only output and fabricated numeric vis
   assert.match(instructions, /Do not default to bullet cards/);
   assert.match(instructions, /Only populate chart, metrics, or numeric metric/);
   assert.match(instructions, /without invented values/);
+  assert.match(instructions, /IMMUTABLE BRIEF ANCHORS/);
+  assert.match(instructions, /Do not invent customer stories/);
+});
+
+const COMMERCIAL_RELEASE_BRIEF = {
+  topic: "AI 演示软件商业化发布决策",
+  audience: "产品管理层",
+  objective: "判断发布条件与八周动作",
+  desiredOutcome: "明确 go/no-go 条件、负责人和八周行动计划",
+  pageCount: 6,
+  language: "zh",
+  sourcePolicy: "provided-only",
+  qaThreshold: 90,
+};
+
+function mockedDeepSeekResponse(deck) {
+  return new Response(
+    JSON.stringify({
+      choices: [{ message: { content: JSON.stringify(deck) }, finish_reason: "stop" }],
+    }),
+    { status: 200, headers: { "content-type": "application/json" } },
+  );
+}
+
+test("brief alignment uses bilingual concepts and Unicode n-grams rather than exact Chinese segmentation", () => {
+  const input = generateRequestSchema.parse({
+    ...COMMERCIAL_RELEASE_BRIEF,
+    provider: "deepseek",
+  });
+  const aligned = runLocalGenerationPipeline({ ...input, provider: "local" }).deck;
+  aligned.title = "PPT 软件商业落地的上线判断";
+  aligned.slides[0].title = "演示文稿商业化：该不该上线";
+  aligned.slides[1].content = ["用准入门槛做 go/no-go 决策", "形成 8 周行动路线图"];
+  aligned.slides.at(-1).title = "确认上线门槛、责任人和八周路线图";
+
+  const report = evaluateBriefAlignment(aligned, input);
+  assert.equal(report.passed, true, JSON.stringify(report));
+  assert.ok(report.topicTitleScore >= 0.32);
+  assert.ok(report.objectiveScore >= 0.18);
+  assert.ok(report.desiredOutcomeScore >= 0.18);
+});
+
+test("real DeepSeek adjacent-theme drift is rejected after one call with structured retry metadata", async () => {
+  const { POST } = await import("../app/api/generate/route.ts");
+  const driftInput = generateRequestSchema.parse({
+    topic: "AI 产业未来趋势与战略应对",
+    audience: COMMERCIAL_RELEASE_BRIEF.audience,
+    objective: "研判产业趋势并制定战略应对",
+    pageCount: COMMERCIAL_RELEASE_BRIEF.pageCount,
+    language: "zh",
+    provider: "local",
+  });
+  const driftDeck = runLocalGenerationPipeline(driftInput).deck;
+  driftDeck.title = "AI 产业未来趋势与战略应对";
+  driftDeck.slides[0].title = driftDeck.title;
+  driftDeck.slides[1].content = ["制造业 AI 质检案例正在扩大", "金融行业智能风控案例加速落地"];
+
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls += 1;
+    return mockedDeepSeekResponse(driftDeck);
+  };
+  try {
+    const response = await POST(
+      new Request("http://localhost/api/generate", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-ai-api-key": "mock-only-key",
+        },
+        body: JSON.stringify({
+          ...COMMERCIAL_RELEASE_BRIEF,
+          provider: "deepseek",
+          providerConfig: {
+            baseUrl: "https://api.deepseek.com/v1",
+            model: "deepseek-chat",
+          },
+        }),
+      }),
+    );
+    const payload = await response.json();
+    assert.equal(calls, 1, "a rejected paid response must never trigger an automatic retry");
+    assert.equal(response.status, 502);
+    assert.equal(payload.code, "PROVIDER_BRIEF_MISMATCH");
+    assert.equal(payload.retryable, true);
+    assert.match(payload.details.failedAnchors, /topic|body|objective|desiredOutcome/);
+    assert.equal("slides" in payload, false, "a drifted response must not masquerade as a deck");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("an aligned DeepSeek response passes the same deterministic brief gate in one call", async () => {
+  const input = generateRequestSchema.parse({
+    ...COMMERCIAL_RELEASE_BRIEF,
+    provider: "local",
+  });
+  const alignedDeck = runLocalGenerationPipeline(input).deck;
+  const { runRemoteGenerationPipeline } = await import("../lib/generation-pipeline.ts");
+  let calls = 0;
+  const result = await runRemoteGenerationPipeline(
+    { ...input, provider: "deepseek" },
+    "deepseek",
+    async () => {
+      calls += 1;
+      return alignedDeck;
+    },
+  );
+  assert.equal(calls, 1);
+  assert.equal(result.pipeline.quality.passed, true);
+  assert.equal(result.deck.title, COMMERCIAL_RELEASE_BRIEF.topic);
+});
+
+test("provided-only invented industry cases are a blocking QA issue even when the topic is aligned", async () => {
+  const input = generateRequestSchema.parse({
+    ...COMMERCIAL_RELEASE_BRIEF,
+    provider: "deepseek",
+    qaThreshold: 60,
+  });
+  const deck = runLocalGenerationPipeline({ ...input, provider: "local" }).deck;
+  deck.slides[1].content = [
+    "制造业 AI 质检案例证明方案已经成熟",
+    "金融行业智能风控案例证明可以直接复制",
+  ];
+  const { runRemoteGenerationPipeline } = await import("../lib/generation-pipeline.ts");
+  await assert.rejects(
+    runRemoteGenerationPipeline(input, "deepseek", async () => deck),
+    (error) => {
+      assert.equal(error.code, "PROVIDER_QA_REJECTED");
+      assert.match(error.details.issueCodes, /unsupported-provided-only-claim/);
+      return true;
+    },
+  );
+});
+
+test("qaThreshold blocks unresolved source and placeholder debt instead of returning a warning-only deck", async () => {
+  const input = generateRequestSchema.parse({
+    ...COMMERCIAL_RELEASE_BRIEF,
+    provider: "deepseek",
+    qaThreshold: 100,
+  });
+  const deck = runLocalGenerationPipeline({ ...input, provider: "local" }).deck;
+  deck.slides[2].type = "data";
+  deck.slides[2].evidenceStatus = "placeholder";
+  deck.slides[2].visualHint = "待补数据占位符";
+  const { runRemoteGenerationPipeline } = await import("../lib/generation-pipeline.ts");
+  await assert.rejects(
+    runRemoteGenerationPipeline(input, "deepseek", async () => deck),
+    (error) => {
+      assert.equal(error.code, "PROVIDER_QA_REJECTED");
+      assert.equal(error.details.threshold, 100);
+      assert.ok(error.details.score < 100);
+      assert.match(error.details.issueCodes, /missing-source|unresolved-placeholder/);
+      return true;
+    },
+  );
 });
 
 test("DeepSeek-shaped rich output is accepted in one mocked call", async () => {
