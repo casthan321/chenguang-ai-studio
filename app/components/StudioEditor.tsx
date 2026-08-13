@@ -133,6 +133,20 @@ import {
 import { fitMobileStudioZoom, STUDIO_MIN_ZOOM } from "@/lib/studio-mobile";
 import { resolveStudioSlideScene } from "@/lib/studio-scene";
 import {
+  CHART_TYPE_LABELS,
+  IMAGE_FIT_LABELS,
+  SHAPE_LABELS,
+  studioAiScopeLabel,
+  studioAssetKindLabel,
+  studioBlockKindLabel,
+  studioBlockLayoutLabel,
+  studioElementTypeLabel,
+  studioProviderLabel,
+  studioQaCodeLabel,
+  studioSectionRoleLabel,
+  studioSlideTypeLabel,
+} from "@/lib/studio-ui-labels";
+import {
   COMPONENT_RECIPES,
   LAYOUT_RECIPES,
   type StudioRecipe,
@@ -1157,7 +1171,7 @@ function PropertyInspector({
         <PanelHeader
           icon={<FileText size={17} />}
           title="页面属性"
-          subtitle={`${selection.slide.type} · ${selection.slide.elements.length} 个元素`}
+          subtitle={`${studioSlideTypeLabel(selection.slide.type)} · ${selection.slide.elements.length} 个元素`}
         />
         <div className="inspector-section">
           <InspectorField label="页面名称">
@@ -1191,7 +1205,9 @@ function PropertyInspector({
                 }
                 disabled
               >
-                <option>{selection.slide.type}</option>
+                <option value={selection.slide.type}>
+                  {studioSlideTypeLabel(selection.slide.type)}
+                </option>
               </select>
             </InspectorField>
           </div>
@@ -1323,15 +1339,17 @@ function PropertyInspector({
                 update(["role"], event.target.value, "修改区块角色")
               }
             >
-              {[
+              {([
                 "hero",
                 "content",
                 "evidence",
                 "transition",
                 "closing",
                 "custom",
-              ].map((role) => (
-                <option key={role}>{role}</option>
+              ] as const).map((role) => (
+                <option key={role} value={role}>
+                  {studioSectionRoleLabel(role)}
+                </option>
               ))}
             </select>
           </InspectorField>
@@ -1393,7 +1411,7 @@ function PropertyInspector({
                   update(["kind"], event.target.value, "修改板块类型")
                 }
               >
-                {[
+                {([
                   "header",
                   "content",
                   "media",
@@ -1401,8 +1419,10 @@ function PropertyInspector({
                   "footer",
                   "group",
                   "custom",
-                ].map((kind) => (
-                  <option key={kind}>{kind}</option>
+                ] as const).map((kind) => (
+                  <option key={kind} value={kind}>
+                    {studioBlockKindLabel(kind)}
+                  </option>
                 ))}
               </select>
             </InspectorField>
@@ -1413,9 +1433,11 @@ function PropertyInspector({
                   update(["layout"], event.target.value, "修改板块布局")
                 }
               >
-                {["absolute", "horizontal", "vertical", "grid"].map(
+                {(["absolute", "horizontal", "vertical", "grid"] as const).map(
                   (layout) => (
-                    <option key={layout}>{layout}</option>
+                    <option key={layout} value={layout}>
+                      {studioBlockLayoutLabel(layout)}
+                    </option>
                   ),
                 )}
               </select>
@@ -1467,7 +1489,7 @@ function PropertyInspector({
       <PanelHeader
         icon={elementIcon(element.type, 17)}
         title={element.name}
-        subtitle={`${element.type} · ${element.id.slice(-8)}`}
+        subtitle={`${studioElementTypeLabel(element.type)} · ${element.id.slice(-8)}`}
       />
       <div className="inspector-section">
         <h3>对象</h3>
@@ -1623,7 +1645,7 @@ function PropertyInspector({
                   update(["shape"], event.target.value, "切换形状")
                 }
               >
-                {[
+                {([
                   "rectangle",
                   "rounded-rectangle",
                   "ellipse",
@@ -1631,8 +1653,10 @@ function PropertyInspector({
                   "arrow",
                   "triangle",
                   "hexagon",
-                ].map((shape) => (
-                  <option key={shape}>{shape}</option>
+                ] as const).map((shape) => (
+                  <option key={shape} value={shape}>
+                    {SHAPE_LABELS[shape]}
+                  </option>
                 ))}
               </select>
             </InspectorField>
@@ -1677,8 +1701,10 @@ function PropertyInspector({
                   update(["fit"], event.target.value, "修改图片适配")
                 }
               >
-                {["cover", "contain", "fill"].map((fit) => (
-                  <option key={fit}>{fit}</option>
+                {(["cover", "contain", "fill"] as const).map((fit) => (
+                  <option key={fit} value={fit}>
+                    {IMAGE_FIT_LABELS[fit]}
+                  </option>
                 ))}
               </select>
             </InspectorField>
@@ -2223,9 +2249,11 @@ function ChartInspector({
               update(["chartType"], event.target.value, "切换图表类型")
             }
           >
-            {["bar", "column", "line", "area", "pie", "doughnut"].map(
+            {(["bar", "column", "line", "area", "pie", "doughnut"] as const).map(
               (type) => (
-                <option key={type}>{type}</option>
+                <option key={type} value={type}>
+                  {CHART_TYPE_LABELS[type]}
+                </option>
               ),
             )}
           </select>
@@ -2690,7 +2718,7 @@ function LayersPanel({
             <ListTree size={14} />
             <span>
               <b>{section.name}</b>
-              <small>{section.role}</small>
+              <small>{studioSectionRoleLabel(section.role)}</small>
             </span>
           </button>
           {!collapsed.has(section.id)
@@ -2717,7 +2745,7 @@ function LayersPanel({
                     <Box size={14} />
                     <span>
                       <b>{block.name}</b>
-                      <small>{block.kind}</small>
+                      <small>{studioBlockKindLabel(block.kind)}</small>
                     </span>
                     {block.locked ? <Lock size={11} /> : null}
                   </button>
@@ -2743,7 +2771,7 @@ function LayersPanel({
                             {elementIcon(element.type)}
                             <span>
                               <b>{element.name}</b>
-                              <small>{element.type}</small>
+                              <small>{studioElementTypeLabel(element.type)}</small>
                             </span>
                             {element.locked ? (
                               <Lock size={11} />
@@ -3094,7 +3122,7 @@ function InsertPanel({
               <span>
                 <b>{asset.name}</b>
                 <small>
-                  {asset.kind} · {asset.license || "未标许可"}
+                  {studioAssetKindLabel(asset.kind)} · {asset.license || "未标许可"}
                 </small>
               </span>
               <Plus size={14} />
@@ -3667,7 +3695,7 @@ function AiPanel({
       <PanelHeader
         icon={<WandSparkles size={17} />}
         title="AI 对话编辑"
-        subtitle={`${provider.provider === "local" ? "本地确定性模式" : provider.provider} · 对话生成提案，不会静默改稿`}
+        subtitle={`${provider.provider === "local" ? "本地确定性模式" : studioProviderLabel(provider.provider)} · 对话生成提案，不会静默改稿`}
       />
       <div className="ai-context-chip">
         <span>
@@ -3725,7 +3753,7 @@ function AiPanel({
           {["deck", "story", "slide", "section", "block", "element", "template", "qa"].map(
             (item) => (
               <option key={item} value={item}>
-                {item}
+                {studioAiScopeLabel(item as StudioAiScope)}
               </option>
             ),
           )}
@@ -3752,7 +3780,7 @@ function AiPanel({
             <header>
               <b>{message.role === "user" ? "你" : message.role === "assistant" ? "AI" : "系统"}</b>
               {message.request ? <span>{message.request.targetLabel}</span> : null}
-              {message.provider ? <span>{message.provider}</span> : null}
+              {message.provider ? <span>{studioProviderLabel(message.provider)}</span> : null}
             </header>
             <p>{message.content}</p>
             {message.request?.attachmentNames?.length ? (
@@ -3799,7 +3827,7 @@ function AiPanel({
           </div>
           <div className="proposal-meta">
             <span>置信度 {Math.round(proposal.value.confidence * 100)}%</span>
-            <span>{proposal.provider}</span>
+            <span>{studioProviderLabel(proposal.provider)}</span>
             <span>{proposal.value.operations.length} 项变更</span>
           </div>
           {proposal.value.risks.length ? (
@@ -4135,7 +4163,7 @@ function QaPanel({
               <div>
                 <b>{issue.message}</b>
                 <small>
-                  {issue.code} ·{" "}
+                  {studioQaCodeLabel(issue.code)} ·{" "}
                   {issue.elementId
                     ? `元素 ${issue.elementId.slice(-6)}`
                     : "页面"}
@@ -4148,7 +4176,7 @@ function QaPanel({
           <div className="qa-clean">
             <Check size={22} />
             <b>未发现质量问题</b>
-            <p>对象级检查已通过；导出引擎会生成安全的 OOXML 包，仓库冒烟测试覆盖包级结构。</p>
+            <p>对象级检查已通过；导出引擎还会检查演示文件内部结构。</p>
           </div>
         )}
       </div>
@@ -5818,7 +5846,7 @@ export function StudioEditor({
             </span>
           )}
           <span>选中对象后可在右侧精调，也可按 Ctrl+D 复制</span>
-          <span>QA {qa.score} / 100</span>
+          <span>质量 {qa.score} / 100</span>
         </div>
       </section>
       {rightOpen ? (
@@ -5843,7 +5871,7 @@ export function StudioEditor({
               onClick={() => setRightTab("qa")}
             >
               <Gauge size={15} />
-              QA
+              质检
               <span className={qa.summary.errors ? "error" : ""}>
                 {qa.summary.errors + qa.summary.warnings}
               </span>

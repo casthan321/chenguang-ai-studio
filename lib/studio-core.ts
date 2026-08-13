@@ -36,6 +36,7 @@ import {
   normalizeStudioPlaybackSettings,
   normalizeStudioSlideTransition,
 } from "./studio-motion";
+import { composeStudioVisuals } from "./visual-composer";
 
 export const STUDIO_CANVAS = Object.freeze({
   width: 13.333,
@@ -1239,6 +1240,77 @@ function themeFromTemplate(
       },
     ],
   };
+  const profile = template.studioDesignSystem?.styleProfile;
+  if (profile) {
+    const margin = safeNumber(profile.geometry.safeMargin, 0.65, 0.2, 2);
+    const gutter = safeNumber(profile.geometry.gutter, 0.35, 0.08, 1.5);
+    const radius = safeNumber(profile.geometry.cornerRadius, 0.08, 0, 0.8);
+    const railWidth = Math.max(0.08, Math.min(0.3, gutter * 0.45));
+    const accentRail: StudioElement = {
+      ...baseElement(
+        `${id}-style-accent-rail`,
+        "风格强调线",
+        "shape",
+        {
+          x: margin,
+          y: Math.max(0.25, margin * 0.7),
+          width: Math.max(1.4, Math.min(canvas.width * 0.18, 2.6)),
+          height: railWidth,
+        },
+        "decorative",
+        undefined,
+        1,
+      ),
+      type: "shape",
+      shape: radius > 0.04 ? "rounded-rectangle" : "rectangle",
+      locked: true,
+      style: {
+        fill: solidFill(profile.palette.accent),
+        cornerRadius: radius,
+      },
+      tokenBindings: { fillColor: "accent" },
+      metadata: {
+        generatedFromStyleProfile: true,
+        styleProfileProvenance: profile.provenance,
+      },
+    };
+    theme.masters[0].elements.push(accentRail);
+    theme.metadata = {
+      ...(theme.metadata ?? {}),
+      styleProfileVersion: profile.schemaVersion,
+      styleProfileProvenance: profile.provenance,
+      safeMargin: margin,
+      gutter,
+      cornerRadius: radius,
+      chartColors: profile.chartColors,
+      imageTreatment: profile.imageTreatment,
+      iconStyle: profile.iconStyle,
+      designRules: profile.rules,
+    };
+    theme.layouts = theme.layouts.map((layout) => ({
+      ...layout,
+      regions: layout.regions.map((region) => ({
+        ...region,
+        textStyle:
+          region.role === "title"
+            ? {
+                ...region.textStyle,
+                fontFamily: profile.typography.headingFont,
+                fontSize:
+                  layout.category === "cover"
+                    ? profile.typography.titleSize
+                    : profile.typography.headingSize,
+                lineHeight: profile.typography.lineHeight,
+              }
+            : {
+                ...region.textStyle,
+                fontFamily: profile.typography.bodyFont,
+                fontSize: profile.typography.bodySize,
+                lineHeight: profile.typography.lineHeight,
+              },
+      })),
+    }));
+  }
   if (
     Math.abs(canvas.width - STUDIO_CANVAS.width) > 0.001 ||
     Math.abs(canvas.height - STUDIO_CANVAS.height) > 0.001
@@ -2585,7 +2657,7 @@ export function createStudioDocument(
     typeof globalThis.crypto?.randomUUID === "function"
       ? globalThis.crypto.randomUUID()
       : `${now}:${Math.random().toString(36).slice(2)}`;
-  return normalizeStudioDocument({
+  const normalized = normalizeStudioDocument({
     schemaVersion: "1.0",
     id: createStableId("deck", `${deck.title}:${documentNonce}`),
     title: deck.title,
@@ -2615,6 +2687,12 @@ export function createStudioDocument(
     generation: defaultGeneration(deck),
     legacy: { deck: safeClone(deck), template: safeClone(template) },
   });
+  return normalizeStudioDocument(
+    composeStudioVisuals(normalized, deck, {
+      templateStyle: template.style,
+      templateSourceKind: template.source.kind,
+    }),
+  );
 }
 
 function normalizeBlock(

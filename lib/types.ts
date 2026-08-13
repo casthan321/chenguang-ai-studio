@@ -189,6 +189,124 @@ export interface ImportedPptxExtractionEvidence {
   detail?: string;
 }
 
+export type TemplateStyleProvenance =
+  | "observed"
+  | "inferred"
+  | "ai-suggested"
+  | "user";
+
+export interface TemplateStyleEvidenceItem {
+  id: string;
+  provenance: "observed" | "inferred";
+  category:
+    | "color"
+    | "typography"
+    | "spacing"
+    | "shape"
+    | "line"
+    | "shadow"
+    | "background"
+    | "asset"
+    | "chart"
+    | "image";
+  summary: string;
+  /** Safe scalar observations only; never slide text, speaker notes or media. */
+  values: Record<string, string | number | boolean>;
+  sourceRefs: string[];
+}
+
+export interface TemplateStyleEvidenceBundle {
+  schemaVersion: "1.0";
+  source: "pptx" | "description";
+  pageSize: TemplatePageSize;
+  counts: {
+    slides: number;
+    masters: number;
+    layouts: number;
+    reusableDecorations: number;
+    reusableMedia: number;
+    charts: number;
+    images: number;
+  };
+  observedColors: HexColor[];
+  observedFonts: string[];
+  observedFontSizes: number[];
+  observedCornerRadii: number[];
+  observedStrokeWidths: number[];
+  items: TemplateStyleEvidenceItem[];
+  /** Explains exactly what this evidence cannot establish. */
+  limitations: string[];
+}
+
+export interface TemplateStyleProfile {
+  schemaVersion: "1.0";
+  origin: "pptx-extraction" | "description";
+  name: string;
+  summary: string;
+  moodKeywords: string[];
+  provenance: TemplateStyleProvenance;
+  confidence: number;
+  palette: TemplatePalette;
+  typography: TemplateTypography & {
+    titleSize: number;
+    headingSize: number;
+    bodySize: number;
+    captionSize: number;
+    lineHeight: number;
+  };
+  geometry: {
+    safeMargin: number;
+    gutter: number;
+    columnCount: number;
+    spacingScale: number[];
+    cornerRadius: number;
+  };
+  line: {
+    color: HexColor;
+    width: number;
+    dash: "solid" | "dash" | "dot";
+  };
+  shadow: {
+    enabled: boolean;
+    color: HexColor;
+    opacity: number;
+    blur: number;
+    offsetX: number;
+    offsetY: number;
+  };
+  background: {
+    treatment: "solid" | "alternating" | "gradient" | "image-led";
+    primary: HexColor;
+    secondary?: HexColor;
+  };
+  chartColors: HexColor[];
+  imageTreatment: {
+    fit: "cover" | "contain";
+    cornerRadius: number;
+    overlayColor?: HexColor;
+    overlayOpacity: number;
+    focalPoint: "center" | "face-aware" | "subject-aware";
+  };
+  iconStyle: {
+    treatment: "outline" | "filled" | "duotone" | "mixed";
+    color: HexColor;
+    strokeWidth: number;
+  };
+  reusableAssetRefs: Array<{
+    id: string;
+    kind: "logo" | "icon" | "decoration" | "media";
+    provenance: "observed";
+  }>;
+  rules: string[];
+  evidence: TemplateStyleEvidenceItem[];
+  assistance: {
+    mode: "local" | "ai";
+    provider?: string;
+    model?: string;
+    warning?: string;
+  };
+}
+
 /**
  * Optional lossless Studio payload. `layouts` is intentionally also available
  * without a full Studio theme so a safely inferred PPTX can become editable
@@ -203,6 +321,8 @@ export interface TemplateStudioDesignSystem {
   /** Inert OOXML-derived inventory used by the extraction workbench. */
   importedMasters?: ImportedPptxMasterSummary[];
   extractionEvidence?: ImportedPptxExtractionEvidence[];
+  /** Complete, editable visual style profile. Inferred and AI fields retain provenance. */
+  styleProfile?: TemplateStyleProfile;
 }
 
 export interface Template {

@@ -96,7 +96,15 @@ import {
   savingSaveState,
   type DocumentSaveState,
 } from "@/lib/ux-reliability";
-import { CreationWizard, type CreationBrief } from "./CreationWizard";
+import {
+  createOneClickCreationBrief,
+  CreationWizard,
+  type CreationBrief,
+} from "./CreationWizard";
+import {
+  AiTemplateCreator,
+  type TemplateAiProviderSettings,
+} from "./AiTemplateWorkbench";
 import {
   StudioEditor,
   type StudioProviderSettings,
@@ -298,7 +306,7 @@ function TemplateArtwork({
       }}
       aria-label={`${template.name} 模板预览`}
     >
-      <div className="template-kicker">PRESENTATION / 01</div>
+      <div className="template-kicker">演示模板 / 01</div>
       <div className="template-art-main">
         <span className="template-rule" />
         <strong>
@@ -306,7 +314,7 @@ function TemplateArtwork({
           <br />
           被看见
         </strong>
-        <p>Beautiful ideas, beautifully told.</p>
+        <p>让好想法被清晰、漂亮地表达。</p>
       </div>
       <div className="template-orbit" />
       <div className="template-number">01</div>
@@ -403,6 +411,7 @@ function HomeView({
   selectedScenario,
   setSelectedScenario,
   onCreate,
+  onOneClickCreate,
   onTemplates,
   onImport,
   onWorkbook,
@@ -413,6 +422,7 @@ function HomeView({
   selectedScenario: string;
   setSelectedScenario: (value: string) => void;
   onCreate: () => void;
+  onOneClickCreate: () => void;
   onTemplates: () => void;
   onImport: () => void;
   onWorkbook: () => void;
@@ -480,8 +490,16 @@ function HomeView({
                   ))}
                 </select>
               </div>
-              <Button variant="primary" onClick={onCreate}>
-                打开专业向导
+              <Button
+                variant="primary"
+                onClick={onOneClickCreate}
+                disabled={!topic.trim()}
+              >
+                一键生成完整 PPT
+                <Sparkles size={17} />
+              </Button>
+              <Button variant="secondary" onClick={onCreate}>
+                高级设置
                 <ArrowRight size={17} />
               </Button>
             </div>
@@ -506,8 +524,8 @@ function HomeView({
               <i />
               <i />
               <i />
-              <span>呈光 Studio</span>
-              <b>QA 92</b>
+              <span>呈光编辑工作台</span>
+              <b>质检 92</b>
             </div>
             <div className="studio-preview-grid">
               <aside>
@@ -521,7 +539,7 @@ function HomeView({
               </aside>
               <main>
                 <div className="preview-canvas-pro">
-                  <span className="preview-label">KEY INSIGHT</span>
+                  <span className="preview-label">关键洞察</span>
                   <h2>增长来自更清晰的选择</h2>
                   <p>把复杂信息转化为一个可执行的结论。</p>
                   <div className="preview-metric">
@@ -572,7 +590,7 @@ function HomeView({
           <div className="preview-float-card float-qa">
             <Check size={16} />
             <span>
-              <b>导出 QA 通过</b>
+              <b>导出质检通过</b>
               <small>无越界 · 无低对比度</small>
             </span>
           </div>
@@ -589,7 +607,7 @@ function HomeView({
       <section className="feature-system">
         <div className="section-heading">
           <div>
-            <span className="section-kicker">ONE SYSTEM, EVERY DETAIL</span>
+            <span className="section-kicker">一套系统，掌控每个细节</span>
             <h2>新手够简单，专家够深入</h2>
           </div>
         </div>
@@ -639,8 +657,10 @@ function Layers3Icon() {
 function TemplateMarket({
   templates,
   selectedId,
+  provider,
   onSelect,
   onUse,
+  onTemplateCreated,
   onDownload,
   onCatalogUse,
   onImportClick,
@@ -648,8 +668,10 @@ function TemplateMarket({
 }: {
   templates: Template[];
   selectedId: string;
+  provider: TemplateAiProviderSettings;
   onSelect: (id: string) => void;
   onUse: (id: string) => void;
+  onTemplateCreated: (template: Template) => void;
   onDownload: (template: Template) => void;
   onCatalogUse: (result: StudioCatalogSearchResult) => void;
   onImportClick: () => void;
@@ -767,6 +789,16 @@ function TemplateMarket({
           视觉风格
         </button>
       </div>
+      {kind === "templates" && templates.length ? (
+        <AiTemplateCreator
+          baseTemplate={
+            templates.find((template) => template.id === selectedId) ||
+            templates[0]
+          }
+          provider={provider}
+          onCreate={onTemplateCreated}
+        />
+      ) : null}
       <div className="market-toolbar">
         <label className="search-box">
           <Search size={18} />
@@ -934,10 +966,10 @@ function Library({
             <article key={project.id} className="project-card">
               <button className="project-open" onClick={() => onOpen(project)}>
                 <div className="project-cover">
-                  <span>呈光 STUDIO</span>
+                  <span>呈光编辑工作台</span>
                   <h3>{project.title}</h3>
                   <small>{project.centralTakeaway}</small>
-                  <em>QA {project.qaScore}</em>
+                  <em>质量 {project.qaScore}</em>
                 </div>
                 <div className="project-details">
                   <div>
@@ -1262,15 +1294,17 @@ function SettingsView({
                             })
                           }
                         >
-                          {[
-                            "none",
-                            "low",
-                            "medium",
-                            "high",
-                            "xhigh",
-                            "max",
-                          ].map((item) => (
-                            <option key={item}>{item}</option>
+                          {([
+                            ["none", "关闭"],
+                            ["low", "较低"],
+                            ["medium", "均衡"],
+                            ["high", "较高"],
+                            ["xhigh", "超高"],
+                            ["max", "最高"],
+                          ] as const).map(([value, label]) => (
+                            <option key={value} value={value}>
+                              {label}
+                            </option>
                           ))}
                         </select>
                       </label>
@@ -1434,7 +1468,7 @@ function SettingsView({
             <>
               <div className="settings-section-title">
                 <h2>导出默认值</h2>
-                <p>导出始终保留可编辑对象，并运行 QA。</p>
+                <p>导出始终保留可编辑对象，并运行质量检查。</p>
               </div>
               <div className="settings-options">
                 <label aria-label="保留讲者备注">
@@ -1453,7 +1487,7 @@ function SettingsView({
                     <small>写入每页 PowerPoint Notes</small>
                   </span>
                 </label>
-                <label aria-label="阻断严重 QA 问题">
+                <label aria-label="阻断严重质量问题">
                   <input
                     type="checkbox"
                     checked={settings.blockExportOnQa}
@@ -1465,7 +1499,7 @@ function SettingsView({
                     }
                   />
                   <span>
-                    <b>阻断严重 QA 问题</b>
+                    <b>阻断严重质量问题</b>
                     <small>存在越界、低对比度或空关键对象时要求确认</small>
                   </span>
                 </label>
@@ -1484,8 +1518,8 @@ function SettingsView({
                     <FileText />
                   </span>
                   <div>
-                    <b>Presentation</b>
-                    <small>生成、校验与导出已启用；Studio 编辑器提供实时预览</small>
+                    <b>演示文稿</b>
+                    <small>生成、校验与导出已启用；对象编辑器提供实时预览</small>
                   </div>
                   <em>已启用</em>
                 </article>
@@ -1494,7 +1528,7 @@ function SettingsView({
                     <Grid3X3 />
                   </span>
                   <div>
-                    <b>Workbook / Excel</b>
+                    <b>工作簿 / Excel</b>
                     <small>预算、项目计划与数据分析已接入；可编辑单元格、公式、图表并导出 XLSX</small>
                   </div>
                   <em>已启用</em>
@@ -1504,7 +1538,7 @@ function SettingsView({
                     <FilePlus2 />
                   </span>
                   <div>
-                    <b>Document / Report</b>
+                    <b>文档 / 报告</b>
                     <small>共用 Artifact 注册、校验与导出契约；后续可独立接入文档生成器</small>
                   </div>
                   <em>架构就绪</em>
@@ -1521,9 +1555,11 @@ function SettingsView({
 function ImportDialog({
   onClose,
   onImported,
+  provider,
 }: {
   onClose: () => void;
   onImported: (result: PreparedPptxImport, openDocument: boolean) => void;
+  provider: TemplateAiProviderSettings;
 }) {
   const inputRef = useRef<HTMLInputElement>(null);
   const requestEpochRef = useRef(0);
@@ -1789,6 +1825,7 @@ function ImportDialog({
             <TemplateImportWorkbench
               imported={prepared.templateResult}
               sourceDocument={prepared.sourceDocument}
+              provider={provider}
               onSave={(template) =>
                 onImported(
                   {
@@ -1932,7 +1969,7 @@ function ExportDialog({
         </button>
         <div className={`export-score ${report.passed ? "passed" : "warning"}`}>
           <strong>{report.score}</strong>
-          <span>导出 QA</span>
+          <span>导出质检</span>
         </div>
         <h2>{report.passed ? "演示稿可以交付" : "导出前建议处理问题"}</h2>
         <p>
@@ -1963,7 +2000,7 @@ function ExportDialog({
         ) : (
           <div className="export-clean">
             <Check size={17} />
-            对象级 QA 未发现问题
+            对象级质量检查未发现问题
           </div>
         )}
         <div className="export-assurances">
@@ -3193,6 +3230,22 @@ export function ChenguangApp() {
       });
     }
   };
+  const handleAiTemplateCreated = (template: Template) => {
+    const next = [
+      template,
+      ...customTemplates.filter((item) => item.id !== template.id),
+    ];
+    setCustomTemplates(next);
+    setSelectedTemplateId(template.id);
+    const warning = persistPersonalTemplates(next);
+    setToast({
+      title: warning ? "模板已生成，当前仅保留在会话" : "AI 个人模板已保存",
+      message:
+        warning ||
+        "完整风格档案已进入“我的模板”：颜色、字体、间距、图片、图表和图标规则都可继续编辑。",
+      tone: warning ? "warning" : "success",
+    });
+  };
 
   if (view === "template-designer" && studioDocument)
     return (
@@ -3346,6 +3399,17 @@ export function ChenguangApp() {
             if (!topic.trim()) setTopic("关键决策提案");
             setWizardOpen(true);
           }}
+          onOneClickCreate={() => {
+            if (!topic.trim()) return;
+            setWizardOpen(true);
+            void generate(
+              createOneClickCreationBrief({
+                topic,
+                scenarioId: selectedScenario,
+                language: provider.defaultLanguage,
+              }),
+            );
+          }}
           onTemplates={() => setView("templates")}
           onImport={() => setImportOpen(true)}
           onWorkbook={() => setView("workbook")}
@@ -3356,7 +3420,13 @@ export function ChenguangApp() {
         <TemplateMarket
           templates={templates}
           selectedId={selectedTemplateId}
+          provider={
+            provider.privacyMode === "strict"
+              ? { provider: "local" }
+              : provider
+          }
           onSelect={setSelectedTemplateId}
+          onTemplateCreated={handleAiTemplateCreated}
           onDownload={downloadTemplate}
           onUse={(id) => {
             setSelectedTemplateId(id);
@@ -3535,6 +3605,11 @@ export function ChenguangApp() {
         <ImportDialog
           onClose={() => setImportOpen(false)}
           onImported={handleImported}
+          provider={
+            provider.privacyMode === "strict"
+              ? { provider: "local" }
+              : provider
+          }
         />
       ) : null}
       {githubOpen ? (

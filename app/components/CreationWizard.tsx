@@ -111,6 +111,33 @@ const DEFAULT_BRIEF: CreationBrief = {
   visualAssets: [],
 };
 
+/**
+ * Beginner-friendly one-click brief. The same structured generation pipeline
+ * is used; only the advanced decisions are filled with safe defaults.
+ */
+export function createOneClickCreationBrief(input: {
+  topic: string;
+  scenarioId?: string;
+  language?: "zh" | "en";
+}): CreationBrief {
+  const scenario = SCENE_CATEGORIES.find(
+    (item) =>
+      item.id === input.scenarioId || item.slug === input.scenarioId,
+  );
+  return {
+    ...DEFAULT_BRIEF,
+    topic: input.topic.trim() || "关键决策提案",
+    scenarioId: scenario?.id ?? DEFAULT_BRIEF.scenarioId,
+    language: input.language ?? DEFAULT_BRIEF.language,
+    slideCount: scenario?.recommendedSlides.ideal ?? DEFAULT_BRIEF.slideCount,
+    durationMinutes:
+      scenario?.recommendedDurationMinutes.ideal ??
+      DEFAULT_BRIEF.durationMinutes,
+    sourceAttachments: [],
+    visualAssets: [],
+  };
+}
+
 const PROFILE_EFFECTS: Record<GenerationProfileId, string> = {
   speed: "精简要点 · 简短视觉与备注",
   balanced: "标准要点 · 实用视觉与备注",

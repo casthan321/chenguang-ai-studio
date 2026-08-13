@@ -9,10 +9,14 @@ import tseslint from "typescript-eslint";
 
 const eslintConfig = defineConfig([
   globalIgnores([
+    ".codex-tmp/**",
     ".next/**",
+    ".vinext/**",
     "dist/**",
+    "outputs/**",
     "out/**",
     "build/**",
+    "work/**",
     "next-env.d.ts",
   ]),
   eslint.configs.recommended,

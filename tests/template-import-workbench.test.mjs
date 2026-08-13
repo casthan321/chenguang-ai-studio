@@ -52,7 +52,7 @@ test("template extraction gate requires real structure, layout selection and fou
     "utf8",
   );
   for (const contract of [
-    "OOXML 结构预览",
+    "文件结构预览",
     "母版清单",
     "选择要保存的版式",
     "保存前代表页试套用",

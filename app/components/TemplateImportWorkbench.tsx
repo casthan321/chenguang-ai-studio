@@ -15,6 +15,11 @@ import {
   createImportedTemplateRepresentativeDocument,
   finalizeImportedTemplate,
 } from "@/lib/studio-template";
+import {
+  applyStyleProfileToTemplate,
+  buildTemplateStyleEvidence,
+  createLocalExtractedStyleProfile,
+} from "@/lib/template-style-intelligence";
 import type { StudioDocument } from "@/lib/studio-types";
 import type {
   ImportedPptxLayoutSummary,
@@ -25,6 +30,10 @@ import type {
   TemplatePageSize,
 } from "@/lib/types";
 import { StudioCanvasThumbnail } from "./StudioCanvas";
+import {
+  TemplateStyleProfileEditor,
+  type TemplateAiProviderSettings,
+} from "./AiTemplateWorkbench";
 
 function cssColor(value: string | undefined, fallback: string): string {
   if (!value || !/^[#]?[0-9a-f]{6}$/i.test(value)) return fallback;
@@ -231,7 +240,7 @@ export function TemplateStructuralPreview({
           此结构没有可安全渲染的对象
         </span>
       ) : null}
-      <span className="template-preview-mode-badge">OOXML 结构预览</span>
+      <span className="template-preview-mode-badge">文件结构预览</span>
     </div>
   );
 }
@@ -239,13 +248,22 @@ export function TemplateStructuralPreview({
 export function TemplateImportWorkbench({
   imported,
   sourceDocument,
+  provider = { provider: "local" },
   onSave,
 }: {
   imported: ImportedTemplateResult;
   sourceDocument?: StudioDocument;
+  provider?: TemplateAiProviderSettings;
   onSave: (template: Template) => void;
 }) {
   const [name, setName] = useState(imported.template.name);
+  const styleEvidence = useMemo(
+    () => buildTemplateStyleEvidence(imported, sourceDocument),
+    [imported, sourceDocument],
+  );
+  const [styleProfile, setStyleProfile] = useState(() =>
+    createLocalExtractedStyleProfile(imported, styleEvidence),
+  );
   const observedLayoutIds = useMemo(
     () =>
       imported.metadata.inferredLayouts
@@ -259,14 +277,18 @@ export function TemplateImportWorkbench({
   const [error, setError] = useState("");
   const selectedTemplate = useMemo(() => {
     try {
-      return finalizeImportedTemplate(imported, {
+      const finalized = finalizeImportedTemplate(imported, {
         name,
         layoutIds: selectedLayoutIds,
+      });
+      return applyStyleProfileToTemplate(finalized, styleProfile, {
+        id: finalized.id,
+        name,
       });
     } catch {
       return null;
     }
-  }, [imported, name, selectedLayoutIds]);
+  }, [imported, name, selectedLayoutIds, styleProfile]);
   const representative = useMemo(
     () =>
       selectedTemplate
@@ -341,9 +363,14 @@ export function TemplateImportWorkbench({
           }。`,
         );
       }
-      const template = finalizeImportedTemplate(imported, {
+      const finalized = finalizeImportedTemplate(imported, {
         name,
         layoutIds: selectedLayoutIds,
+      });
+      const template = applyStyleProfileToTemplate(finalized, styleProfile, {
+        id: finalized.id,
+        name,
+        userConfirmed: true,
       });
       setError("");
       onSave(template);
@@ -356,11 +383,11 @@ export function TemplateImportWorkbench({
     <section className="template-import-workbench" aria-label="模板提取工作台">
       <header className="template-import-header">
         <div>
-          <span className="eyebrow">TEMPLATE EXTRACTION GATE</span>
-          <h3>先核对真实结构，再保存个人模板</h3>
+          <span className="eyebrow">智能模板提取</span>
+          <h3>上传后自动归纳风格，一键保存个人模板</h3>
           <p>
-            母版、版式、占位区与主题令牌来自已安全验证的 PPTX；复杂艺术只显示结构边界，
-            不会用通用示意图冒充原稿。
+            系统会保留源稿的色彩、字体、背景、间距、圆角、线条、图表色、图片处理与安全装饰；
+            AI 推断会明确标注，不会冒充已经看见的视觉。
           </p>
         </div>
         <label className="template-name-field">
@@ -463,6 +490,23 @@ export function TemplateImportWorkbench({
           {!Object.keys(imported.metadata.themeColors).length ? <small>未观察到主题色</small> : null}
         </div>
       </div>
+
+      <TemplateStyleProfileEditor
+        profile={styleProfile}
+        evidence={styleEvidence}
+        provider={provider}
+        onChange={(next) => {
+          setStyleProfile(next);
+          setName(next.name);
+          setError("");
+        }}
+      />
+
+      <details className="template-technical-details">
+        <summary>
+          <span><ScanSearch size={17} /><b>高级核对：母版、版式与证据</b></span>
+          <small>默认智能选择已可直接保存；只有需要精确控制时才展开</small>
+        </summary>
 
       {sourceDocument?.slides.length ? (
         <section className="template-source-reference" aria-label="源页面参考">
@@ -676,6 +720,7 @@ export function TemplateImportWorkbench({
           </details>
         ))}
       </div>
+      </details>
 
       {error ? <div className="template-save-error" role="alert"><AlertTriangle size={17} />{error}</div> : null}
       <footer className="template-import-footer">
@@ -688,7 +733,8 @@ export function TemplateImportWorkbench({
         </span>
         <button type="button" className="button button-primary" onClick={save} disabled={!previewReady}>
           <Check size={17} />
-          通过四类试套用并保存模板
+          一键确认并保存风格模板
+          <span className="sr-only">通过四类试套用并保存模板</span>
         </button>
       </footer>
     </section>

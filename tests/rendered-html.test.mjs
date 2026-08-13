@@ -19,7 +19,8 @@ test("server-renders the finished Chenguang product", async () => {
   const html = await response.text();
   assert.match(html, /<title>呈光 AI Studio｜每个细节都可控的 AI 演示工作台<\/title>/);
   assert.match(html, /从故事线到每个元素/);
-  assert.match(html, /打开专业向导/);
+  assert.match(html, /一键生成完整 PPT/);
+  assert.match(html, /高级设置/);
   assert.match(html, /模板与版式/);
   assert.doesNotMatch(html, /codex-preview|Your site is taking shape|react-loading-skeleton/i);
 });

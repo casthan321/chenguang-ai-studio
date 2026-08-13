@@ -28,6 +28,10 @@ import type {
 } from "@/lib/studio-types";
 import { bindDefaultStudioTokens } from "@/lib/studio-tokens";
 import {
+  studioElementTypeLabel,
+  studioRegionRoleLabel,
+} from "@/lib/studio-ui-labels";
+import {
   commitHexDraft,
   sanitizeHexDraft,
 } from "@/lib/ux-reliability";
@@ -505,7 +509,7 @@ function ThemePanel({
           }}
         >
           <span style={{ color: color(draft.theme.colors.primary) }}>
-            PRESENTATION SYSTEM / 01
+            演示设计系统 / 01
           </span>
           <h2 style={{ fontFamily: draft.theme.fonts.heading }}>
             每一页都有清晰结论
@@ -757,7 +761,7 @@ function LayoutPanel({
               }}
             >
               <span>{region.name}</span>
-              <small>{region.role}</small>
+              <small>{studioRegionRoleLabel(region.role)}</small>
             </div>
           ))}
         </div>
@@ -812,9 +816,11 @@ function LayoutPanel({
                     }))
                   }
                 >
-                  {["title", "body", "media", "data", "footer", "custom"].map(
+                  {(["title", "body", "media", "data", "footer", "custom"] as const).map(
                     (role) => (
-                      <option key={role}>{role}</option>
+                      <option key={role} value={role}>
+                        {studioRegionRoleLabel(role)}
+                      </option>
                     ),
                   )}
                 </select>
@@ -883,7 +889,7 @@ function LayoutPanel({
                         }))
                       }
                     />
-                    {type}
+                    {studioElementTypeLabel(type)}
                   </label>
                 ))}
               </div>
@@ -1137,7 +1143,7 @@ function CollectionPanel({
               >
                 {ELEMENT_TYPES.map((type) => (
                   <option key={type} value={type}>
-                    {type}
+                    {studioElementTypeLabel(type)}
                   </option>
                 ))}
               </select>
@@ -1168,7 +1174,7 @@ function CollectionPanel({
                     <span>
                       <b>{element.name}</b>
                       <small>
-                        {element.type} · z {element.zIndex}
+                        {studioElementTypeLabel(element.type)} · 层级 {element.zIndex}
                       </small>
                     </span>
                     <button
@@ -1468,7 +1474,7 @@ function CollectionPanel({
                           })
                         }
                       />
-                      {type}
+                      {studioElementTypeLabel(type)}
                     </label>
                   ))}
                 </div>
