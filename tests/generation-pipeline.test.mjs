@@ -586,7 +586,7 @@ test("a DeepSeek-shaped provider response completes DeckSpec to QA-clean editabl
     const response = await POST(deepSeekRouteRequest());
     const payload = await response.json();
 
-    assert.equal(response.status, 200);
+    assert.equal(response.status, 200, JSON.stringify(payload));
     assert.equal(calls, 1, "one deck must consume exactly one provider request");
     assert.equal(outboundUrl, "https://api.deepseek.com/v1/chat/completions");
     assert.equal(outboundHeaders.get("authorization"), "Bearer test-only-not-a-real-key");

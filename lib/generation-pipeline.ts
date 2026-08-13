@@ -79,6 +79,7 @@ export interface GenerationPipelineOptions {
   requestedProvider?: ProviderType;
   capabilities?: PerformedGenerationCapabilities;
   fallbackReason?: string;
+  briefRepairSummary?: string;
 }
 
 export interface GenerationPipelineResult {
@@ -372,6 +373,139 @@ export function evaluateBriefAlignment(
     desiredOutcomeScore,
     failedAnchors,
   };
+}
+
+function codePointSlice(value: string, maxLength: number): string {
+  return Array.from(value).slice(0, maxLength).join("");
+}
+
+function briefAnchorPoints(
+  label: string,
+  value: string,
+  maxPointLength = 300,
+): string[] {
+  const characters = Array.from(value.trim());
+  const firstCapacity = Math.max(1, maxPointLength - Array.from(`${label}：`).length);
+  const points: string[] = [];
+  let cursor = 0;
+  while (cursor < characters.length && points.length < 3) {
+    const capacity = points.length === 0 ? firstCapacity : maxPointLength;
+    const chunk = characters.slice(cursor, cursor + capacity).join("");
+    points.push(points.length === 0 ? `${label}：${chunk}` : chunk);
+    cursor += capacity;
+  }
+  return points;
+}
+
+function repairMissingBriefAnchors(
+  deck: DeckSpec,
+  input: GenerateRequest,
+  alignment: BriefAlignmentReport,
+): { deck: DeckSpec; repaired: Array<"objective" | "desiredOutcome"> } {
+  const topicAligned =
+    alignment.topicTitleScore >= 0.32 && alignment.topicBodyScore >= 0.16;
+  if (!topicAligned) return { deck, repaired: [] };
+
+  const repairObjective =
+    Boolean(input.objective) && alignment.objectiveScore < 0.18;
+  const repairOutcome =
+    Boolean(input.desiredOutcome) && alignment.desiredOutcomeScore < 0.18;
+  if (!repairObjective && !repairOutcome) return { deck, repaired: [] };
+
+  const english = isEnglish(input);
+  const repaired = structuredClone(deck);
+  const repairedFields: Array<"objective" | "desiredOutcome"> = [];
+
+  if (repairObjective && input.objective) {
+    const contentIndex = repaired.slides.findIndex(
+      (slide, index) =>
+        index > 0 &&
+        index < repaired.slides.length - 1 &&
+        slide.type !== "cover" &&
+        slide.type !== "closing" &&
+        slide.type !== "section",
+    );
+    const fallbackIndex = Math.min(1, repaired.slides.length - 2);
+    const slide = repaired.slides[contentIndex >= 0 ? contentIndex : fallbackIndex];
+    if (slide) {
+      const label = english ? "Review objective" : "评审目标";
+      const titlePrefix = english
+        ? "This review must decide: "
+        : "本次评审必须完成：";
+      const topicPoint = english
+        ? `Scope: ${input.topic}`
+        : `主题范围：${input.topic}`;
+      const anchorPoints = briefAnchorPoints(label, input.objective);
+      const retained = slide.content.filter(
+        (point) =>
+          !anchorPoints.includes(point) &&
+          !point.includes(input.topic),
+      );
+      slide.type = "content";
+      slide.title = codePointSlice(`${titlePrefix}${input.objective}`, 160);
+      slide.takeawayHeadline = slide.title;
+      slide.purpose = codePointSlice(input.objective, 500);
+      slide.content = [topicPoint, ...anchorPoints, ...retained].slice(0, 5);
+      while (slide.content.length < 2) {
+        slide.content.push(
+          english
+            ? "Use this objective as the boundary for every recommendation."
+            : "所有建议均以该评审目标为边界。",
+        );
+      }
+      slide.evidenceStatus = "supplied";
+      repairedFields.push("objective");
+    }
+  }
+
+  if (repairOutcome && input.desiredOutcome) {
+    const closing = repaired.slides.at(-1);
+    if (closing) {
+      const label = english ? "Decision request" : "决策请求";
+      const titlePrefix = english ? "Decision required: " : "需要确认：";
+      const outcomePoints = briefAnchorPoints(label, input.desiredOutcome);
+      const objectivePoint = input.objective
+        ? codePointSlice(
+            english
+              ? `Review objective: ${input.objective}`
+              : `评审目标：${input.objective}`,
+            320,
+          )
+        : english
+          ? "Record the decision and its next action before closing the review."
+          : "在评审结束前记录决策结论与下一步。";
+      closing.type = "closing";
+      closing.title = codePointSlice(
+        `${titlePrefix}${input.desiredOutcome}`,
+        160,
+      );
+      closing.takeawayHeadline = closing.title;
+      closing.purpose = codePointSlice(input.desiredOutcome, 500);
+      closing.content = [...outcomePoints, objectivePoint].slice(0, 5);
+      while (closing.content.length < 2) {
+        closing.content.push(
+          english
+            ? "Confirm an owner and the immediate next action."
+            : "确认责任人与紧接着执行的下一步。",
+        );
+      }
+      closing.evidenceStatus = "supplied";
+      repairedFields.push("desiredOutcome");
+    }
+  }
+
+  if (repaired.story) {
+    repaired.story = {
+      ...repaired.story,
+      ...(repairObjective && input.objective
+        ? { centralClaim: codePointSlice(input.objective, 320) }
+        : {}),
+      ...(repairOutcome && input.desiredOutcome
+        ? { audienceBeliefAfter: codePointSlice(input.desiredOutcome, 320) }
+        : {}),
+    };
+  }
+  return { deck: repaired, repaired: repairedFields };
 }
 
 const INDUSTRY_EXAMPLE_TERMS = [
@@ -737,12 +871,14 @@ function reportFor(
   stages.push(
     createStage(
       "brief",
-      options.fallbackReason ? "warning" : "completed",
+      options.fallbackReason || options.briefRepairSummary ? "warning" : "completed",
       "deterministic",
       english
         ? "Normalized the audience, scope, generation profile, and delivery constraints."
         : "已规范化受众、范围、生成档位与交付约束。",
-      options.fallbackReason ? [options.fallbackReason] : [],
+      [options.fallbackReason, options.briefRepairSummary].filter(
+        (warning): warning is string => Boolean(warning),
+      ),
       [
         english
           ? "Provider credentials and secrets are excluded from the pipeline report."
@@ -753,6 +889,7 @@ function reportFor(
         profileId: policy.profileId,
         reasoning: policy.reasoning,
         customInstructionCharacters: input.customInstructions?.length ?? 0,
+        briefAnchorRepairApplied: Boolean(options.briefRepairSummary),
       },
     ),
   );
@@ -1044,10 +1181,13 @@ export async function runRemoteGenerationPipeline(
 ): Promise<GenerationPipelineResult> {
   const generated = await generateOnce();
   const policy = resolvePolicy(input);
-  const deck = validatePipelineDeck(
+  let deck = validatePipelineDeck(
     applyVisualBoundary(generated, input, policy, options.capabilities ?? {}),
     input.pageCount,
   );
+  const initialAlignment = evaluateBriefAlignment(deck, input);
+  const repair = repairMissingBriefAnchors(deck, input, initialAlignment);
+  deck = validatePipelineDeck(repair.deck, input.pageCount);
   const alignment = evaluateBriefAlignment(deck, input);
   if (!alignment.passed) {
     throw new GenerationPipelineError(
@@ -1079,6 +1219,13 @@ export async function runRemoteGenerationPipeline(
     pipeline: reportFor(input, deck, provider, {
       ...options,
       requestedProvider: options.requestedProvider ?? provider,
+      ...(repair.repaired.length
+        ? {
+            briefRepairSummary: isEnglish(input)
+              ? `The provider omitted ${repair.repaired.join(" and ")}; the exact user-supplied brief anchors were restored deterministically without another provider call.`
+              : `供应商遗漏了 ${repair.repaired.join("、")}；系统未追加模型调用，而是确定性恢复了用户原始需求锚点。`,
+          }
+        : {}),
     }),
   };
   if (!result.pipeline.quality.passed) {

@@ -221,6 +221,76 @@ test("an aligned DeepSeek response passes the same deterministic brief gate in o
   assert.equal(result.deck.title, COMMERCIAL_RELEASE_BRIEF.topic);
 });
 
+test("topic-aligned DeepSeek output with omitted objective and outcome is repaired without a second call", async () => {
+  const { POST } = await import("../app/api/generate/route.ts");
+  const topicOnlyInput = generateRequestSchema.parse({
+    topic: COMMERCIAL_RELEASE_BRIEF.topic,
+    audience: COMMERCIAL_RELEASE_BRIEF.audience,
+    pageCount: COMMERCIAL_RELEASE_BRIEF.pageCount,
+    language: "zh",
+    provider: "local",
+    sourcePolicy: "provided-only",
+  });
+  const providerDeck = runLocalGenerationPipeline(topicOnlyInput).deck;
+  const before = evaluateBriefAlignment(
+    providerDeck,
+    generateRequestSchema.parse({
+      ...COMMERCIAL_RELEASE_BRIEF,
+      provider: "deepseek",
+    }),
+  );
+  assert.equal(before.topicTitleScore, 1);
+  assert.equal(before.topicBodyScore, 1);
+  assert.ok(before.objectiveScore < 0.18);
+  assert.ok(before.desiredOutcomeScore < 0.18);
+
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls += 1;
+    return mockedDeepSeekResponse(providerDeck);
+  };
+  try {
+    const response = await POST(
+      new Request("http://localhost/api/generate", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-ai-api-key": "mock-only-key",
+        },
+        body: JSON.stringify({
+          ...COMMERCIAL_RELEASE_BRIEF,
+          provider: "deepseek",
+          providerConfig: {
+            baseUrl: "https://api.deepseek.com/v1",
+            model: "deepseek-chat",
+          },
+        }),
+      }),
+    );
+    const payload = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(payload));
+    assert.equal(calls, 1, "deterministic anchor repair must not spend another API call");
+    const outputText = JSON.stringify(payload);
+    assert.match(outputText, new RegExp(COMMERCIAL_RELEASE_BRIEF.objective));
+    assert.match(outputText, new RegExp(COMMERCIAL_RELEASE_BRIEF.desiredOutcome));
+    const firstContent = payload.slides.find(
+      (slide, index) => index > 0 && slide.type === "content",
+    );
+    assert.ok(firstContent);
+    assert.equal(firstContent.title, firstContent.takeawayHeadline);
+    assert.ok(firstContent.content.length >= 2 && firstContent.content.length <= 5);
+    const closing = payload.slides.at(-1);
+    assert.equal(closing.title, closing.takeawayHeadline);
+    assert.ok(closing.content.length >= 2 && closing.content.length <= 5);
+    const briefStage = payload.pipeline.stages.find((stage) => stage.id === "brief");
+    assert.equal(briefStage.details.briefAnchorRepairApplied, true);
+    assert.match(briefStage.warnings.join("\n"), /未追加模型调用/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test("provided-only invented industry cases are a blocking QA issue even when the topic is aligned", async () => {
   const input = generateRequestSchema.parse({
     ...COMMERCIAL_RELEASE_BRIEF,
