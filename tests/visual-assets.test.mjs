@@ -99,6 +99,88 @@ test("user descriptions deterministically match the intended slide", () => {
   assert.ok(proposal.operations.length >= 2);
 });
 
+test("new-deck placement creates an editable image-led composition instead of a small placeholder", () => {
+  const document = fixture();
+  const asset = intakeVisualAssetBytes(
+    {
+      id: "visual-commercial-hero",
+      name: "commercial-proof.png",
+      mime: "image/png",
+      userDescription:
+        "跨职能团队完成产品发布准备的真实产品界面，适合证明产品、设计与销售协作",
+      altText: "产品发布准备与协作界面",
+      usage: "evidence",
+      priority: "required",
+      scope: { kind: "slides", slideIds: ["slide-team"] },
+      crop: { left: 0.02, top: 0.01, right: 0.03, bottom: 0.04 },
+      focalPoint: { x: 0.72, y: 0.46 },
+    },
+    imageBytes,
+  );
+  const before = JSON.stringify(document);
+  const proposal = planVisualAssetPlacements(document, [asset], {
+    mode: "new-deck",
+  });
+  const placement = proposal.placements[0];
+  assert.equal(placement.status, "ready");
+  assert.match(placement.reasons.join(" "), /主视觉构图/u);
+  assert.equal(JSON.stringify(document), before, "planning must not mutate silently");
+  assert.match(proposal.summary, /确认后才会应用/u);
+
+  const marginX = document.canvas.width * 0.055;
+  const contentHeight = document.canvas.height * (1 - 0.19 - 0.07);
+  const contentArea =
+    (document.canvas.width - marginX * 2) * contentHeight;
+  const placementArea = placement.frame.width * placement.frame.height;
+  assert.ok(
+    placementArea / contentArea >= 0.45 && placementArea / contentArea <= 0.6,
+    `image-led frame should occupy 45-60% of the content region, got ${placementArea / contentArea}`,
+  );
+
+  const applied = applyStudioOperations(document, proposal.operations).document;
+  const slide = applied.slides.find((item) => item.id === "slide-team");
+  const image = slide.elements.find(
+    (element) => element.type === "image" && element.assetId === asset.id,
+  );
+  const backdrop = slide.elements.find(
+    (element) => element.metadata?.visualAssetBackdrop === true,
+  );
+  assert.ok(image);
+  assert.ok(backdrop);
+  assert.deepEqual(backdrop.frame, image.frame);
+  assert.equal(backdrop.role, "decorative");
+  assert.equal(image.fit, "contain", "evidence must not be destructively cropped");
+  assert.deepEqual(image.crop, asset.crop);
+  assert.deepEqual(image.focalPoint, asset.focalPoint);
+  assert.equal(image.altText, asset.altText);
+  assert.equal(image.locked, false);
+  assert.equal(image.metadata.placementComposition, "image-led");
+
+  const body = slide.elements.filter(
+    (element) =>
+      element.visible &&
+      element.role === "body" &&
+      element.id !== image.id,
+  );
+  for (const element of body) {
+    const intersectionWidth = Math.max(
+      0,
+      Math.min(image.frame.x + image.frame.width, element.frame.x + element.frame.width) -
+        Math.max(image.frame.x, element.frame.x),
+    );
+    const intersectionHeight = Math.max(
+      0,
+      Math.min(image.frame.y + image.frame.height, element.frame.y + element.frame.height) -
+        Math.max(image.frame.y, element.frame.y),
+    );
+    assert.equal(
+      intersectionWidth * intersectionHeight,
+      0,
+      `${element.id} must be reflowed outside the image-led frame`,
+    );
+  }
+});
+
 test("supporting screenshots prefer an editable content page over the cover", () => {
   const document = fixture();
   const asset = describedAsset({

@@ -2157,7 +2157,7 @@ function createElementsFromDeckSlide(
           ...defaultTextStyle(theme, "caption"),
           fontFamily: masterBodyFont,
           color: masterMutedColor,
-          fontSize: 16,
+          fontSize: 18,
           align: "right",
         },
       },
@@ -2408,7 +2408,7 @@ function createElementsFromDeckSlide(
         labelStyle: {
           ...defaultTextStyle(theme, "body"),
           fontFamily: masterBodyFont,
-          fontSize: 16,
+          fontSize: 18,
           color: masterMutedColor,
         },
         style: { fill: solidFill(theme.colors.surface), cornerRadius: 0.16 },
@@ -2621,6 +2621,167 @@ function buildStorySections(
   return result;
 }
 
+function composedSlideElements(slide: StudioSlide): StudioElement[] {
+  return slide.sections.flatMap((section) =>
+    section.blocks.flatMap((block) => block.elements),
+  );
+}
+
+function syncComposedSlideElements(slide: StudioSlide): void {
+  slide.elements = composedSlideElements(slide).sort(
+    (left, right) => left.zIndex - right.zIndex || left.id.localeCompare(right.id),
+  );
+}
+
+function isCjk(character: string): boolean {
+  return /[\u2E80-\u9FFF\uAC00-\uD7AF\u3040-\u30FF]/u.test(character);
+}
+
+function estimatedTextLines(
+  text: string,
+  style: StudioTextStyle,
+  width: number,
+): number {
+  const usableWidth = Math.max(0.25, width - 0.18);
+  const fontInches = Math.max(1, style.fontSize) / 72;
+  const capacity = usableWidth / fontInches;
+  let lines = 0;
+  for (const paragraph of text.replace(/\r\n?/gu, "\n").split("\n")) {
+    if (!paragraph) {
+      lines += 1;
+      continue;
+    }
+    let units = 0;
+    for (const character of paragraph) {
+      if (/\s/u.test(character)) units += 0.3;
+      else if (isCjk(character)) units += 1;
+      else if (/[A-Z0-9]/u.test(character)) units += 0.62;
+      else if (/[a-z]/u.test(character)) units += 0.52;
+      else units += 0.42;
+    }
+    lines += Math.max(1, Math.ceil(units / Math.max(1, capacity)));
+  }
+  return Math.max(1, lines);
+}
+
+function requiredTextHeight(element: StudioTextElement): number {
+  const lines = estimatedTextLines(
+    element.text,
+    element.textStyle,
+    element.frame.width,
+  );
+  const lineHeight =
+    (element.textStyle.fontSize * (element.textStyle.lineHeight || 1.16)) / 72;
+  return lines * lineHeight + 0.08;
+}
+
+/**
+ * Last-mile geometry guard after the commercial composer has replaced the
+ * generic layout. PowerPoint performs its own CJK line breaking; reserving
+ * the measured line count here prevents titles and retained subtitle/CTA
+ * objects from colliding after export.
+ */
+function fitComposedText(document: StudioDocument): StudioDocument {
+  if (
+    document.theme.metadata?.visualComposer !==
+    "commercial-layout-system-v2"
+  )
+    return document;
+  const bottomLimit = document.canvas.height * 0.93;
+  for (const slide of document.slides) {
+    const elements = composedSlideElements(slide);
+    const title = elements.find(
+      (element): element is StudioTextElement =>
+        element.type === "text" &&
+        (element.role === "deck-title" || element.role === "slide-title"),
+    );
+    // Imported/custom template geometry is a contract. The commercial
+    // composer explicitly marks only the slides whose native layout it has
+    // replaced; keep every other layout frame byte-for-byte unchanged.
+    if (!title?.metadata?.commercialLayout) continue;
+    if (title) {
+      title.textStyle.maxLines = Math.max(
+        title.textStyle.maxLines ?? 1,
+        estimatedTextLines(title.text, title.textStyle, title.frame.width),
+      );
+      title.frame.height = Math.min(
+        bottomLimit - title.frame.y,
+        Math.max(title.frame.height, requiredTextHeight(title)),
+      );
+    }
+
+    const titleBottom = title
+      ? title.frame.y + title.frame.height + 0.14
+      : 0;
+    if (title) {
+      for (const element of elements) {
+        if (
+          element.id === title.id ||
+          element.role === "decorative" ||
+          element.role === "background" ||
+          element.role === "caption" ||
+          element.binding?.path === "slide.subtitle" ||
+          element.binding?.path === "slide.callToAction" ||
+          element.frame.y >= titleBottom ||
+          element.frame.y + element.frame.height <= title.frame.y
+        )
+          continue;
+        const oldBottom = element.frame.y + element.frame.height;
+        element.frame.y = titleBottom;
+        element.frame.height = Math.max(
+          0.45,
+          Math.min(oldBottom, bottomLimit) - titleBottom,
+        );
+      }
+    }
+
+    const retained = elements.filter(
+      (element): element is StudioTextElement =>
+        element.type === "text" &&
+        (element.binding?.path === "slide.subtitle" ||
+          element.binding?.path === "slide.callToAction"),
+    );
+    let cursor = titleBottom;
+    for (const element of retained.sort((left, right) => left.frame.y - right.frame.y)) {
+      if (element.frame.y < cursor) element.frame.y = cursor;
+      element.frame.height = Math.max(element.frame.height, requiredTextHeight(element));
+      if (element.frame.y + element.frame.height > bottomLimit) {
+        element.frame.y = Math.max(cursor, bottomLimit - element.frame.height);
+      }
+      cursor = element.frame.y + element.frame.height + 0.12;
+    }
+
+    const metrics = elements.filter((element) => element.type === "metric");
+    if (metrics.length) {
+      const metricTop = Math.min(...metrics.map((element) => element.frame.y));
+      const metricBottom = Math.max(
+        ...metrics.map((element) => element.frame.y + element.frame.height),
+      );
+      for (const element of elements) {
+        if (
+          element.type !== "text" ||
+          element.role === "slide-title" ||
+          element.role === "deck-title" ||
+          element.role === "caption" ||
+          !/^slide\.(?:content|body|bullets)(?:\.|$)/u.test(
+            element.binding?.path ?? "",
+          )
+        )
+          continue;
+        const overlapsMetrics =
+          element.frame.y < metricBottom &&
+          element.frame.y + element.frame.height > metricTop;
+        // Metric slides already express the evidence through native editable
+        // metric objects and a dedicated insight/footer. Generic content in
+        // the same region is redundant and causes PowerPoint overlap.
+        if (overlapsMetrics) element.visible = false;
+      }
+    }
+    syncComposedSlideElements(slide);
+  }
+  return document;
+}
+
 /** Upgrade the legacy generated deck and selected template into the Studio model. */
 export function createStudioDocument(
   deck: DeckSpec,
@@ -2688,10 +2849,10 @@ export function createStudioDocument(
     legacy: { deck: safeClone(deck), template: safeClone(template) },
   });
   return normalizeStudioDocument(
-    composeStudioVisuals(normalized, deck, {
+    fitComposedText(composeStudioVisuals(normalized, deck, {
       templateStyle: template.style,
       templateSourceKind: template.source.kind,
-    }),
+    })),
   );
 }
 
@@ -3844,6 +4005,57 @@ function applySlideLayout(
       element.frame = frames[index];
     });
   }
+
+  // Applying a user-registered layout happens after commercial composition.
+  // Preserve the layout's semantic regions, but do not let a shallow title
+  // region reintroduce PowerPoint clipping. Tight headline leading is a
+  // conventional treatment and lets a two-line commercial title fit before
+  // the next region without lowering the 35pt accessibility floor.
+  const commercialTitle = composedSlideElements(slide).find(
+    (element): element is StudioTextElement =>
+      element.type === "text" &&
+      element.role === "slide-title" &&
+      Boolean(element.metadata?.commercialLayout),
+  );
+  if (commercialTitle) {
+    const currentLines = estimatedTextLines(
+      commercialTitle.text,
+      commercialTitle.textStyle,
+      commercialTitle.frame.width,
+    );
+    const currentRequiredHeight =
+      (currentLines *
+        commercialTitle.textStyle.fontSize *
+        (commercialTitle.textStyle.lineHeight || 1.16)) /
+      72;
+    if (commercialTitle.frame.height + 0.001 < currentRequiredHeight) {
+      commercialTitle.textStyle.fontSize = Math.max(
+        35,
+        Math.min(commercialTitle.textStyle.fontSize, 35),
+      );
+      commercialTitle.textStyle.lineHeight = Math.min(
+        commercialTitle.textStyle.lineHeight || 1.16,
+        0.98,
+      );
+      const fittedLines = estimatedTextLines(
+        commercialTitle.text,
+        commercialTitle.textStyle,
+        commercialTitle.frame.width,
+      );
+      commercialTitle.textStyle.maxLines = Math.max(
+        commercialTitle.textStyle.maxLines ?? 1,
+        fittedLines,
+      );
+      commercialTitle.frame.height = Math.max(
+        commercialTitle.frame.height,
+        (fittedLines *
+          commercialTitle.textStyle.fontSize *
+          commercialTitle.textStyle.lineHeight) /
+          72 +
+          0.01,
+      );
+    }
+  }
   for (const section of slide.sections) {
     if (section.locked) continue;
     for (const block of section.blocks) {
@@ -4407,26 +4619,31 @@ function elementColors(element: StudioElement): string[] {
     .filter((color): color is string => Boolean(color));
 }
 
-function intersectionRatio(left: StudioElement, right: StudioElement): number {
+function intersectionRatio(
+  left: StudioElement,
+  right: StudioElement,
+  leftFrame: StudioFrame = left.frame,
+  rightFrame: StudioFrame = right.frame,
+): number {
   const x = Math.max(
     0,
     Math.min(
-      left.frame.x + left.frame.width,
-      right.frame.x + right.frame.width,
-    ) - Math.max(left.frame.x, right.frame.x),
+      leftFrame.x + leftFrame.width,
+      rightFrame.x + rightFrame.width,
+    ) - Math.max(leftFrame.x, rightFrame.x),
   );
   const y = Math.max(
     0,
     Math.min(
-      left.frame.y + left.frame.height,
-      right.frame.y + right.frame.height,
-    ) - Math.max(left.frame.y, right.frame.y),
+      leftFrame.y + leftFrame.height,
+      rightFrame.y + rightFrame.height,
+    ) - Math.max(leftFrame.y, rightFrame.y),
   );
   const intersection = x * y;
   if (!intersection) return 0;
   const smallerArea = Math.min(
-    left.frame.width * left.frame.height,
-    right.frame.width * right.frame.height,
+    leftFrame.width * leftFrame.height,
+    rightFrame.width * rightFrame.height,
   );
   return smallerArea > 0 ? intersection / smallerArea : 0;
 }
@@ -4460,6 +4677,80 @@ function textCapacity(element: StudioElement, style: StudioTextStyle): number {
     Math.floor((element.frame.height * 72) / lineHeightPoints),
   );
   return charactersPerLine * lines * columns;
+}
+
+function glyphWidthEm(character: string): number {
+  if (/\s/u.test(character)) return 0.32;
+  if (/[⺀-鿿가-힯豈-﫿！-｠]/u.test(character))
+    return 0.95;
+  if (/\p{Extended_Pictographic}/u.test(character)) return 1;
+  if (/[A-Z]/u.test(character)) return 0.62;
+  if (/[a-z0-9]/u.test(character)) return 0.52;
+  return 0.42;
+}
+
+/** Estimate PowerPoint wrapping at the declared size. CJK glyphs are close to
+ * full-em while Latin prose averages roughly half-em. Export currently uses
+ * zero text-box margins, so the whole frame width is available. */
+function estimatedRenderedLineCount(
+  text: string,
+  element: StudioElement,
+  style: StudioTextStyle,
+): number {
+  const columns = Math.max(1, Math.round(style.columns || 1));
+  const availableWidthPoints = Math.max(
+    1,
+    (element.frame.width * 72) / columns,
+  );
+  const capacityEm = Math.max(0.5, availableWidthPoints / style.fontSize);
+  const letterSpacingEm = Math.max(0, style.letterSpacing ?? 0) /
+    Math.max(1, style.fontSize);
+  const weightMultiplier = style.bold ? 1.04 : 1;
+  let wrappedLines = 0;
+  for (const explicitLine of text.replace(/\r\n?/gu, "\n").split("\n")) {
+    let widthEm = 0;
+    for (const character of explicitLine) {
+      widthEm += (glyphWidthEm(character) + letterSpacingEm) * weightMultiplier;
+    }
+    wrappedLines += Math.max(1, Math.ceil(widthEm / capacityEm));
+  }
+  return Math.max(1, Math.ceil(wrappedLines / columns));
+}
+
+function estimatedCommercialTextFrame(
+  element: StudioElement,
+  commercialQualityGate: boolean,
+): StudioFrame {
+  if (
+    !commercialQualityGate ||
+    (element.role !== "deck-title" && element.role !== "slide-title")
+  ) {
+    return element.frame;
+  }
+  let requiredHeight = element.frame.height;
+  let verticalAlign: StudioTextStyle["verticalAlign"] = "top";
+  for (const sample of elementTextSamples(element)) {
+    if (!sample.text.trim()) continue;
+    const lines = estimatedRenderedLineCount(sample.text, element, sample.style);
+    const height =
+      (lines * sample.style.fontSize * (sample.style.lineHeight || 1.16)) / 72;
+    if (height > requiredHeight) {
+      requiredHeight = height;
+      verticalAlign = sample.style.verticalAlign ?? "top";
+    }
+  }
+  const overflow = Math.max(0, requiredHeight - element.frame.height);
+  if (!overflow) return element.frame;
+  return {
+    ...element.frame,
+    y:
+      verticalAlign === "bottom"
+        ? element.frame.y - overflow
+        : verticalAlign === "middle"
+          ? element.frame.y - overflow / 2
+          : element.frame.y,
+    height: requiredHeight,
+  };
 }
 
 function rotatedBounds(element: StudioElement): StudioFrame {
@@ -4523,10 +4814,111 @@ function nativeObjectStyleIsNotExported(element: StudioElement): boolean {
   );
 }
 
+const COMMERCIAL_TEMPLATE_STYLES = new Set([
+  "aurora",
+  "midnight",
+  "editorial",
+  "blueprint",
+]);
+
+/**
+ * Strict commercial gates are deliberately opt-in. Imported, repository and
+ * personal templates may contain faithful source geometry that does not use
+ * our built-in grid, so they retain the generic compatibility checks below.
+ */
+function usesCommercialQualityGate(document: StudioDocument): boolean {
+  const template = document.legacy?.template;
+  if (
+    template?.source.kind === "built-in" &&
+    COMMERCIAL_TEMPLATE_STYLES.has(template.style)
+  ) {
+    return true;
+  }
+  return (
+    document.theme.metadata?.visualComposer ===
+      "commercial-layout-system-v2" &&
+    document.theme.metadata?.templateSourceKind === "built-in" &&
+    COMMERCIAL_TEMPLATE_STYLES.has(
+      String(document.theme.metadata?.visualProfile ?? ""),
+    )
+  );
+}
+
+function isCommercialSafeAreaElement(element: StudioElement): boolean {
+  if (element.role === "background" || element.role === "decorative")
+    return false;
+  return (
+    [
+      "deck-title",
+      "slide-title",
+      "subtitle",
+      "body",
+      "caption",
+      "data",
+    ].includes(element.role ?? "") ||
+    ["chart", "table", "timeline", "metric", "quote"].includes(element.type)
+  );
+}
+
+const PRODUCTION_COPY_PATTERNS: Array<{
+  label: string;
+  pattern: RegExp;
+}> = [
+  {
+    label: "generic slide-purpose instruction",
+    pattern: /(?:本页|此页)(?:用于|应当|需要)(?:说明|展示|呈现|介绍|讲解)/iu,
+  },
+  {
+    label: "generic application boilerplate",
+    pattern: /将这一视角直接应用于/iu,
+  },
+  {
+    label: "generic narrative boilerplate",
+    pattern: /并围绕.{1,48}(?:展开|进行说明)/iu,
+  },
+  {
+    label: "internal generation field",
+    pattern: /(?:视觉提示|布局意图|素材简报|证据状态|页面意图)\s*[：:]/iu,
+  },
+  {
+    label: "internal generation field",
+    pattern: /(?:visual\s+hint|layout\s+intent|asset\s+brief|evidence\s+status|slide\s+purpose)\s*[:：]/iu,
+  },
+  {
+    label: "placeholder instruction",
+    pattern: /(?:placeholder(?:\s+copy)?|insert\s+(?:copy|text|image|data)).{0,24}(?:here|later)/iu,
+  },
+];
+
+function productionCopyLeak(text: string): string | undefined {
+  return PRODUCTION_COPY_PATTERNS.find((entry) => entry.pattern.test(text))
+    ?.label;
+}
+
+function elementCommercialSilhouette(
+  elements: readonly StudioElement[],
+): string | undefined {
+  const candidates = [
+    ...elements.filter(
+      (element) =>
+        element.role === "deck-title" || element.role === "slide-title",
+    ),
+    ...elements,
+  ];
+  for (const element of candidates) {
+    const value = element.metadata?.commercialSilhouette;
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return undefined;
+}
+
 /** Run deterministic pre-export layout, accessibility and copy-fit checks. */
 export function runStudioQa(document: StudioDocument): StudioQaReport {
   const normalized = normalizeStudioDocument(document);
   const issues: StudioQaIssue[] = [];
+  const commercialQualityGate = usesCommercialQualityGate(normalized);
+  let previousCommercialSilhouette: string | undefined;
+  let commercialSilhouetteRun = 0;
   const forbiddenColors = new Set(
     normalized.brand.forbiddenColors
       .map(canonicalQaColor)
@@ -4634,6 +5026,47 @@ export function runStudioQa(document: StudioDocument): StudioQaReport {
           slide.id,
         ),
       );
+
+    if (commercialQualityGate) {
+      const hasNativeDataVisual = elements.some(
+        (element) =>
+          element.visible && ["chart", "table", "metric"].includes(element.type),
+      );
+      if (slide.type === "data" && !hasNativeDataVisual) {
+        issues.push(
+          issue(
+            "DATA_VISUAL_MISSING",
+            "error",
+            "Commercial data slides must contain an editable chart, table or metric; retype a qualitative slide instead of presenting prose as data.",
+            slide.id,
+          ),
+        );
+      }
+
+      const silhouette = elementCommercialSilhouette(elements);
+      if (silhouette) {
+        commercialSilhouetteRun =
+          silhouette === previousCommercialSilhouette
+            ? commercialSilhouetteRun + 1
+            : 1;
+        if (commercialSilhouetteRun >= 3) {
+          issues.push(
+            issue(
+              "REPEATED_COMPOSITION",
+              "warning",
+              `Three or more consecutive slides use the ${silhouette} composition; vary the visual rhythm.`,
+              slide.id,
+              undefined,
+              { silhouette, consecutiveSlides: commercialSilhouetteRun },
+            ),
+          );
+        }
+        previousCommercialSilhouette = silhouette;
+      } else {
+        previousCommercialSilhouette = undefined;
+        commercialSilhouetteRun = 0;
+      }
+    }
 
     for (const element of elements) {
       const { x, y, width, height } = element.frame;
@@ -4779,22 +5212,39 @@ export function runStudioQa(document: StudioDocument): StudioQaReport {
           );
         }
       }
+      const commercialSafeArea =
+        commercialQualityGate && isCommercialSafeAreaElement(element);
+      const safeMarginX = commercialSafeArea
+        ? Math.max(0.35, normalized.canvas.width * 0.05)
+        : 0.35;
+      const safeMarginY = commercialSafeArea
+        ? Math.max(0.35, normalized.canvas.height * 0.05)
+        : 0.35;
       if (
         element.role !== "background" &&
         element.role !== "decorative" &&
-        (x < 0.35 ||
-          y < 0.35 ||
-          x + width > normalized.canvas.width - 0.35 ||
-          y + height > normalized.canvas.height - 0.35)
+        (x < safeMarginX ||
+          y < safeMarginY ||
+          x + width > normalized.canvas.width - safeMarginX ||
+          y + height > normalized.canvas.height - safeMarginY)
       ) {
         issues.push(
           issue(
             "SAFE_AREA",
-            "warning",
-            `${element.name} crosses the 0.35-inch safe area.`,
+            commercialSafeArea ? "error" : "warning",
+            commercialSafeArea
+              ? `${element.name} crosses the commercial 5% safe area.`
+              : `${element.name} crosses the 0.35-inch safe area.`,
             slide.id,
             element.id,
-            { margin: 0.35, x, y, width, height },
+            {
+              marginX: safeMarginX,
+              marginY: safeMarginY,
+              x,
+              y,
+              width,
+              height,
+            },
           ),
         );
       }
@@ -4944,21 +5394,109 @@ export function runStudioQa(document: StudioDocument): StudioQaReport {
           );
         }
       }
+      if (
+        commercialQualityGate &&
+        element.role !== "background" &&
+        element.role !== "decorative" &&
+        ["text", "shape", "quote", "metric"].includes(element.type)
+      ) {
+        const leakedField = productionCopyLeak(elementEvidenceText(element));
+        if (leakedField) {
+          issues.push(
+            issue(
+              "PRODUCTION_COPY_LEAK",
+              "error",
+              `${element.name} exposes ${leakedField} instead of audience-facing copy.`,
+              slide.id,
+              element.id,
+              { leakedField },
+            ),
+          );
+        }
+      }
+      if (
+        commercialQualityGate &&
+        element.type === "timeline" &&
+        element.items.length &&
+        element.metadata?.commercialTypography !== true
+      ) {
+        issues.push(
+          issue(
+            "FONT_TOO_SMALL",
+            "error",
+            `${element.name} uses the compact native timeline renderer (9–11pt); commercial body copy must be at least 18pt.`,
+            slide.id,
+            element.id,
+            {
+              fontSize: element.direction === "vertical" ? 10 : 9,
+              minimum: 18,
+              renderer: "native-timeline",
+            },
+          ),
+        );
+      }
       for (const sample of elementTextSamples(element)) {
         if (!sample.text.trim()) continue;
+        const explicitLineCount = Math.max(
+          1,
+          sample.text.replace(/\r\n?/gu, "\n").split("\n").length,
+        );
+        const estimatedLineCount = commercialQualityGate
+          ? estimatedRenderedLineCount(sample.text, element, sample.style)
+          : explicitLineCount;
+        const requiredLineCount = Math.max(
+          explicitLineCount,
+          estimatedLineCount,
+        );
+        const oneLineHeight =
+          (sample.style.fontSize * (sample.style.lineHeight || 1.16)) / 72;
+        const requiredLineHeight = oneLineHeight * requiredLineCount;
+        if (element.frame.height + 0.001 < requiredLineHeight) {
+          issues.push(
+            issue(
+              "TEXT_FRAME_TOO_SHORT",
+              commercialQualityGate ? "error" : "warning",
+              requiredLineCount === 1
+                ? `${element.name} is shorter than one rendered text line.`
+                : `${element.name} is too short for approximately ${requiredLineCount} rendered text lines.`,
+              slide.id,
+              element.id,
+              {
+                frameHeight: element.frame.height,
+                requiredLineHeight,
+                explicitLineCount,
+                estimatedLineCount,
+                fontSize: sample.style.fontSize,
+              },
+            ),
+          );
+        }
+        const commercialBodyText =
+          commercialQualityGate &&
+          (element.role === "body" || element.role === "data");
         const minimum =
           element.role === "deck-title"
             ? 50
             : element.role === "slide-title"
               ? 35
               : element.role === "caption"
-                ? 12
-                : normalized.generation.accessibility.minBodyFontSize;
+                ? commercialQualityGate
+                  ? 14
+                  : 12
+                : commercialBodyText
+                  ? Math.max(
+                      18,
+                      normalized.generation.accessibility.minBodyFontSize,
+                    )
+                  : normalized.generation.accessibility.minBodyFontSize;
         if (sample.style.fontSize < minimum) {
           issues.push(
             issue(
               "FONT_TOO_SMALL",
-              element.role === "deck-title" || element.role === "slide-title"
+              element.role === "deck-title" ||
+                element.role === "slide-title" ||
+                commercialBodyText ||
+                (commercialQualityGate && element.role === "caption")
                 ? "error"
                 : "warning",
               `${element.name} uses ${sample.style.fontSize}pt ${sample.label}; minimum is ${minimum}pt.`,
@@ -4969,17 +5507,27 @@ export function runStudioQa(document: StudioDocument): StudioQaReport {
           );
         }
         const capacity = textCapacity(element, sample.style);
-        if (sample.text.trim().length > capacity * 1.15) {
+        const exceedsMaxLines =
+          sample.style.maxLines !== undefined &&
+          estimatedLineCount > sample.style.maxLines;
+        if (
+          sample.text.trim().length > capacity * 1.15 ||
+          exceedsMaxLines
+        ) {
           issues.push(
             issue(
               "TEXT_TOO_DENSE",
-              "warning",
-              `${element.name} may clip or wrap unexpectedly.`,
+              exceedsMaxLines && commercialQualityGate ? "error" : "warning",
+              exceedsMaxLines
+                ? `${element.name} needs approximately ${estimatedLineCount} lines but permits only ${sample.style.maxLines}.`
+                : `${element.name} may clip or wrap unexpectedly.`,
               slide.id,
               element.id,
               {
                 characters: sample.text.trim().length,
                 estimatedCapacity: capacity,
+                estimatedLineCount,
+                maxLines: sample.style.maxLines ?? null,
               },
             ),
           );
@@ -5029,16 +5577,38 @@ export function runStudioQa(document: StudioDocument): StudioQaReport {
       ) {
         const left = overlapCandidates[leftIndex];
         const right = overlapCandidates[rightIndex];
-        const ratio = intersectionRatio(left, right);
+        const leftEstimatedFrame = estimatedCommercialTextFrame(
+          left,
+          commercialQualityGate,
+        );
+        const rightEstimatedFrame = estimatedCommercialTextFrame(
+          right,
+          commercialQualityGate,
+        );
+        const ratio = intersectionRatio(
+          left,
+          right,
+          leftEstimatedFrame,
+          rightEstimatedFrame,
+        );
         if (ratio >= 0.18) {
+          const estimatedTextOverflow =
+            leftEstimatedFrame.height > left.frame.height + 0.001 ||
+            rightEstimatedFrame.height > right.frame.height + 0.001;
           issues.push(
             issue(
               "OVERLAP_RISK",
-              "warning",
-              `${left.name} overlaps ${right.name}; inspect the composition.`,
+              estimatedTextOverflow ? "error" : "warning",
+              estimatedTextOverflow
+                ? `${left.name} or ${right.name} wraps beyond its frame and overlaps the next semantic object.`
+                : `${left.name} overlaps ${right.name}; inspect the composition.`,
               slide.id,
               left.id,
-              { otherElementId: right.id, overlapRatio: ratio },
+              {
+                otherElementId: right.id,
+                overlapRatio: ratio,
+                estimatedTextOverflow,
+              },
             ),
           );
         }

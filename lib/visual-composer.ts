@@ -16,19 +16,16 @@ import type {
   StudioTextStyle,
   StudioTimelineElement,
 } from "./studio-types";
+import {
+  gridColumns,
+  planCommercialLayout,
+  type CommercialLayoutPlan,
+  type CommercialSilhouette,
+} from "./commercial-layout-system";
 
 const BASE_WIDTH = 13.333;
 const BASE_HEIGHT = 7.5;
 const CONTENT_BINDING = /^slide\.(?:content|bullets)(?:\.|$)/u;
-const IMAGE_INTENT =
-  /(?:image|photo|picture|screenshot|illustration|full[- ]?bleed|图片|照片|配图|截图|插画|合影|背景图|主视觉)/iu;
-const PROCESS_INTENT =
-  /(?:timeline|roadmap|process|workflow|flow|sequence|steps?|phases?|milestones?|journey|loop|时间线|路线图|路标|流程|步骤|阶段|里程碑|闭环|链路|路径|波次|阶梯)/iu;
-const COMPARISON_INTENT =
-  /(?:compare|comparison|versus|\bvs\.?\b|alternatives?|options?|trade[- ]?offs?|matrix|对比|比较|差异|方案|选择|优缺点|矩阵|象限)/iu;
-const HIERARCHY_INTENT =
-  /(?:hierarchy|pyramid|pillars?|ecosystem|architecture|map|concentric|dashboard|层级|金字塔|支柱|架构|全景|地图|同心圆|仪表盘|指标卡)/iu;
-
 type NativeShape = StudioShapeElement["shape"];
 type ProfileId = "aurora" | "midnight" | "editorial" | "blueprint" | "custom";
 type VisualIntent =
@@ -40,8 +37,13 @@ type VisualIntent =
   | "data-chart"
   | "data-table"
   | "process"
+  | "timeline"
+  | "roadmap"
   | "comparison"
   | "relationship"
+  | "statement"
+  | "narrative-split"
+  | "case-study"
   | "image-slot"
   | "none";
 
@@ -384,9 +386,29 @@ function compositionFrame(document: StudioDocument, slide: StudioSlide): StudioF
 
 function removeGeneratedCopy(slide: StudioSlide): void {
   for (const block of blocks(slide)) {
-    block.elements = block.elements.filter(
-      (element) => !CONTENT_BINDING.test(element.binding?.path ?? ""),
-    );
+    for (const element of block.elements) {
+      if (!CONTENT_BINDING.test(element.binding?.path ?? "")) continue;
+      // Keep stable source objects for editor selection, AI scopes, undo and
+      // component APIs. The commercial composition is the visible projection;
+      // these hidden proxies remain the authoritative DeckSpec bindings.
+      element.visible = true;
+      element.opacity = 0;
+      element.metadata = {
+        ...(element.metadata ?? {}),
+        commercialSourceProxy: true,
+      };
+    }
+  }
+}
+
+function removeTransitionOverflow(slide: StudioSlide): void {
+  for (const block of blocks(slide)) {
+    block.elements = block.elements.filter((element) => {
+      if (element.role === "slide-title" || element.role === "deck-title") return true;
+      if (element.binding?.path === "slide.subtitle") return true;
+      if (element.role === "decorative" || element.role === "background") return true;
+      return !/^slide\.(?:body|content|bullets|metric|metrics|chart|columns)(?:\.|$)/u.test(element.binding?.path ?? "");
+    });
   }
 }
 
@@ -394,24 +416,6 @@ function syncElements(slide: StudioSlide): void {
   slide.elements = blocks(slide)
     .flatMap((block) => block.elements)
     .sort((left, right) => left.zIndex - right.zIndex || left.id.localeCompare(right.id));
-}
-
-function inferIntent(slide: DeckSlide, index: number): VisualIntent {
-  if (slide.type === "cover") return "cover";
-  if (slide.type === "section") return "section";
-  if (slide.type === "closing" || slide.type === "end") return "closing";
-  if (slide.type === "quote" || slide.quote) return "quote";
-  if (slide.chart?.categories.length && slide.chart.series.length) return "data-chart";
-  if (slide.columns?.length) return "data-table";
-  if (slide.metric || slide.metrics?.length) return "hero-metric";
-  const hint = `${slide.visualHint ?? ""} ${slide.title}`;
-  if (IMAGE_INTENT.test(hint)) return "image-slot";
-  if (PROCESS_INTENT.test(hint)) return "process";
-  if (COMPARISON_INTENT.test(hint) || (slide.content?.length === 2 && index % 2 === 0))
-    return "comparison";
-  if (HIERARCHY_INTENT.test(hint)) return "relationship";
-  if ((slide.content?.length ?? 0) >= 2) return index % 3 === 0 ? "process" : "relationship";
-  return "none";
 }
 
 function decorateCover(
@@ -497,22 +501,403 @@ function parseTimelinePoint(point: string): { date?: string; label: string } {
   return matched ? { date: matched[1].trim(), label: matched[2].trim() } : { label: point };
 }
 
-function composeProcess(
+function applyCommercialTitle(
+  document: StudioDocument,
+  slide: StudioSlide,
+  profile: VisualStyleProfile,
+  plan: CommercialLayoutPlan,
+): void {
+  const title = blocks(slide)
+    .flatMap((block) => block.elements)
+    .find((element) => element.role === "slide-title" || element.role === "deck-title");
+  if (!title || title.type !== "text") return;
+  title.textStyle.fontSize = Math.max(plan.budget.titleFontSize, title.textStyle.fontSize);
+  title.textStyle.maxLines = title.role === "deck-title" ? 2 : 2;
+  title.textStyle.overflow = "shrink";
+  title.frame = { ...plan.grid.title };
+  if (title.role === "deck-title") {
+    const longTitle = title.text.replace(/\s+/gu, "").length > 20;
+    title.frame = {
+      x: plan.grid.safeX,
+      y: document.canvas.height * 0.19,
+      width: document.canvas.width * (profile.id === "midnight" ? 0.68 : profile.id === "editorial" ? 0.74 : 0.72),
+      height: document.canvas.height * 0.32,
+    };
+    title.textStyle.fontSize = longTitle ? 50 : profile.id === "editorial" ? 58 : 54;
+    const subtitle = blocks(slide)
+      .flatMap((block) => block.elements)
+      .find((element) => element.binding?.path === "slide.subtitle");
+    if (subtitle?.type === "text") {
+      subtitle.frame = {
+        x: plan.grid.safeX,
+        y: document.canvas.height * 0.57,
+        width: document.canvas.width * 0.6,
+        height: document.canvas.height * 0.11,
+      };
+      subtitle.textStyle.fontSize = Math.max(22, subtitle.textStyle.fontSize);
+      subtitle.textStyle.maxLines = 2;
+    }
+  } else if (profile.id === "editorial") {
+    title.frame.width = document.canvas.width * 0.66;
+  } else if (profile.id === "midnight") {
+    title.frame.x += document.canvas.width * 0.012;
+    title.frame.width -= document.canvas.width * 0.06;
+  } else if (profile.id === "blueprint") {
+    title.frame.x += document.canvas.width * 0.018;
+    title.frame.width -= document.canvas.width * 0.036;
+  }
+  title.metadata = {
+    ...(title.metadata ?? {}),
+    commercialLayout: plan.kind,
+    commercialSilhouette: plan.silhouette,
+  };
+}
+
+function reserveCommercialTitleSpace(
+  document: StudioDocument,
+  source: DeckSlide,
+  plan: CommercialLayoutPlan,
+): void {
+  if (["cover", "section", "closing"].includes(plan.kind)) return;
+  const compactLength = source.title.replace(/\s+/gu, "").length;
+  const likelyTwoLines = document.language.startsWith("zh")
+    ? compactLength > 20
+    : compactLength > 52;
+  if (!likelyTwoLines) return;
+  plan.grid.title.height = document.canvas.height * 0.19;
+  const bottom = plan.grid.title.y + plan.grid.title.height;
+  const contentBottom = plan.grid.content.y + plan.grid.content.height;
+  plan.grid.content.y = bottom + document.canvas.height * 0.035;
+  plan.grid.content.height = Math.max(
+    document.canvas.height * 0.48,
+    contentBottom - plan.grid.content.y,
+  );
+}
+
+function applyTransitionSubtitle(
+  document: StudioDocument,
+  slide: StudioSlide,
+  plan: CommercialLayoutPlan,
+): void {
+  const subtitle = blocks(slide)
+    .flatMap((block) => block.elements)
+    .find((element) => element.binding?.path === "slide.subtitle");
+  if (!subtitle || subtitle.type !== "text") return;
+  const closing = plan.kind === "closing";
+  subtitle.frame = {
+    x: plan.grid.safeX,
+    y: document.canvas.height * (closing ? 0.43 : 0.5),
+    width: document.canvas.width * 0.62,
+    height: document.canvas.height * (closing ? 0.075 : 0.12),
+  };
+  subtitle.textStyle.fontSize = Math.max(20, subtitle.textStyle.fontSize);
+  subtitle.textStyle.maxLines = 2;
+  subtitle.textStyle.verticalAlign = "middle";
+}
+
+function applyClosingCallToAction(
+  document: StudioDocument,
+  slide: StudioSlide,
+  plan: CommercialLayoutPlan,
+): void {
+  const callToAction = blocks(slide)
+    .flatMap((block) => block.elements)
+    .find((element) => element.binding?.path === "slide.callToAction");
+  if (!callToAction || callToAction.type !== "text") return;
+  callToAction.frame = {
+    x: plan.grid.safeX,
+    y: document.canvas.height * 0.56,
+    width: document.canvas.width * 0.58,
+    height: document.canvas.height * 0.12,
+  };
+  callToAction.textStyle.fontSize = Math.max(22, callToAction.textStyle.fontSize);
+  callToAction.textStyle.align = "left";
+  callToAction.textStyle.verticalAlign = "middle";
+  callToAction.textStyle.maxLines = 2;
+}
+
+function splitLead(value: string): { lead?: string; detail: string } {
+  const matched = value.match(/^(.{1,28})[：:]\s*(.+)$/u);
+  return matched
+    ? { lead: matched[1].trim(), detail: matched[2].trim() }
+    : { detail: value.trim() };
+}
+
+function addPlanMetadata(target: StudioBlock, plan: CommercialLayoutPlan): void {
+  target.metadata = {
+    ...(target.metadata ?? {}),
+    commercialLayout: plan.kind,
+    commercialSilhouette: plan.silhouette,
+    loadShedding: plan.loadShedding,
+    omittedPointCount: plan.omittedPoints.length,
+    omittedPoints: plan.omittedPoints,
+  };
+}
+
+function composeStatement(
   document: StudioDocument,
   slide: StudioSlide,
   source: DeckSlide,
   profile: VisualStyleProfile,
+  plan: CommercialLayoutPlan,
 ): void {
-  const items = (source.content ?? source.bullets ?? []).slice(0, 8);
+  const statement = plan.visiblePoints[0] || source.body || source.subtitle;
+  if (!statement) return;
+  removeGeneratedCopy(slide);
+  const target = visualBlock(document, slide);
+  addPlanMetadata(target, plan);
+  const left = gridColumns(plan.grid, plan.silhouette === "right-heavy" ? 4 : 0, 8);
+  const textFrame = {
+    x: left.x,
+    y: left.y + left.height * 0.13,
+    width: left.width,
+    height: left.height * 0.62,
+  };
+  target.elements.push(
+    shape(document, profile, `${slide.id}:statement-copy`, textFrame, {
+      shape: "rectangle",
+      role: "body",
+      fillOpacity: 0,
+      strokeWidth: 0,
+      text: statement,
+      textStyle: {
+        fontFamily: document.theme.fonts.heading,
+        fontSize: plan.budget.bodyFontSize,
+        bold: true,
+        align: profile.id === "editorial" ? "left" : plan.silhouette === "centered" ? "center" : "left",
+        verticalAlign: "middle",
+        lineHeight: 1.08,
+        maxLines: 4,
+      },
+      intent: "statement",
+    }),
+    shape(document, profile, `${slide.id}:statement-rule`, {
+      x: textFrame.x,
+      y: textFrame.y - 0.18,
+      width: profile.id === "editorial" ? Math.min(1.2, textFrame.width * 0.16) : 0.12,
+      height: profile.id === "editorial" ? 0.05 : textFrame.height,
+    }, {
+      shape: "rectangle",
+      fillToken: profile.id === "midnight" ? "accent" : "primary",
+      fillOpacity: 1,
+      strokeWidth: 0,
+      intent: "statement",
+    }),
+  );
+}
+
+function composeNarrativeSplit(
+  document: StudioDocument,
+  slide: StudioSlide,
+  source: DeckSlide,
+  profile: VisualStyleProfile,
+  plan: CommercialLayoutPlan,
+): void {
+  if (plan.visiblePoints.length < 2) {
+    composeStatement(document, slide, source, profile, plan);
+    return;
+  }
+  removeGeneratedCopy(slide);
+  const target = visualBlock(document, slide);
+  addPlanMetadata(target, plan);
+  const leadOnRight = plan.silhouette === "right-heavy";
+  const leadFrame = gridColumns(plan.grid, leadOnRight ? 7 : 0, 5);
+  const supportFrame = gridColumns(plan.grid, leadOnRight ? 0 : 6, 6);
+  const lead = splitLead(plan.visiblePoints[0]);
+  target.elements.push(
+    shape(document, profile, `${slide.id}:narrative-lead`, {
+      ...leadFrame,
+      y: leadFrame.y + leadFrame.height * 0.08,
+      height: leadFrame.height * 0.72,
+    }, {
+      shape: "rectangle",
+      role: "body",
+      fillOpacity: 0,
+      strokeWidth: 0,
+      text: lead.lead ? `${lead.lead}\n${lead.detail}` : lead.detail,
+      textStyle: {
+        fontFamily: lead.lead ? document.theme.fonts.heading : document.theme.fonts.body,
+        fontSize: 24,
+        bold: true,
+        align: "left",
+        verticalAlign: "middle",
+        lineHeight: 1.12,
+        maxLines: 6,
+      },
+      intent: "narrative-split",
+    }),
+    line(document, profile, `${slide.id}:narrative-divider`, {
+      x: leadOnRight ? leadFrame.x - plan.grid.gutter * 1.5 : supportFrame.x - plan.grid.gutter * 1.5,
+      y: plan.grid.content.y + plan.grid.content.height * 0.06,
+      width: 0,
+      height: plan.grid.content.height * 0.78,
+    }, "narrative-split", profile.id === "midnight" ? "accent" : "muted", profile.id === "blueprint" ? 1 : 0.65),
+  );
+  const support = plan.visiblePoints.slice(1);
+  const rowHeight = supportFrame.height / Math.max(1, support.length);
+  support.forEach((point, index) => {
+    const parsed = splitLead(point);
+    target.elements.push(
+      shape(document, profile, `${slide.id}:narrative-support:${index}`, {
+        x: supportFrame.x + 0.58,
+        y: supportFrame.y + index * rowHeight,
+        width: supportFrame.width - 0.58,
+        height: rowHeight - 0.06,
+      }, {
+        shape: "rectangle",
+        role: "body",
+        fillOpacity: 0,
+        strokeWidth: 0,
+        text: parsed.lead ? `${parsed.lead}\n${parsed.detail}` : parsed.detail,
+        textStyle: {
+          fontSize: parsed.lead ? 18 : plan.budget.bodyFontSize,
+          bold: Boolean(parsed.lead),
+          align: "left",
+          verticalAlign: "middle",
+          lineHeight: 1.12,
+          maxLines: 4,
+        },
+        intent: "narrative-split",
+      }),
+      shape(document, profile, `${slide.id}:narrative-index:${index}`, {
+        x: supportFrame.x,
+        y: supportFrame.y + index * rowHeight + rowHeight * 0.29,
+        width: 0.38,
+        height: 0.38,
+      }, {
+        shape: profile.id === "blueprint" ? "hexagon" : "ellipse",
+        fillToken: "background",
+        fillOpacity: 1,
+        strokeToken: "primary",
+        strokeWidth: 0.8,
+        text: String(index + 1).padStart(2, "0"),
+        textStyle: { fontSize: 16, bold: true, color: document.theme.colors.text },
+        intent: "narrative-split",
+      }),
+    );
+  });
+}
+
+function composeCaseStudy(
+  document: StudioDocument,
+  slide: StudioSlide,
+  source: DeckSlide,
+  profile: VisualStyleProfile,
+  plan: CommercialLayoutPlan,
+): void {
+  const points = plan.visiblePoints;
+  if (!points.length) return;
+  removeGeneratedCopy(slide);
+  const target = visualBlock(document, slide);
+  addPlanMetadata(target, plan);
+  const hint = `${source.visualHint ?? ""} ${source.title}`;
+  if (/(?:pillar|支柱)/iu.test(hint)) {
+    const frame = plan.grid.content;
+    const gap = plan.grid.gutter * 2;
+    const width = (frame.width - gap * (points.length - 1)) / points.length;
+    points.forEach((point, index) => {
+      const parsed = splitLead(point);
+      target.elements.push(
+        shape(document, profile, `${slide.id}:pillar:${index}`, {
+          x: frame.x + index * (width + gap),
+          y: frame.y + frame.height * (0.12 + index * 0.04),
+          width,
+          height: frame.height * (0.68 - index * 0.04),
+        }, {
+          shape: "rectangle",
+          role: "body",
+          fillToken: "background",
+          fillOpacity: 1,
+          strokeToken: index === 0 ? "primary" : index === 1 ? "secondary" : "accent",
+          strokeWidth: 1.2,
+          text: parsed.lead ? `${parsed.lead}\n${parsed.detail}` : point,
+          textStyle: { fontSize: 18, bold: true, align: "center", verticalAlign: "middle", lineHeight: 1.08, maxLines: 7 },
+          intent: "case-study",
+        }),
+      );
+    });
+    return;
+  }
+  if (/(?:pyramid|concentric|hierarchy|金字塔|同心|层级)/iu.test(hint)) {
+    const frame = plan.grid.content;
+    const widths = [0.5, 0.68, 0.86];
+    points.slice(0, 3).forEach((point, index) => {
+      const width = frame.width * widths[index];
+      target.elements.push(
+        shape(document, profile, `${slide.id}:tier:${index}`, {
+          x: frame.x + (frame.width - width) / 2,
+          y: frame.y + frame.height * (0.08 + index * 0.28),
+          width,
+          height: frame.height * 0.22,
+        }, {
+          shape: profile.id === "blueprint" ? "hexagon" : "rectangle",
+          role: "body",
+          fillToken: "background",
+          fillOpacity: 1,
+          strokeToken: index === 0 ? "accent" : index === 1 ? "secondary" : "primary",
+          strokeWidth: 1,
+          text: point,
+          textStyle: { fontSize: index === 0 ? 22 : 18, bold: index === 0, align: "center", verticalAlign: "middle", maxLines: 4 },
+          intent: "case-study",
+        }),
+      );
+    });
+    return;
+  }
+  const context = gridColumns(plan.grid, 0, 4);
+  const evidence = gridColumns(plan.grid, 5, 7);
+  target.elements.push(
+    shape(document, profile, `${slide.id}:case-context`, context, {
+      shape: "rectangle",
+      role: "body",
+      fillOpacity: profile.id === "midnight" ? 0.14 : 0,
+      strokeWidth: profile.id === "blueprint" ? 1 : 0,
+      strokeDash: profile.id === "blueprint" ? "dash" : "solid",
+      text: points[0],
+      textStyle: { fontSize: 24, bold: true, align: "left", verticalAlign: "middle", maxLines: 7 },
+      intent: "case-study",
+    }),
+    shape(document, profile, `${slide.id}:case-accent`, {
+      x: evidence.x,
+      y: evidence.y + evidence.height * 0.06,
+      width: 0.08,
+      height: evidence.height * 0.8,
+    }, { shape: "rectangle", fillToken: "accent", fillOpacity: 1, strokeWidth: 0, intent: "case-study" }),
+    shape(document, profile, `${slide.id}:case-evidence`, {
+      x: evidence.x + 0.42,
+      y: evidence.y,
+      width: evidence.width - 0.42,
+      height: evidence.height,
+    }, {
+      shape: "rectangle",
+      role: "body",
+      fillOpacity: 0,
+      strokeWidth: 0,
+      text: points.slice(1).join("\n\n") || source.insight || points[0],
+      textStyle: { fontSize: 18, align: "left", verticalAlign: "middle", lineHeight: 1.18, maxLines: 12 },
+      intent: "case-study",
+    }),
+  );
+}
+
+function composeRoadmap(
+  document: StudioDocument,
+  slide: StudioSlide,
+  source: DeckSlide,
+  profile: VisualStyleProfile,
+  plan: CommercialLayoutPlan,
+): void {
+  const items = plan.visiblePoints;
   if (items.length < 2) return;
   removeGeneratedCopy(slide);
   const target = visualBlock(document, slide);
-  const frame = compositionFrame(document, slide);
-  const timeline: StudioTimelineElement = {
-    id: id("visual-timeline", slide.id),
-    name: document.language.startsWith("zh") ? "可编辑流程时间线" : "Editable process timeline",
+  addPlanMetadata(target, plan);
+  const frame = plan.grid.content;
+  const nativeTimeline: StudioTimelineElement = {
+    id: id("visual-roadmap", slide.id),
+    name: document.language.startsWith("zh") ? "可编辑商业路线图" : "Editable commercial roadmap",
     type: "timeline",
-    frame,
+    frame: { x: frame.x + frame.width * 0.51, y: frame.y + frame.height * 0.08, width: frame.width * 0.45, height: frame.height * 0.82 },
     rotation: 0,
     zIndex: 20,
     locked: false,
@@ -520,30 +905,104 @@ function composeProcess(
     opacity: 1,
     role: "body",
     altText: source.title,
-    direction: items.length > 5 ? "vertical" : profile.timelineDirection,
-    items: items.map((point, index) => ({
-      id: id("visual-step", `${slide.id}:${index}`),
-      ...parseTimelinePoint(point),
-      status: "future",
-    })),
-    metadata: metadata(profile, "process"),
+    tokenBindings: { textColor: "text", fontFamily: "body" },
+    direction: "vertical",
+    items: items.map((point, index) => {
+      const parsed = parseTimelinePoint(point);
+      return { id: id("visual-milestone", `${slide.id}:${index}`), date: parsed.date ?? String(index + 1).padStart(2, "0"), label: parsed.label, status: index === 0 ? "current" : "future" };
+    }),
+    metadata: { ...metadata(profile, "roadmap"), commercialTypography: true },
   };
-  target.elements.push(timeline);
-  if (profile.id === "aurora") {
+  target.elements.push(nativeTimeline);
+  target.elements.push(
+    shape(document, profile, `${slide.id}:roadmap-lead`, { x: frame.x, y: frame.y + frame.height * 0.18, width: frame.width * 0.4, height: frame.height * 0.5 }, { shape: "rectangle", role: "body", fillOpacity: 0, strokeWidth: 0, text: source.insight || source.subtitle || (document.language.startsWith("zh") ? "按阶段推进，逐步降低不确定性" : "Advance in stages and reduce uncertainty"), textStyle: { fontFamily: document.theme.fonts.heading, fontSize: 26, bold: true, align: "left", verticalAlign: "middle", maxLines: 6 }, intent: "roadmap" }),
+  );
+}
+
+function composeTransitionStatement(
+  document: StudioDocument,
+  slide: StudioSlide,
+  source: DeckSlide,
+  profile: VisualStyleProfile,
+  plan: CommercialLayoutPlan,
+): void {
+  if (source.subtitle || (plan.kind === "closing" && source.callToAction) || !plan.visiblePoints[0]) return;
+  const target = visualBlock(document, slide);
+  addPlanMetadata(target, plan);
+  target.elements.push(
+    shape(document, profile, `${slide.id}:transition-statement`, {
+      x: plan.grid.safeX,
+      y: document.canvas.height * 0.53,
+      width: document.canvas.width * 0.6,
+      height: document.canvas.height * 0.12,
+    }, {
+      shape: "rectangle",
+      role: "body",
+      fillOpacity: 0,
+      strokeWidth: 0,
+      text: plan.visiblePoints[0],
+      textStyle: { fontSize: 22, align: "left", verticalAlign: "middle", maxLines: 2 },
+      intent: plan.kind === "closing" ? "closing" : "section",
+    }),
+  );
+}
+
+function composeProcess(
+  document: StudioDocument,
+  slide: StudioSlide,
+  source: DeckSlide,
+  profile: VisualStyleProfile,
+  plan: CommercialLayoutPlan,
+): void {
+  const items = plan.visiblePoints;
+  if (items.length < 2) return;
+  removeGeneratedCopy(slide);
+  const target = visualBlock(document, slide);
+  addPlanMetadata(target, plan);
+  const frame = plan.grid.content;
+  const vertical = plan.kind === "timeline" || plan.silhouette === "vertical-flow";
+  const nativeTimeline: StudioTimelineElement = {
+    id: id("visual-timeline", slide.id),
+    name: document.language.startsWith("zh") ? "可编辑商业流程" : "Editable commercial process",
+    type: "timeline",
+    frame: vertical ? { ...gridColumns(plan.grid, 7, 5), y: frame.y + frame.height * 0.05, height: frame.height * 0.86 } : { x: frame.x, y: frame.y + frame.height * 0.08, width: frame.width, height: frame.height * 0.82 },
+    rotation: 0,
+    zIndex: 20,
+    locked: false,
+    visible: true,
+    opacity: 1,
+    role: "body",
+    altText: source.title,
+    tokenBindings: { textColor: "text", fontFamily: "body" },
+    direction: vertical ? "vertical" : "horizontal",
+    items: items.map((point, index) => {
+      const parsed = parseTimelinePoint(point);
+      return { id: id("visual-step", `${slide.id}:${index}`), date: parsed.date ?? String(index + 1).padStart(2, "0"), label: parsed.label, status: index === 0 ? "current" : "future" };
+    }),
+    metadata: { ...metadata(profile, "process"), commercialTypography: true },
+  };
+  target.elements.push(nativeTimeline);
+  if (vertical) {
+    const lead = gridColumns(plan.grid, 0, 5);
     target.elements.push(
-      shape(document, profile, `${slide.id}:process-halo`, { x: 10.85, y: 1.35, width: 1.25, height: 1.25 }, { shape: "ellipse", fillToken: "primary", fillOpacity: 0.1, strokeWidth: 0, intent: "process" }),
+      shape(document, profile, `${slide.id}:timeline-lead`, {
+        x: lead.x,
+        y: lead.y + lead.height * 0.14,
+        width: lead.width,
+        height: lead.height * 0.55,
+      }, {
+        shape: "rectangle",
+        role: "body",
+        fillOpacity: 0,
+        strokeWidth: 0,
+        text: source.insight || source.subtitle || source.title,
+        textStyle: { fontFamily: document.theme.fonts.heading, fontSize: 26, bold: true, align: "left", verticalAlign: "middle", maxLines: 6 },
+        intent: "timeline",
+      }),
     );
-  } else if (profile.id === "midnight") {
+  } else {
     target.elements.push(
-      line(document, profile, `${slide.id}:process-neon`, { x: 0.76, y: 1.3, width: 0, height: 4.95 }, "process", "accent", 1.2),
-    );
-  } else if (profile.id === "editorial") {
-    target.elements.push(
-      line(document, profile, `${slide.id}:process-editorial-rule`, { x: 0.72, y: 1.52, width: 0, height: 4.8 }, "process", "primary", 0.8),
-    );
-  } else if (profile.id === "blueprint") {
-    target.elements.push(
-      shape(document, profile, `${slide.id}:process-index`, { x: 11.45, y: 1.4, width: 0.72, height: 0.62 }, { shape: "hexagon", fillToken: "surface", fillOpacity: 0.55, strokeToken: "primary", intent: "process" }),
+      shape(document, profile, `${slide.id}:process-direction-band`, { x: frame.x + frame.width * 0.02, y: frame.y + frame.height * 0.34, width: frame.width * 0.96, height: frame.height * 0.24 }, { shape: "arrow", fillToken: "primary", fillOpacity: 0.07, strokeWidth: 0, intent: "process" }),
     );
   }
 }
@@ -553,64 +1012,116 @@ function composeComparison(
   slide: StudioSlide,
   source: DeckSlide,
   profile: VisualStyleProfile,
+  plan: CommercialLayoutPlan,
 ): void {
-  const points = (source.content ?? source.bullets ?? []).slice(0, 5);
+  const points = plan.visiblePoints;
   if (points.length < 2) return;
   removeGeneratedCopy(slide);
   const target = visualBlock(document, slide);
-  const frame = compositionFrame(document, slide);
-  const gap = Math.min(frame.width * 0.035, 0.28);
-  const columns = points.length > 4 ? 2 : points.length;
-  const rows = Math.ceil(points.length / columns);
-  const width = (frame.width - gap * (columns - 1)) / columns;
-  const height = (frame.height - gap * (rows - 1)) / rows;
-  points.forEach((point, index) => {
-    const column = index % columns;
-    const row = Math.floor(index / columns);
-    const card: StudioFrame = {
-      x: frame.x + column * (width + gap),
-      y: frame.y + row * (height + gap),
-      width,
-      height,
+  addPlanMetadata(target, plan);
+  const matrix = /(?:matrix|quadrant|risk|矩阵|象限|风险)/iu.test(`${source.visualHint ?? ""} ${source.title}`);
+  if (matrix) {
+    const frame = {
+      x: plan.grid.content.x + plan.grid.content.width * 0.12,
+      y: plan.grid.content.y + plan.grid.content.height * 0.04,
+      width: plan.grid.content.width * 0.76,
+      height: plan.grid.content.height * 0.82,
     };
+    const labels = points.slice(0, 4);
+    for (let index = 0; index < 4; index += 1) {
+      const column = index % 2;
+      const row = Math.floor(index / 2);
+      target.elements.push(
+        shape(document, profile, `${slide.id}:matrix-zone:${index}`, {
+          x: frame.x + column * frame.width / 2,
+          y: frame.y + row * frame.height / 2,
+          width: frame.width / 2,
+          height: frame.height / 2,
+        }, {
+          shape: "rectangle",
+          role: "body",
+          fillToken: "background",
+          fillOpacity: 1,
+          strokeToken: index === 3 ? "accent" : index === 1 ? "primary" : "muted",
+          strokeWidth: index >= 1 ? 1.1 : 0.6,
+          text: labels[index] ?? "",
+          textStyle: { fontSize: 18, bold: index === 3, align: "center", verticalAlign: "middle", maxLines: 5 },
+          intent: "comparison",
+        }),
+      );
+    }
     target.elements.push(
-      shape(document, profile, `${slide.id}:comparison-card:${index}`, card, {
-        role: "body",
-        text: point,
-        fillToken: profile.id === "editorial" ? "background" : "surface",
-        fillOpacity: profile.id === "editorial" ? 0.05 : profile.cardFillOpacity,
-        strokeToken: index === 0 ? "primary" : index === 1 ? "accent" : "muted",
+      shape(document, profile, `${slide.id}:matrix-impact`, { x: frame.x - 0.62, y: frame.y + frame.height * 0.3, width: 0.48, height: frame.height * 0.4 }, { shape: "rectangle", fillOpacity: 0, strokeWidth: 0, rotation: -90, text: document.language.startsWith("zh") ? "影响" : "Impact", textStyle: { fontSize: 16, bold: true }, intent: "comparison" }),
+      shape(document, profile, `${slide.id}:matrix-likelihood`, { x: frame.x + frame.width * 0.35, y: frame.y + frame.height + 0.06, width: frame.width * 0.3, height: 0.4 }, { shape: "rectangle", fillOpacity: 0, strokeWidth: 0, text: document.language.startsWith("zh") ? "发生概率" : "Likelihood", textStyle: { fontSize: 16, bold: true }, intent: "comparison" }),
+    );
+    return;
+  }
+  const left = gridColumns(plan.grid, 0, 6);
+  const right = gridColumns(plan.grid, 6, 6);
+  [left, right].forEach((frame, index) => {
+    const parsed = splitLead(points[index]);
+    const colorToken = index === 0 ? "primary" : "accent";
+    target.elements.push(
+      shape(document, profile, `${slide.id}:comparison-index:${index}`, {
+        x: frame.x,
+        y: frame.y + frame.height * 0.04,
+        width: 0.72,
+        height: 0.58,
+      }, {
+        shape: "rectangle",
+        fillOpacity: 0,
+        strokeWidth: 0,
+        text: String.fromCharCode(65 + index),
         textStyle: {
-          fontSize: points.length > 3 ? 16 : 18,
-          bold: points.length === 2,
-          align: profile.id === "editorial" ? "left" : "center",
+          fontFamily: document.theme.fonts.heading,
+          fontSize: 28,
+          bold: true,
+          color: document.theme.colors[colorToken],
+          align: "left",
         },
         intent: "comparison",
       }),
-      icon(
-        document,
-        profile,
-        `${slide.id}:comparison-icon:${index}`,
-        profile.icons[index % profile.icons.length],
-        {
-          x: card.x + card.width / 2 - 0.27,
-          y: card.y - 0.12,
-          width: 0.54,
-          height: 0.54,
+      shape(document, profile, `${slide.id}:comparison-copy:${index}`, {
+        x: frame.x,
+        y: frame.y + frame.height * 0.21,
+        width: frame.width - plan.grid.gutter * 1.4,
+        height: frame.height * 0.62,
+      }, {
+        shape: "rectangle",
+        role: "body",
+        fillOpacity: 0,
+        strokeWidth: 0,
+        text: parsed.lead ? `${parsed.lead}\n${parsed.detail}` : parsed.detail,
+        textStyle: {
+          fontSize: parsed.lead ? 24 : plan.budget.bodyFontSize,
+          bold: Boolean(parsed.lead),
+          align: "left",
+          verticalAlign: "top",
+          lineHeight: 1.16,
+          maxLines: 8,
         },
-        "comparison",
-        index === 1 ? "accent" : "primary",
-      ),
+        intent: "comparison",
+      }),
+      line(document, profile, `${slide.id}:comparison-baseline:${index}`, {
+        x: frame.x,
+        y: frame.y + frame.height * 0.9,
+        width: frame.width - plan.grid.gutter * 1.4,
+        height: 0,
+      }, "comparison", colorToken, index === 0 ? 1.2 : 2),
     );
   });
-  if (points.length === 2) {
-    target.elements.push(
-      line(document, profile, `${slide.id}:comparison-divider`, { x: frame.x + frame.width / 2, y: frame.y + 0.22, width: 0, height: Math.max(0.2, frame.height - 0.44) }, "comparison", profile.id === "editorial" ? "primary" : "muted", profile.id === "midnight" ? 1.1 : 0.65),
-    );
-  }
+  target.elements.push(
+    line(document, profile, `${slide.id}:comparison-divider`, {
+      x: plan.grid.content.x + plan.grid.content.width / 2,
+      y: plan.grid.content.y + plan.grid.content.height * 0.06,
+      width: 0,
+      height: plan.grid.content.height * 0.76,
+    }, "comparison", "muted", profile.id === "midnight" ? 1 : 0.55),
+  );
 }
 
-function composeRelationship(
+/** Legacy native-node composition retained for explicit editor operations. */
+export function composeRelationship(
   document: StudioDocument,
   slide: StudioSlide,
   source: DeckSlide,
@@ -715,6 +1226,7 @@ function styleNativeData(
   source: DeckSlide,
   profile: VisualStyleProfile,
   intent: "data-chart" | "data-table" | "hero-metric",
+  plan: CommercialLayoutPlan,
 ): void {
   const dataElements = blocks(slide)
     .flatMap((block) => block.elements)
@@ -739,18 +1251,24 @@ function styleNativeData(
         ...series,
         color: palette[index % palette.length],
       }));
+      element.frame = gridColumns(plan.grid, 4, 8);
+      element.frame.y += plan.grid.content.height * 0.02;
+      element.frame.height *= 0.88;
     } else if (element.type === "table") {
       element.name = document.language.startsWith("zh") ? "可编辑数据表格" : "Editable data table";
       element.striped = profile.id === "blueprint" || profile.id === "midnight";
+      element.frame = { ...plan.grid.content };
+      element.frame.y += plan.grid.content.height * 0.04;
+      element.frame.height *= 0.86;
     } else {
       element.name = document.language.startsWith("zh") ? "核心指标" : "Hero metric";
       element.tokenBindings = { textColor: "primary", fontFamily: "heading" };
       element.style = {
         ...element.style,
-        fill: fill(document.theme.colors.surface, profile.cardFillOpacity),
+        fill: { type: "none" },
         stroke: {
           color: document.theme.colors.primary,
-          width: profile.strokeWidth,
+          width: 0,
           dash: profile.strokeDash,
           opacity: 1,
         },
@@ -762,22 +1280,38 @@ function styleNativeData(
   if (intent === "hero-metric") {
     const metrics = dataElements.filter((element) => element.type === "metric");
     if (metrics.length === 1) {
-      const region = layoutRegion(document, slide, ["data", "media", "body"]);
-      if (region) {
-        metrics[0].frame = {
-          x: region.x + region.width * 0.42,
-          y: region.y + region.height * 0.16,
-          width: region.width * 0.52,
-          height: region.height * 0.62,
+      metrics[0].frame = {
+        x: plan.grid.content.x + plan.grid.content.width * 0.34,
+        y: plan.grid.content.y + plan.grid.content.height * 0.08,
+        width: plan.grid.content.width * 0.62,
+        height: plan.grid.content.height * 0.67,
+      };
+      metrics[0].valueStyle.fontSize = Math.max(54, metrics[0].valueStyle.fontSize);
+      metrics[0].labelStyle.fontSize = Math.max(18, metrics[0].labelStyle.fontSize);
+    } else if (metrics.length > 1) {
+      const gap = plan.grid.gutter * 1.5;
+      const width = (plan.grid.content.width - gap * (metrics.length - 1)) / metrics.length;
+      metrics.forEach((metric, index) => {
+        metric.frame = {
+          x: plan.grid.content.x + index * (width + gap),
+          y: plan.grid.content.y + plan.grid.content.height * 0.17,
+          width,
+          height: plan.grid.content.height * 0.54,
         };
-        metrics[0].valueStyle.fontSize = Math.max(42, metrics[0].valueStyle.fontSize);
-      }
+        metric.valueStyle.fontSize = Math.max(40, metric.valueStyle.fontSize);
+      });
     }
   }
 
   const target = visualBlock(document, slide);
+  addPlanMetadata(target, plan);
   target.elements.push(
-    shape(document, profile, `${slide.id}:data-accent`, { x: 0.76, y: 1.35, width: 0.08, height: 4.9 }, { shape: "rectangle", fillToken: intent === "hero-metric" ? "accent" : "primary", fillOpacity: 1, strokeWidth: 0, intent }),
+    shape(document, profile, `${slide.id}:data-accent`, {
+      x: plan.grid.content.x,
+      y: plan.grid.content.y - 0.12,
+      width: intent === "hero-metric" ? plan.grid.content.width * 0.18 : 0.08,
+      height: intent === "hero-metric" ? 0.06 : plan.grid.content.height * 0.86,
+    }, { shape: "rectangle", fillToken: intent === "hero-metric" ? "accent" : "primary", fillOpacity: 1, strokeWidth: 0, intent }),
   );
 }
 
@@ -818,44 +1352,77 @@ function composeSlide(
   deckSlide: DeckSlide,
   profile: VisualStyleProfile,
   index: number,
-): void {
-  const intent = inferIntent(deckSlide, index);
-  switch (intent) {
+  recentSilhouettes: readonly CommercialSilhouette[],
+): CommercialSilhouette {
+  const plan = planCommercialLayout(
+    deckSlide,
+    index,
+    document.canvas,
+    profile.id,
+    recentSilhouettes,
+  );
+  reserveCommercialTitleSpace(document, deckSlide, plan);
+  // A provider may describe a qualitative diagnostic as `type: data` while
+  // correctly supplying no numeric series.  Represent that as an editable
+  // semantic composition and do not pretend it contains a chart.
+  if (
+    studioSlide.type === "data" &&
+    !deckSlide.chart &&
+    !deckSlide.metric &&
+    !deckSlide.metrics?.length &&
+    !deckSlide.columns?.length
+  ) {
+    studioSlide.type = "content";
+  }
+  applyCommercialTitle(document, studioSlide, profile, plan);
+  switch (plan.kind) {
     case "cover":
       decorateCover(document, studioSlide, profile);
       break;
     case "section":
+      removeTransitionOverflow(studioSlide);
+      applyTransitionSubtitle(document, studioSlide, plan);
       decorateTransition(document, studioSlide, profile, "section", index);
+      composeTransitionStatement(document, studioSlide, deckSlide, profile, plan);
       break;
     case "closing":
+      removeTransitionOverflow(studioSlide);
+      applyTransitionSubtitle(document, studioSlide, plan);
+      applyClosingCallToAction(document, studioSlide, plan);
       decorateTransition(document, studioSlide, profile, "closing", index);
+      composeTransitionStatement(document, studioSlide, deckSlide, profile, plan);
       break;
     case "quote":
       decorateQuote(document, studioSlide, profile);
       break;
     case "process":
-      composeProcess(document, studioSlide, deckSlide, profile);
+    case "timeline":
+      composeProcess(document, studioSlide, deckSlide, profile, plan);
+      break;
+    case "roadmap":
+      composeRoadmap(document, studioSlide, deckSlide, profile, plan);
       break;
     case "comparison":
-      composeComparison(document, studioSlide, deckSlide, profile);
+      composeComparison(document, studioSlide, deckSlide, profile, plan);
       break;
-    case "relationship":
-      composeRelationship(document, studioSlide, deckSlide, profile);
+    case "statement":
+      composeStatement(document, studioSlide, deckSlide, profile, plan);
+      break;
+    case "narrative-split":
+    case "image-narrative":
+      composeNarrativeSplit(document, studioSlide, deckSlide, profile, plan);
+      break;
+    case "case-study":
+      composeCaseStudy(document, studioSlide, deckSlide, profile, plan);
       break;
     case "data-chart":
     case "data-table":
     case "hero-metric":
-      styleNativeData(document, studioSlide, deckSlide, profile, intent);
-      break;
-    case "image-slot":
-      // Uploaded/generated images are placed by the asset planner. Template
-      // chrome remains decorative and never blocks that writable region.
-      if (studioSlide.type === "cover") decorateCover(document, studioSlide, profile);
-      break;
-    case "none":
+      styleNativeData(document, studioSlide, deckSlide, profile, plan.kind, plan);
       break;
   }
   syncElements(studioSlide);
+  return plan.silhouette;
 }
 
 interface SourceTableCandidate {
@@ -1093,16 +1660,20 @@ export function composeStudioVisuals(
   deck: DeckSpec,
   options: VisualCompositionOptions = {},
 ): StudioDocument {
+  const profile = profileFor(options.templateStyle);
+  // Imported and user-authored/custom templates own their region geometry and
+  // editing contract. Commercial auto-composition is opt-in there; built-in
+  // visual systems receive it automatically.
   const enabled =
     options.force === true ||
-    deck.slides.some((slide) => Boolean(slide.visualHint?.trim()));
+    (profile.id !== "custom" && options.templateSourceKind === "built-in") ||
+    (profile.id !== "custom" && deck.slides.some((slide) => Boolean(slide.visualHint?.trim())));
   if (!enabled) return input;
 
   const document = structuredClone(input);
-  const profile = profileFor(options.templateStyle);
   document.theme.metadata = {
     ...(document.theme.metadata ?? {}),
-    visualComposer: "narrative-layout-matrix-v1",
+    visualComposer: "commercial-layout-system-v2",
     visualProfile: profile.id,
     templateSourceKind: options.templateSourceKind ?? "built-in",
   };
@@ -1114,9 +1685,14 @@ export function composeStudioVisuals(
       "native-visual-composer",
     ]),
   ];
+  const recentSilhouettes: CommercialSilhouette[] = [];
   document.slides.forEach((slide, index) => {
     const source = deck.slides[index];
-    if (source) composeSlide(document, slide, source, profile, index);
+    if (source) {
+      const silhouette = composeSlide(document, slide, source, profile, index, recentSilhouettes);
+      recentSilhouettes.push(silhouette);
+      if (recentSilhouettes.length > 2) recentSilhouettes.shift();
+    }
   });
   return document;
 }

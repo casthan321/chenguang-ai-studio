@@ -215,8 +215,12 @@ function unsupportedQuantitativeClaims(deck: DeckSpec, input: GenerateRequest): 
   const evidence = [
     input.topic,
     input.audience,
+    input.scenario,
+    input.objective,
+    input.desiredOutcome,
     input.theme,
     input.customInstructions,
+    input.sourceContext,
   ]
     .filter((value): value is string => Boolean(value))
     .join(" ")
@@ -231,6 +235,17 @@ function unsupportedQuantitativeClaims(deck: DeckSpec, input: GenerateRequest): 
       slide.notes,
       slide.metric?.value,
       slide.metric?.label,
+      ...(slide.metrics ?? []).flatMap((metric) => [
+        metric.value,
+        metric.label,
+        metric.change,
+      ]),
+      slide.insight,
+      ...(slide.columns ?? []).flatMap((column) => [
+        column.title,
+        column.body,
+        ...(column.bullets ?? []),
+      ]),
     ])
     .filter((value): value is string => Boolean(value))
     .join(" ");
@@ -239,6 +254,63 @@ function unsupportedQuantitativeClaims(deck: DeckSpec, input: GenerateRequest): 
     tokens
       .map((token) => token.trim())
       .filter((token) => !evidence.includes(token.toLocaleLowerCase())),
+  );
+}
+
+function unsupportedStructuredDataClaims(
+  deck: DeckSpec,
+  input: GenerateRequest,
+): Array<{ slideId: string; token: string }> {
+  const suppliedText = [
+    input.topic,
+    input.audience,
+    input.scenario,
+    input.objective,
+    input.desiredOutcome,
+    input.theme,
+    input.customInstructions,
+    input.sourceContext,
+  ]
+    .filter((value): value is string => Boolean(value))
+    .join(" ")
+    .replaceAll(",", "");
+  const suppliedNumbers = new Set(
+    (suppliedText.match(/-?\d+(?:\.\d+)?/gu) ?? []).map((token) => Number(token)),
+  );
+  const unsupported: Array<{ slideId: string; token: string }> = [];
+  const checkToken = (slideId: string, value: string | number | undefined) => {
+    if (value === undefined) return;
+    const tokens =
+      typeof value === "number"
+        ? [value]
+        : (value.replaceAll(",", "").match(/-?\d+(?:\.\d+)?/gu) ?? []).map(Number);
+    for (const token of tokens) {
+      if (!suppliedNumbers.has(token)) {
+        unsupported.push({ slideId, token: String(token) });
+      }
+    }
+  };
+  for (const slide of deck.slides) {
+    checkToken(slide.id, slide.metric?.value);
+    checkToken(slide.id, slide.metric?.change);
+    for (const metric of slide.metrics ?? []) {
+      checkToken(slide.id, metric.value);
+      checkToken(slide.id, metric.change);
+    }
+    for (const category of slide.chart?.categories ?? []) {
+      checkToken(slide.id, category);
+    }
+    for (const series of slide.chart?.series ?? []) {
+      for (const value of series.values) {
+        checkToken(slide.id, value);
+      }
+    }
+  }
+  return unsupported.filter(
+    (item, index) =>
+      unsupported.findIndex(
+        (candidate) => candidate.slideId === item.slideId && candidate.token === item.token,
+      ) === index,
   );
 }
 
@@ -283,6 +355,33 @@ function runQa(
           code: "missing-visual-plan",
           severity: "warning",
           message: `Slide ${index + 1} has no visual direction.`,
+          slideId: slide.id,
+        });
+      }
+      if (!slide.purpose?.trim() || !slide.takeawayHeadline?.trim()) {
+        issues.push({
+          code: "missing-slide-job",
+          severity: "error",
+          message: `Slide ${index + 1} is missing a single purpose or takeaway headline.`,
+          slideId: slide.id,
+        });
+      }
+      if (
+        slide.takeawayHeadline?.trim() &&
+        slide.takeawayHeadline.trim() !== slide.title.trim()
+      ) {
+        issues.push({
+          code: "takeaway-title-mismatch",
+          severity: "warning",
+          message: `Slide ${index + 1} does not expose its takeaway as the rendered title.`,
+          slideId: slide.id,
+        });
+      }
+      if (!slide.layoutIntent || !slide.visualPlan || !slide.assetBrief || !slide.evidenceStatus) {
+        issues.push({
+          code: "missing-design-contract",
+          severity: "error",
+          message: `Slide ${index + 1} is missing its layout intent or structured visual plan.`,
           slideId: slide.id,
         });
       }
@@ -340,6 +439,15 @@ function reportFor(
   const requestedProvider = options.requestedProvider ?? effectiveProvider;
   const remote = effectiveProvider !== "local";
   const unsupportedClaims = unsupportedQuantitativeClaims(deck, input);
+  const completeVisualContracts = deck.slides.filter(
+    (slide) =>
+      Boolean(slide.purpose) &&
+      Boolean(slide.takeawayHeadline) &&
+      Boolean(slide.layoutIntent) &&
+      Boolean(slide.visualPlan) &&
+      Boolean(slide.assetBrief) &&
+      Boolean(slide.evidenceStatus),
+  ).length;
   const stages: GenerationStageReport[] = [];
 
   stages.push(
@@ -387,7 +495,10 @@ function reportFor(
             ? "Local output uses a reusable editorial pattern and is not claimed as model-authored."
             : "本地输出使用可复用编辑结构，不会标称为模型创作。",
       ],
-      { slideCount: deck.slides.length },
+      {
+        slideCount: deck.slides.length,
+        storyArc: deck.story?.arc ?? "legacy-fallback",
+      },
     ),
   );
 
@@ -455,7 +566,11 @@ function reportFor(
           : "已规划视觉表现，并检查普通页面是否包含视觉方向。",
       visualWarnings,
       visualBoundaries,
-      { imageAssetsGenerated: capabilities.imageGeneration?.assetCount ?? 0 },
+      {
+        imageAssetsGenerated: capabilities.imageGeneration?.assetCount ?? 0,
+        structuredVisualPlans: deck.slides.filter((slide) => Boolean(slide.visualPlan)).length,
+        completeDesignContracts: completeVisualContracts,
+      },
     ),
   );
 
@@ -588,7 +703,14 @@ export function generationPipelineInstructions(input: GenerateRequest): string {
     `Source policy: ${policy.sourcePolicy}.`,
     `Citation placement: ${policy.citationPolicy}. Do not invent URLs, publications, authors, dates, or citations.`,
     `Quality target: ${policy.qaThreshold}/100.`,
-    "Internally consider brief, outline, content, visual plan, fact boundaries, and QA, but return exactly one DeckSpec JSON object.",
+    "First choose one coherent story arc and define the audience belief before/after, central claim, strongest supplied evidence, and main objection in deck.story.",
+    "Give every slide exactly one job. title and takeawayHeadline must be the same concise conclusion-style claim, not a topic label. purpose explains why the slide exists in the argument.",
+    "Choose layoutIntent from the content relationship: statement for one claim, comparison for two alternatives, timeline for change over time, process for steps/dependencies, matrix for two-dimensional choices, metrics/chart only for supplied quantitative evidence, and image-led only when an image adds evidence or emotional context.",
+    "For every slide, provide density, a structured visualPlan, and an assetBrief. visualPlan.composition must name the dominant object, reading order, grouping, and alignment; visualHint must be a concise renderer-compatible summary using explicit words such as process, timeline, comparison, matrix, chart, table, metric, relationship, image, quote, cover, or closing.",
+    "Do not default to bullet cards. Use one dominant visual composition plus at most five supporting points, vary adjacent layouts, and keep normal slides presentation-scale rather than document-dense.",
+    "Only populate chart, metrics, or numeric metric when every displayed value appears verbatim in the user brief/sourceContext. Otherwise omit those fields, set evidenceStatus to placeholder, use dataPolicy supplied-only, and create a qualitative native diagram without invented values.",
+    "Use columns for genuine comparisons or small tables, never as a generic card grid. Asset briefs must request one purposeful commercially usable asset, or explicitly choose kind none for native editable shapes.",
+    "Internally consider brief, story, slide sequence, copy, visual composition, asset plan, fact boundaries, and QA, but return exactly one DeckSpec JSON object.",
   ];
   if (policy.sourcePolicy === "provided-only") {
     instructions.push("Use only facts explicitly present in the user brief; phrase other material as proposals or editorial guidance.");
@@ -635,6 +757,13 @@ export async function runRemoteGenerationPipeline(
     applyVisualBoundary(generated, input, policy, options.capabilities ?? {}),
     input.pageCount,
   );
+  const unsupportedStructuredClaims = unsupportedStructuredDataClaims(deck, input);
+  if (unsupportedStructuredClaims.length) {
+    const first = unsupportedStructuredClaims[0];
+    throw new GenerationPipelineError(
+      `Provider returned structured chart value “${first?.token ?? "unknown"}” on ${first?.slideId ?? "a slide"}, but that value is absent from the supplied brief. Structured quantitative visuals were rejected to prevent fabricated data.`,
+    );
+  }
   return {
     deck,
     pipeline: reportFor(input, deck, provider, {

@@ -609,7 +609,11 @@ function renderChart(
     altText: element.altText?.trim() || element.name,
     barDir: element.chartType === "bar" ? "bar" : "col",
     chartColors: colors,
-    chartColorsOpacity: clamp(element.opacity, 0, 1),
+    // PptxGenJS expects chartColorsOpacity as a percentage (0-100), while
+    // Studio stores opacity as a normalized scalar (0-1). Passing `1` here
+    // writes `<a:alpha val="1000"/>` (1% opacity), which makes native bars
+    // effectively disappear in PowerPoint. Convert to the renderer's unit.
+    chartColorsOpacity: clamp(element.opacity, 0, 1) * 100,
     showLegend: element.showLegend,
     showLabel: Boolean(element.showLabels) && radial,
     showValue: Boolean(element.showLabels),
@@ -1008,6 +1012,11 @@ function renderHorizontalTimeline(
     );
     const markerSize = Math.min(0.14, Math.max(0.07, frame.h * 0.08));
     const itemColor = timelineColor(item.status, context.document);
+    const upperY = frame.y;
+    const upperH = Math.max(0.1, baselineY - frame.y - markerSize * 0.85);
+    const lowerY = baselineY + markerSize * 0.85;
+    const lowerH = Math.max(0.1, frame.y + frame.h - lowerY);
+    const alternate = index % 2 === 1;
     context.slide.addShape(context.pptx.ShapeType.ellipse, {
       x: centerX - markerSize / 2,
       y: baselineY - markerSize / 2,
@@ -1027,18 +1036,18 @@ function renderHorizontalTimeline(
     });
     context.slide.addText(item.date || item.label, {
       x: textX,
-      y: frame.y,
+      y: alternate ? lowerY : upperY,
       w: slotWidth * 0.92,
-      h: Math.max(0.1, baselineY - frame.y - markerSize * 0.65),
+      h: alternate ? lowerH : upperH,
       objectName: `${element.id}-${item.id}-date`,
       hyperlink: hyperlinkProps(element, context),
       fontFace: context.document.theme.fonts.heading,
-      fontSize: 11,
+      fontSize: 18,
       bold: item.status === "current",
       color: hexColor(context.document.theme.colors.text),
       transparency: elementTransparency(element.opacity),
       align: "center",
-      valign: "bottom",
+      valign: alternate ? "top" : "bottom",
       margin: 0,
       fit: "shrink",
     });
@@ -1048,17 +1057,17 @@ function renderHorizontalTimeline(
     if (detail) {
       context.slide.addText(detail, {
         x: textX,
-        y: baselineY + markerSize * 0.65,
+        y: alternate ? upperY : lowerY,
         w: slotWidth * 0.92,
-        h: Math.max(0.1, frame.y + frame.h - baselineY - markerSize * 0.65),
+        h: alternate ? upperH : lowerH,
         objectName: `${element.id}-${item.id}-detail`,
         hyperlink: hyperlinkProps(element, context),
         fontFace: context.document.theme.fonts.body,
-        fontSize: 9,
+        fontSize: 18,
         color: hexColor(context.document.theme.colors.muted),
         transparency: elementTransparency(element.opacity),
         align: "center",
-        valign: "top",
+        valign: alternate ? "bottom" : "top",
         margin: 0,
         fit: "shrink",
       });
@@ -1071,6 +1080,7 @@ function renderVerticalTimeline(
   context: RenderContext,
 ): void {
   const frame = scaledFrame(element.frame, context);
+  const itemFontSize = frame.w < 3.6 ? 16 : 18;
   const itemCount = Math.max(1, element.items.length);
   const inset = Math.min(0.28, frame.h * 0.06);
   const ruleX = frame.x + Math.min(0.24, frame.w * 0.1);
@@ -1114,21 +1124,46 @@ function renderVerticalTimeline(
         width: 1.4,
       },
     });
+    const textY = clamp(
+      centerY - slotHeight * 0.42,
+      frame.y,
+      frame.y + frame.h - slotHeight * 0.84,
+    );
+    const contentX = ruleX + markerSize;
+    const contentWidth = Math.max(0.1, frame.x + frame.w - contentX);
+    const dateWidth = item.date
+      ? Math.min(0.42, Math.max(0.3, contentWidth * 0.13))
+      : 0;
+    if (item.date) {
+      context.slide.addText(item.date, {
+        x: contentX,
+        y: textY,
+        w: dateWidth,
+        h: slotHeight * 0.84,
+        objectName: `${element.id}-${item.id}-date`,
+        hyperlink: hyperlinkProps(element, context),
+        fontFace: context.document.theme.fonts.heading,
+        fontSize: 14,
+        bold: true,
+        color: itemColor,
+        transparency: elementTransparency(element.opacity),
+        valign: "middle",
+        margin: 0,
+        fit: "shrink",
+      });
+    }
+    const labelX = contentX + (item.date ? dateWidth + 0.08 : 0);
     context.slide.addText(
-      [item.date, item.label, item.description].filter(Boolean).join("  ·  "),
+      [item.label, item.description].filter(Boolean).join("  ·  "),
       {
-        x: ruleX + markerSize,
-        y: clamp(
-          centerY - slotHeight * 0.42,
-          frame.y,
-          frame.y + frame.h - slotHeight * 0.84,
-        ),
-        w: Math.max(0.1, frame.x + frame.w - ruleX - markerSize),
+        x: labelX,
+        y: textY,
+        w: Math.max(0.1, frame.x + frame.w - labelX),
         h: slotHeight * 0.84,
         objectName: `${element.id}-${item.id}-detail`,
         hyperlink: hyperlinkProps(element, context),
         fontFace: context.document.theme.fonts.body,
-        fontSize: 10,
+        fontSize: itemFontSize,
         bold: item.status === "current",
         color: hexColor(context.document.theme.colors.text),
         transparency: elementTransparency(element.opacity),

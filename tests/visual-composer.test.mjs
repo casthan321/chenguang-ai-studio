@@ -237,5 +237,5 @@ test("narrative relationships map to native metric, process, comparison, chart, 
     )
   ).join("\n");
   assert.match(slideXml, /<a:tbl>/u, "native table markup should remain editable");
-  assert.match(slideXml, /visual-timeline/u, "timeline components should export as named native objects");
+  assert.match(slideXml, /visual-timeline/u, "timeline/process components should export as named native editable objects");
 });

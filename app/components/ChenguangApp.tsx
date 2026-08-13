@@ -84,6 +84,7 @@ import type {
   ImportedTemplateResult,
   Template,
 } from "@/lib/types";
+import { enrichDeckWithSourceBackedVisuals } from "@/lib/visual-composer";
 import { planVisualAssetPlacements } from "@/lib/visual-assets";
 import {
   CLEAN_SAVE_STATE,
@@ -2757,7 +2758,12 @@ export function ChenguangApp() {
         selectedTemplate,
         brief.styleId,
       );
-      const studio = createStudioDocument(deck, styledTemplate);
+      const sourceEnrichedDeck = enrichDeckWithSourceBackedVisuals(
+        deck,
+        generationSources.sourceContext,
+        generationSources.sourceNames,
+      );
+      const studio = createStudioDocument(sourceEnrichedDeck, styledTemplate);
       studio.generation = {
         ...studio.generation,
         audience: brief.audience,

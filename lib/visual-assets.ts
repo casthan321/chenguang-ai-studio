@@ -8,6 +8,7 @@ import type {
   StudioFrame,
   StudioImageElement,
   StudioOperation,
+  StudioShapeElement,
   StudioSlide,
 } from "./studio-types";
 
@@ -637,6 +638,7 @@ interface FrameCandidate {
   source: string;
   baseScore: number;
   replace?: LocatedElement;
+  composition?: "template" | "image-led" | "grid";
 }
 
 interface SlideMatch {
@@ -904,6 +906,7 @@ function candidateFrames(
   slide: StudioSlide,
   asset: VisualAssetBrief,
   replaceExistingImages: boolean,
+  imageLedComposition: boolean,
   preferredPlacement: NonNullable<VisualAssetPlacementOptions["preferredPlacement"]>,
 ): FrameCandidate[] {
   const candidates: FrameCandidate[] = [];
@@ -920,8 +923,9 @@ function candidateFrames(
     candidates.push({
       frame: entry.element.frame,
       source: "复用模板中的可编辑媒体占位区",
-      baseScore: 60,
+      baseScore: 78,
       replace: entry,
+      composition: "template",
     });
   if (replaceExistingImages) {
     for (const entry of elements.filter(
@@ -930,8 +934,9 @@ function candidateFrames(
       candidates.push({
         frame: entry.element.frame,
         source: "替换用户允许调整的现有图片位",
-        baseScore: 48,
+        baseScore: 74,
         replace: entry,
+        composition: "template",
       });
   }
 
@@ -941,7 +946,8 @@ function candidateFrames(
       candidates.push({
         frame: region.frame,
         source: `使用模板媒体区域「${region.name}」`,
-        baseScore: 52,
+        baseScore: 72,
+        composition: "template",
       });
   }
   for (const block of writableBlocks(slide).filter(
@@ -950,7 +956,8 @@ function candidateFrames(
     candidates.push({
       frame: block.frame,
       source: `使用空媒体板块「${block.name}」`,
-      baseScore: 50,
+      baseScore: 70,
+      composition: "template",
     });
 
   const { width, height } = document.canvas;
@@ -985,21 +992,75 @@ function candidateFrames(
       baseScore: 45,
     });
   } else {
+    if (imageLedComposition) {
+      const contentWidth = width - marginX * 2;
+      const contentArea = contentWidth * usableHeight;
+      const intrinsicRatio = Math.max(
+        0.32,
+        Math.min(3.2, (asset.width ?? 16) / Math.max(1, asset.height ?? 9)),
+      );
+      const targetArea = contentArea * 0.54;
+      let heroWidth = Math.sqrt(targetArea * intrinsicRatio);
+      let heroHeight = targetArea / heroWidth;
+      const maxHeroWidth = contentWidth * 0.76;
+      if (heroWidth > maxHeroWidth) {
+        heroWidth = maxHeroWidth;
+        heroHeight = heroWidth / intrinsicRatio;
+      }
+      if (heroHeight > usableHeight) {
+        heroHeight = usableHeight;
+        heroWidth = Math.min(maxHeroWidth, heroHeight * intrinsicRatio);
+      }
+      // Portrait evidence remains large enough to read without destructive crop.
+      // The frame is intentionally wider than the bitmap; `contain` preserves it.
+      if (intrinsicRatio < 0.9) {
+        heroHeight = usableHeight;
+        heroWidth = Math.max(heroWidth, contentWidth * 0.45);
+      }
+      const heroY = top + (usableHeight - heroHeight) / 2;
+      candidates.push(
+        {
+          frame: {
+            x: marginX,
+            y: heroY,
+            width: heroWidth,
+            height: heroHeight,
+          },
+          source: "新稿左侧主视觉构图（图片承担主要证据）",
+          baseScore: 66,
+          composition: "image-led",
+        },
+        {
+          frame: {
+            x: width - marginX - heroWidth,
+            y: heroY,
+            width: heroWidth,
+            height: heroHeight,
+          },
+          source: "新稿右侧主视觉构图（图片承担主要证据）",
+          baseScore: 64,
+          composition: "image-led",
+        },
+      );
+    }
     candidates.push(
       {
         frame: { x: rightX, y: sideY, width: rightWidth, height: sideHeight },
         source: "右侧主视觉安全区",
         baseScore: 38,
+        composition: "grid",
       },
       {
         frame: { x: leftX, y: sideY, width: rightWidth, height: sideHeight },
         source: "左侧主视觉安全区",
         baseScore: 36,
+        composition: "grid",
       },
       {
         frame: { x: marginX, y: height * 0.55, width: width - marginX * 2, height: height * 0.36 },
         source: "页脚上方宽幅证据区",
         baseScore: 34,
+        composition: "grid",
       },
     );
     const cellWidth = (width - marginX * 2 - gap) / 2;
@@ -1015,6 +1076,7 @@ function candidateFrames(
           },
           source: "响应式内容网格空位",
           baseScore: 28 - row - column,
+          composition: "grid",
         });
       }
     }
@@ -1047,6 +1109,7 @@ function placementCandidate(
   asset: VisualAssetBrief,
   replaceExistingImages: boolean,
   allowContentReflow: boolean,
+  imageLedComposition: boolean,
   preferredPlacement: NonNullable<VisualAssetPlacementOptions["preferredPlacement"]>,
 ): { candidate: FrameCandidate; block: StudioBlock; reason: string } | undefined {
   const blocks = writableBlocks(slide);
@@ -1066,6 +1129,7 @@ function placementCandidate(
     slide,
     asset,
     replaceExistingImages,
+    imageLedComposition,
     preferredPlacement,
   )
     .map((candidate) => {
@@ -1095,7 +1159,9 @@ function placementCandidate(
         candidate,
         valid,
         score:
-          candidate.baseScore - lockedOverlap * 180 - unlockedOverlap * 90,
+          candidate.baseScore -
+          lockedOverlap * 180 -
+          unlockedOverlap * (canReflowUnlockedContent ? 4 : 90),
       };
     })
     .filter((item) => item.valid)
@@ -1123,7 +1189,6 @@ function reflowAroundVisualOperations(
         !entry.effectiveLocked &&
         entry.element.id !== excludedElementId &&
         entry.element.visible &&
-        entry.element.opacity > 0 &&
         entry.element.role !== "background" &&
         entry.element.role !== "decorative" &&
         entry.element.role !== "deck-title" &&
@@ -1177,26 +1242,63 @@ function reflowAroundVisualOperations(
     };
   }
   available = boundedFrame(available, document.canvas);
+  // Commercial composition keeps the original bound copy editable at
+  // opacity 0 while displaying purpose-built native visuals above it. Those
+  // dormant bindings still have real geometry and must leave the image frame,
+  // but they must not consume extra layout rows or shrink visible content.
+  const renderedOverlapping = overlapping.filter(
+    (entry) => entry.element.opacity > 0,
+  );
+  const layoutCount = Math.max(
+    1,
+    renderedOverlapping.length || overlapping.length,
+  );
   const itemGap = Math.min(0.16, available.height * 0.025);
   const cellHeight = Math.max(
     0.24,
-    (available.height - itemGap * Math.max(0, overlapping.length - 1)) /
-      overlapping.length,
+    (available.height - itemGap * Math.max(0, layoutCount - 1)) / layoutCount,
   );
-  return overlapping.map((entry, index) => ({
-    id: operationId(`${seed}:reflow:${entry.element.id}`, index),
-    type: "update" as const,
-    actor: "ai" as const,
-    label: `为用户图片腾出安全区域：${entry.element.name}`,
-    target: { kind: "element" as const, id: entry.element.id },
-    path: ["frame"],
-    value: json({
-      x: available.x,
-      y: available.y + index * (cellHeight + itemGap),
-      width: available.width,
-      height: cellHeight,
-    }),
-  }));
+  const operations: StudioOperation[] = [];
+  let renderedIndex = 0;
+  let dormantIndex = 0;
+  overlapping.forEach((entry) => {
+    const index =
+      entry.element.opacity > 0
+        ? renderedIndex++
+        : renderedOverlapping.length
+          ? dormantIndex++ % renderedOverlapping.length
+          : dormantIndex++;
+    operations.push({
+      id: operationId(`${seed}:reflow:${entry.element.id}:frame`, 0),
+      type: "update",
+      actor: "ai",
+      label: `为用户图片腾出安全区域：${entry.element.name}`,
+      target: { kind: "element", id: entry.element.id },
+      path: ["frame"],
+      value: json({
+        x: available.x,
+        y: available.y + index * (cellHeight + itemGap),
+        width: available.width,
+        height: cellHeight,
+      }),
+    });
+    if (
+      entry.element.type === "timeline" &&
+      available.width < available.height * 0.92 &&
+      entry.element.direction !== "vertical"
+    ) {
+      operations.push({
+        id: operationId(`${seed}:reflow:${entry.element.id}:direction`, 0),
+        type: "update",
+        actor: "ai",
+        label: `将时间线改为纵向以适配图片主视觉：${entry.element.name}`,
+        target: { kind: "element", id: entry.element.id },
+        path: ["direction"],
+        value: "vertical",
+      });
+    }
+  });
+  return operations;
 }
 
 function operationId(seed: string, index: number): string {
@@ -1232,6 +1334,7 @@ function imageElement(
   id: string,
   frame: StudioFrame,
   block: StudioBlock,
+  composition: FrameCandidate["composition"] = "template",
 ): StudioImageElement {
   const zValues = block.elements.map((element) => element.zIndex);
   const background = asset.usage === "background";
@@ -1263,6 +1366,54 @@ function imageElement(
       descriptionSource: "user",
       usage: asset.usage,
       priority: asset.priority,
+      placementComposition: composition,
+    },
+  };
+}
+
+function imageBackdropElement(
+  document: StudioDocument,
+  asset: VisualAssetBrief,
+  image: StudioImageElement,
+  id: string,
+): StudioShapeElement {
+  return {
+    id,
+    name: `${asset.name} 主视觉衬底`,
+    type: "shape",
+    shape: "rounded-rectangle",
+    frame: image.frame,
+    rotation: 0,
+    zIndex: image.zIndex - 1,
+    locked: false,
+    visible: true,
+    opacity: 1,
+    role: "decorative",
+    altText: "",
+    style: {
+      fill: {
+        type: "solid",
+        color: document.theme.colors.surface,
+        opacity: 0.92,
+      },
+      stroke: {
+        color: document.theme.colors.muted,
+        width: 0.7,
+        opacity: 0.28,
+      },
+      shadow: {
+        color: document.theme.colors.text,
+        opacity: 0.12,
+        blur: 1.4,
+        offsetX: 0,
+        offsetY: 0.1,
+      },
+      cornerRadius: 0.16,
+    },
+    metadata: {
+      visualAssetId: asset.id,
+      visualAssetBackdrop: true,
+      placementComposition: "image-led",
     },
   };
 }
@@ -1273,16 +1424,22 @@ function updateImageOperations(
   element: StudioImageElement,
   frame: StudioFrame,
 ): StudioOperation[] {
-  const updated = imageElement(asset, element.id, frame, {
-    id: "existing",
-    name: "existing",
-    kind: "media",
+  const updated = imageElement(
+    asset,
+    element.id,
     frame,
-    layout: "absolute",
-    locked: false,
-    visible: true,
-    elements: [element],
-  });
+    {
+      id: "existing",
+      name: "existing",
+      kind: "media",
+      frame,
+      layout: "absolute",
+      locked: false,
+      visible: true,
+      elements: [element],
+    },
+    "template",
+  );
   const changes: Array<[string[], JsonValue, string]> = [
     [["name"], updated.name, "更新图片名称"],
     [["frame"], json(updated.frame), "移动到安全媒体区域"],
@@ -1431,6 +1588,7 @@ export function planVisualAssetPlacements(
         asset,
         replaceExistingImages,
         allowContentReflow,
+        mode === "new-deck",
         preferredPlacement,
       );
       if (!candidate && mode === "new-deck") {
@@ -1439,6 +1597,7 @@ export function planVisualAssetPlacements(
           match.slide,
           asset,
           replaceExistingImages,
+          true,
           true,
           preferredPlacement,
         );
@@ -1482,17 +1641,44 @@ export function planVisualAssetPlacements(
           candidate.replace.element as StudioImageElement,
           candidate.frame,
         )
-      : [
-          {
-            id: operationId(seed, reflowOperations.length),
-            type: "insert" as const,
-            actor: "ai" as const,
+      : (() => {
+          const image = imageElement(
+            asset,
+            elementId,
+            candidate.frame,
+            block,
+            candidate.composition,
+          );
+          const insertions: StudioOperation[] = [];
+          if (
+            candidate.composition === "image-led" &&
+            asset.usage !== "background" &&
+            asset.usage !== "logo"
+          ) {
+            const backdropId = `${elementId}-backdrop`.slice(0, 160);
+            insertions.push({
+              id: operationId(`${seed}:backdrop`, 0),
+              type: "insert",
+              actor: "ai",
+              label: `添加图片主视觉衬底 ${asset.name}`,
+              parent: { kind: "block", id: block.id },
+              index: block.elements.length,
+              value: json(
+                imageBackdropElement(document, asset, image, backdropId),
+              ),
+            });
+          }
+          insertions.push({
+            id: operationId(`${seed}:image`, 0),
+            type: "insert",
+            actor: "ai",
             label: `放置图片 ${asset.name}`,
-            parent: { kind: "block" as const, id: block.id },
-            index: block.elements.length,
-            value: json(imageElement(asset, elementId, candidate.frame, block)),
-          },
-        ];
+            parent: { kind: "block", id: block.id },
+            index: block.elements.length + insertions.length,
+            value: json(image),
+          });
+          return insertions;
+        })();
     const operations = [...reflowOperations, ...imageOperations];
     elementOperations.push(...operations);
     if (!existingAsset && !newAssetRecords.some((item) => item.id === asset.id))

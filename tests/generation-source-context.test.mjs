@@ -132,6 +132,10 @@ test("the creation journey uses the bounded metadata payload and applies only pl
   assert.match(source, /sourceNames:\s*generationSources\.sourceNames/u);
   assert.match(
     source,
+    /enrichDeckWithSourceBackedVisuals\([\s\S]*generationSources\.sourceContext[\s\S]*generationSources\.sourceNames/u,
+  );
+  assert.match(
+    source,
     /planVisualAssetPlacements\([\s\S]*mode:\s*"new-deck"/u,
   );
   assert.match(

@@ -501,6 +501,54 @@ test("Studio PPTX can omit speaker notes when export settings disable them", asy
   );
 });
 
+test("narrow vertical timelines export dates and labels as separate readable objects", async () => {
+  const document = studioFixture();
+  const timeline = document.slides[0].elements.find(
+    (element) => element.id === "native-timeline",
+  );
+  assert.ok(timeline);
+  timeline.direction = "vertical";
+  timeline.frame = { x: 9.1, y: 3.1, width: 3.35, height: 3.4 };
+  timeline.items = [
+    {
+      id: "timeline-one",
+      label: "批准试点并确认落地路线",
+      date: "01",
+      status: "current",
+    },
+    {
+      id: "timeline-two",
+      label: "完成最小可用版本并快速验证",
+      date: "02",
+      status: "future",
+    },
+    {
+      id: "timeline-three",
+      label: "围绕高价值场景集中投入",
+      date: "03",
+      status: "future",
+    },
+  ];
+  const blockTimeline = document.slides[0].sections[0].blocks[0].elements.find(
+    (element) => element.id === "native-timeline",
+  );
+  Object.assign(blockTimeline, timeline);
+
+  const blob = await exportStudioPptxBlob(document);
+  const zip = await JSZip.loadAsync(new Uint8Array(await blob.arrayBuffer()), {
+    checkCRC32: true,
+  });
+  const slideXml = await zip.file("ppt/slides/slide1.xml").async("string");
+  assert.match(slideXml, /native-timeline-timeline-one-date/u);
+  assert.match(slideXml, /native-timeline-timeline-one-detail/u);
+  assert.match(slideXml, /<a:t>01<\/a:t>/u);
+  assert.match(slideXml, /<a:t>批准试点并确认落地路线<\/a:t>/u);
+  assert.doesNotMatch(
+    slideXml,
+    /<a:t>01\s*[·•]\s*批准试点并确认落地路线<\/a:t>/u,
+  );
+});
+
 test("plain text edits cannot leak stale rich runs into PPTX export", async () => {
   const document = studioFixture();
   const title = document.slides[0].elements.find(
@@ -579,6 +627,30 @@ test("Studio PPTX preserves document page size and safe external/internal hyperl
   );
   assert.match(slideRels, /https:\/\/example\.com\/presentation/);
   assert.match(slideRels, /Target="slide2\.xml"/);
+});
+
+test("native chart series preserve Studio opacity in PowerPoint units", async () => {
+  const document = studioFixture();
+  const chartSlide = document.slides.find((slide) =>
+    slide.elements.some((element) => element.type === "chart"),
+  );
+  assert.ok(chartSlide, "fixture should include a native chart");
+  const chart = chartSlide.elements.find((element) => element.type === "chart");
+  assert.ok(chart);
+  chart.opacity = 1;
+
+  const blob = await exportStudioPptxBlob(document);
+  const zip = await JSZip.loadAsync(new Uint8Array(await blob.arrayBuffer()));
+  const chartEntry = Object.keys(zip.files).find((name) =>
+    /^ppt\/charts\/chart\d+\.xml$/u.test(name),
+  );
+  assert.ok(chartEntry, "export should include native chart XML");
+  const chartXml = await requiredText(zip, chartEntry);
+  assert.match(
+    chartXml,
+    /<a:alpha val="100000"\/>/u,
+    "100% Studio opacity must not be exported as an almost invisible 1% chart series",
+  );
 });
 
 async function requiredText(zip, path) {

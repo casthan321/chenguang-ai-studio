@@ -298,7 +298,7 @@ test("QA detects boundary, typography, density, contrast, overlap, title and emp
   const report = studio.runStudioQa(document);
   const codes = new Set(report.issues.map((item) => item.code));
 
-  for (const expected of ["MISSING_TITLE", "EMPTY_ELEMENT", "OUT_OF_BOUNDS", "FONT_TOO_SMALL", "TEXT_TOO_DENSE", "LOW_CONTRAST", "OVERLAP_RISK"]) {
+  for (const expected of ["MISSING_TITLE", "EMPTY_ELEMENT", "OUT_OF_BOUNDS", "FONT_TOO_SMALL", "TEXT_FRAME_TOO_SHORT", "TEXT_TOO_DENSE", "LOW_CONTRAST", "OVERLAP_RISK"]) {
     assert.ok(codes.has(expected), `expected ${expected}`);
   }
   assert.ok(report.score < 100);
@@ -818,4 +818,49 @@ test("representative ten-slide generation has no systemic overlap or text-densit
   const dataElements = dataSlide.elements.filter((element) => ["chart", "table", "metric"].includes(element.type));
   assert.ok(bodyElements.every((element) => element.frame.x >= bodyRegion.frame.x && element.frame.x + element.frame.width <= bodyRegion.frame.x + bodyRegion.frame.width));
   assert.ok(dataElements.every((element) => element.frame.x >= dataRegion.frame.x && element.frame.x + element.frame.width <= dataRegion.frame.x + dataRegion.frame.width));
+});
+
+test("commercial CJK titles reserve their rendered height before tables and quotes", async () => {
+  const studio = await importTypeScriptModule("../lib/studio-core.ts");
+  const commercialDeck = {
+    title: "经营复盘",
+    language: "zh-CN",
+    slides: [
+      {
+        id: "long-table-title",
+        type: "content",
+        title: "增长质量的主要矛盾，已经从规模不足转向效率分化",
+        content: [],
+        columns: [
+          { title: "继续投入", body: "复购会员运营" },
+          { title: "重点修复", body: "区域复制效率" },
+        ],
+      },
+      {
+        id: "long-quote-title",
+        type: "quote",
+        title: "下半年不是追求更多动作，而是证明哪些动作值得复制",
+        content: [],
+        quote: "把每一笔新增投入都变成可验证、可停止、可复制的经营实验。",
+        quoteAttribution: "经营复盘结论",
+      },
+    ],
+  };
+  const document = studio.createStudioDocument(commercialDeck, {
+    ...template,
+    style: "blueprint",
+  });
+  for (const slide of document.slides) {
+    const title = slide.elements.find(
+      (element) => element.type === "text" && element.role === "slide-title",
+    );
+    const evidence = slide.elements.find((element) =>
+      ["table", "quote"].includes(element.type),
+    );
+    assert.ok(title && evidence);
+    assert.ok(
+      evidence.frame.y >= title.frame.y + title.frame.height + 0.13,
+      `${evidence.type} must begin below the title's rendered multi-line box`,
+    );
+  }
 });

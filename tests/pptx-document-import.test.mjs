@@ -47,6 +47,13 @@ function textStyle(fontSize, color = "172033") {
 }
 
 function richStudioDocument() {
+  // Keep this round-trip fixture focused on the objects declared below. Built-in
+  // templates intentionally add editable commercial-decoration shapes, while an
+  // uploaded template preserves its own geometry and does not auto-compose them.
+  const importFixtureTemplate = {
+    ...BUILT_IN_TEMPLATES[0],
+    source: { kind: "uploaded", fileName: "round-trip-fixture.pptx" },
+  };
   const document = createStudioDocument(
     {
       title: "Editable PPTX round trip",
@@ -73,7 +80,7 @@ function richStudioDocument() {
         },
       ],
     },
-    BUILT_IN_TEMPLATES[0],
+    importFixtureTemplate,
   );
   document.slides[1].hidden = true;
   const title = document.slides[0].elements.find(

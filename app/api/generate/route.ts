@@ -10,6 +10,7 @@ import {
 } from "@/lib/ai-schema";
 import {
   attachPipelineReport,
+  GenerationPipelineError,
   generationPipelineInstructions,
   runLocalGenerationPipeline,
   runRemoteGenerationPipeline,
@@ -261,14 +262,16 @@ function systemPrompt(pageCount: number, language: "zh" | "en"): string {
     languageInstruction,
     `Return JSON only. The slides array must contain exactly ${pageCount} slides.`,
     "The first slide must be type cover and the last slide must be type closing. Use section sparingly.",
-    "Use concise, specific headlines and 2-5 useful content points per normal slide. Cover may have an empty content array.",
+    "Use concise, conclusion-style headlines and 2-5 useful content points per normal slide. Cover may have an empty content array.",
     "Keep the deck title focused on the topic. Never append scenario, objective, outcome, duration, tone, density, or custom-instruction labels to the title.",
-    "Build a narrative from context and insight through strategy, evidence, action, and conclusion.",
+    "Build the story before styling: choose one argument arc, make every slide do one job, and move from context and insight through evidence, choice, action, and conclusion.",
     "Do not invent precise statistics, citations, customer names, or claims not supplied by the user.",
-    "visualHint describes a purposeful composition or chart, not generic decoration. Speaker notes add delivery value instead of repeating bullets.",
+    "Every slide must include purpose, takeawayHeadline, layoutIntent, density, visualPlan, assetBrief, and evidenceStatus. Do not return a text-only outline.",
+    "visualHint describes a purposeful renderer-ready composition, not generic decoration. Speaker notes add delivery value instead of repeating bullets.",
+    "Never invent chart values or metrics. Structured numeric visuals are accepted only when every value is present in the user-provided fields.",
     "Every id must be unique. Optional fields may be omitted or set to null. JSON schema:",
     JSON.stringify(deckSpecJsonSchema),
-    'Example JSON shape: {"title":"...","subtitle":null,"audience":"...","language":"zh","theme":"...","slides":[{"id":"slide-01","type":"cover","title":"...","subtitle":"...","content":[],"notes":"...","visualHint":"...","metric":null}]}.',
+    'Compact example shape: {"title":"...","subtitle":null,"audience":"...","language":"zh","theme":"...","story":{"arc":"situation-complication-resolution","centralClaim":"...","audienceBeliefBefore":"...","audienceBeliefAfter":"...","strongestEvidence":"...","mainObjection":"..."},"slides":[{"id":"slide-01","type":"cover","title":"...","subtitle":"...","content":[],"notes":"...","visualHint":"cover hero ...","purpose":"...","takeawayHeadline":"...","layoutIntent":"cover-hero","density":"airy","visualPlan":{"kind":"hero","composition":"...","focalPoint":"...","supportingElements":[],"dataPolicy":"qualitative-only"},"assetBrief":{"kind":"none","description":"...","purpose":"...","placement":"...","sourcePreference":"none","altText":"..."},"metric":null,"metrics":null,"chart":null,"columns":null,"insight":null,"evidenceStatus":"supplied"}]}.',
   ].join("\n");
 }
 
@@ -652,7 +655,7 @@ async function generateWithOpenAI(
           },
         },
         ...(reasoning ? { reasoning } : {}),
-        max_output_tokens: 8_000,
+        max_output_tokens: structuredDeckMaxTokens(input.pageCount),
       }),
     },
     settings.timeoutMs ?? DEFAULT_TIMEOUT_MS,
@@ -665,7 +668,7 @@ async function generateWithOpenAI(
   );
 }
 
-function deepSeekMaxTokens(pageCount: number): number {
+function structuredDeckMaxTokens(pageCount: number): number {
   // A 40-page deck needs materially more room than an 8-page deck. This is a
   // ceiling, not a spending target; concise prompts normally finish far below it.
   return Math.min(32_000, Math.max(6_000, 1_200 + pageCount * 650));
@@ -716,8 +719,7 @@ async function generateWithChatCompletions(
             { role: "user", content: createGenerationUserPrompt(input, language) },
           ],
           response_format: { type: "json_object" },
-          max_tokens:
-            provider === "deepseek" ? deepSeekMaxTokens(input.pageCount) : 8_000,
+          max_tokens: structuredDeckMaxTokens(input.pageCount),
           stream: false,
         }),
       },
@@ -916,6 +918,16 @@ export async function POST(request: Request) {
           ...(error.details ? { details: error.details } : {}),
         },
         { status: error.status },
+      );
+    }
+    if (error instanceof GenerationPipelineError) {
+      return Response.json(
+        {
+          error: error.message,
+          code: "PROVIDER_UNSUPPORTED_STRUCTURED_DATA",
+          retryable: true,
+        },
+        { status: 502 },
       );
     }
     return Response.json(
