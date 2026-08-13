@@ -137,6 +137,10 @@ export function createImportedTemplateRepresentativeDocument(
   resized.canvas = { ...target };
   resized.theme.layouts = resized.theme.layouts.map((layout) => ({
     ...layout,
+    elements: layout.elements?.map((element) => ({
+      ...element,
+      frame: scaleFrame(element.frame, scaleX, scaleY),
+    })),
     regions: layout.regions.map((region) => ({
       ...region,
       frame: scaleFrame(region.frame, scaleX, scaleY),
@@ -218,13 +222,8 @@ export function studioDocumentToTemplate(document: StudioDocument): Template {
       inferenceVersion: "1.0",
       theme: structuredClone(document.theme),
       brand: structuredClone(document.brand),
-      layouts: document.theme.layouts.map((layout) => ({
-        ...structuredClone(layout),
-        regions: layout.regions.map((region) => ({
-          ...structuredClone(region),
-          required: region.required ?? false,
-        })),
-      })),
+      // Native Studio layouts already live losslessly in `theme`; the compact
+      // OOXML-derived summary field is intentionally reserved for imports.
     },
   };
 }

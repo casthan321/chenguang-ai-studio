@@ -27,6 +27,23 @@ test("PPTX upload exposes two explicit, retryable import paths", async () => {
   assert.match(source, /TemplateImportWorkbench/);
   assert.doesNotMatch(source, />\s*仅保存模板\s*</);
   assert.match(source, /customTemplates\.filter\(\(item\) => item\.id !== template\.id\)/);
+  assert.match(source, /useState<Template\[\]>\(\[\]\)/);
+  assert.doesNotMatch(
+    source,
+    /useState<Template\[\]>\(\(\) =>\s*safeParse\("chenguang-templates"/s,
+  );
+  assert.match(
+    source,
+    /const storedTemplates = safeParse<unknown>\("chenguang-templates", \[\]\)/,
+  );
+  assert.match(
+    source,
+    /const \[provider, setProvider\] = useState<ProviderSettings>\(\{/,
+  );
+  assert.doesNotMatch(
+    source,
+    /useState<ProviderSettings>\(\(\) =>[\s\S]*?chenguang-provider-v2/,
+  );
 });
 
 test("template extraction gate requires real structure, layout selection and four representative pages", async () => {
@@ -43,6 +60,12 @@ test("template extraction gate requires real structure, layout selection and fou
     "已观察",
     "已推断",
     "不支持",
+    "结构解析完成",
+    "代表页可预览",
+    "默认选择源稿实际使用版式",
+    "源稿使用",
+    "示例内容，仅用于测试版式",
+    "四类版式尚未全部匹配，保存已暂停",
     "通过四类试套用并保存模板",
   ]) {
     assert.match(source, new RegExp(contract.replaceAll("/", "\\/")));
@@ -50,13 +73,106 @@ test("template extraction gate requires real structure, layout selection and fou
   assert.match(source, /finalizeImportedTemplate/);
   assert.match(source, /createImportedTemplateRepresentativeDocument/);
   assert.match(source, /selectedLayoutIds\.length/);
-  assert.match(source, /disabled=!\{representative\}|disabled=\{!representative\}/);
+  assert.match(source, /disabled=!\{previewReady\}|disabled=\{!previewReady\}/);
+  assert.match(source, /layout\?\.category === expectedCategory/);
+  assert.match(source, /new Set\(trialChecks\.map\(\(check\) => check\.layoutId\)\.filter\(Boolean\)\)\.size/);
+  assert.match(source, /missingTrialCategories\.length === 0/);
+  assert.match(source, /\.filter\(\(layout\) => \(layout\.usageCount \?\? 0\) > 0\)/);
+  assert.match(source, /sourceSlideNumbers\.slice\(0, 8\)/);
+  assert.match(source, /仅选源稿使用/);
+  assert.match(source, /不会从源 PPT\s*提取，也不会保存为模板正文/);
+  assert.match(source, /boundedPreviewFrame\(primitive, pageSize\)/);
+  assert.match(source, /data-preview-layer=\{layer\.id\}/);
+  assert.match(source, /template-preview-layer-\$\{layer\.id\}/);
+  assert.match(source, /id:\s*"master"/);
+  assert.match(source, /id:\s*"layout"/);
+  assert.match(source, /id:\s*"regions"/);
+  assert.match(source, /\.filter\(\s*\(primitive\) => primitive\.kind !== "placeholder"/s);
+  assert.match(source, /layout\?\.regions\.map/);
+  assert.doesNotMatch(source, /layout\?\.previewPrimitives \?\?\s*layout\?\.regions\.map/s);
+  assert.match(source, /template-representative-preview/);
+  assert.doesNotMatch(source, /primitive\.frame\.x\s*\/\s*pageSize\.width/);
 
   const css = await readFile(new URL("../app/globals.css", import.meta.url), "utf8");
   assert.match(css, /\.modal-template-workbench\s*\{[^}]*width:\s*min\(1180px/s);
   assert.match(css, /\.template-import-scroll\s*\{[^}]*overflow-y:\s*auto/s);
   assert.match(css, /@media \(max-width:\s*720px\)[\s\S]*?\.modal-template-workbench\s*\{[^}]*height:\s*100dvh/s);
-  assert.match(css, /@media \(max-width:\s*720px\)[\s\S]*?\.template-import-scroll\s*\{[^}]*100dvh/s);
+  assert.match(css, /@media \(max-width:\s*720px\)[\s\S]*?\.template-import-scroll\s*\{[^}]*max-height:\s*none/s);
+});
+
+test("template previews contain every absolute layer inside the real-ratio stage", async () => {
+  const source = await readFile(
+    new URL("../app/components/TemplateImportWorkbench.tsx", import.meta.url),
+    "utf8",
+  );
+  const css = await readFile(new URL("../app/globals.css", import.meta.url), "utf8");
+
+  assert.match(source, /aspectRatio:\s*`\$\{pageSize\.width\}\/\$\{pageSize\.height\}`/);
+  assert.match(source, /data-page-width=\{pageSize\.width\}/);
+  assert.match(source, /sourceDocument\?: StudioDocument/);
+  assert.match(source, /sourceDocument\.slides\.slice\(0, 6\)/);
+  assert.match(source, /源页面参考/);
+  assert.match(source, /模板只保存设计结构，不会把这些正文带入新演示文稿/);
+  assert.match(source, /Math\.max\(0, Math\.min\(pageSize\.width, x\)\)/);
+  assert.match(source, /Math\.max\(0, Math\.min\(pageSize\.height, y\)\)/);
+  assert.match(css, /\.template-structure-preview\s*\{[^}]*overflow:\s*hidden;[^}]*isolation:\s*isolate;[^}]*contain:\s*layout paint style;/s);
+  assert.match(css, /\.template-preview-layer\s*\{[^}]*position:\s*absolute;[^}]*inset:\s*0;[^}]*overflow:\s*hidden;/s);
+
+  // Regression for the screenshot failure: outside the slide-list context,
+  // thumbnail children used to position themselves against the modal.
+  assert.match(css, /\.studio-static-thumbnail\s*\{[^}]*position:\s*relative;[^}]*overflow:\s*hidden;[^}]*isolation:\s*isolate;/s);
+  assert.match(css, /\.template-representative-grid article > div\s*\{[^}]*position:\s*relative;[^}]*overflow:\s*hidden;/s);
+  assert.match(css, /\.template-trial-badge\s*\{[^}]*position:\s*absolute;[^}]*z-index:\s*5;/s);
+  assert.match(css, /body:has\(\.modal-template-workbench\)\s*\{[^}]*overflow:\s*hidden;/s);
+  assert.match(css, /\.template-import-footer \.button-primary:disabled\s*\{[^}]*background:\s*#e7e9ee;[^}]*opacity:\s*1;/s);
+});
+
+test("template structural previews render validated inline media and label unsupported media", async () => {
+  const source = await readFile(
+    new URL("../app/components/TemplateImportWorkbench.tsx", import.meta.url),
+    "utf8",
+  );
+  const css = await readFile(new URL("../app/globals.css", import.meta.url), "utf8");
+
+  assert.match(source, /primitive\.imageDataUrl/);
+  assert.match(source, /backgroundImage:\s*hasSafeMediaPreview/);
+  assert.match(source, /backgroundSize:\s*hasSafeMediaPreview/);
+  assert.match(source, /is-media-placeholder/);
+  assert.match(source, /template-preview-media-label/);
+  assert.match(css, /\.template-preview-primitive\.has-media-preview/);
+  assert.match(css, /\.template-preview-primitive\.is-media-placeholder/);
+  assert.match(css, /\.template-preview-media-label/);
+});
+
+test("template workbench has explicit phone portrait contracts for 390x844 and 360x800", async () => {
+  const css = await readFile(new URL("../app/globals.css", import.meta.url), "utf8");
+  const start = css.indexOf("@media (max-width: 720px) {", css.indexOf("PPTX template extraction workbench"));
+  const narrowStart = css.indexOf("@media (max-width: 420px) {", start);
+  const mobile = css.slice(start, narrowStart);
+  const narrow = css.slice(narrowStart);
+
+  assert.notEqual(start, -1);
+  assert.notEqual(narrowStart, -1);
+  for (const viewport of ["390x844", "360x800"]) {
+    assert.match(mobile, /\.modal-backdrop:has\(\.modal-template-workbench\)\s*\{[^}]*padding:\s*0;/s, viewport);
+    assert.match(mobile, /\.modal-template-workbench\s*\{[^}]*height:\s*100dvh;[^}]*max-height:\s*100dvh;/s, viewport);
+    assert.match(mobile, /\.template-import-scroll\s*\{[^}]*max-height:\s*none;[^}]*scroll-padding:/s, viewport);
+    assert.match(mobile, /\.template-import-footer\s*\{[^}]*bottom:\s*-1px;/s, viewport);
+    assert.match(narrow, /\.template-preview-grid,[\s\S]*?\.template-source-grid\s*\{[^}]*grid-template-columns:\s*1fr;/s, viewport);
+  }
+});
+
+test("template workbench has a compact, independently scrollable 667x390 landscape contract", async () => {
+  const css = await readFile(new URL("../app/globals.css", import.meta.url), "utf8");
+  const marker = "@media (max-width: 720px) and (max-height: 500px) {";
+  const start = css.indexOf(marker, css.indexOf("PPTX template extraction workbench"));
+  const landscape = css.slice(start);
+  assert.notEqual(start, -1);
+  assert.match(landscape, /\.modal-template-workbench\s*\{[^}]*padding:\s*8px 10px 6px;/s);
+  assert.match(landscape, /\.template-import-scroll\s*\{[^}]*scroll-padding-bottom:\s*72px;/s);
+  assert.match(landscape, /\.template-import-status\s*\{[^}]*repeat\(3,/s);
+  assert.match(landscape, /\.template-preview-grid,[\s\S]*?\.template-source-grid\s*\{[^}]*repeat\(2,/s);
+  assert.match(landscape, /\.template-import-footer\s*\{[^}]*flex-direction:\s*row;/s);
 });
 
 test("repository-generated 4:3 chart deck completes extract, save, market-preview and new-deck journey", async () => {

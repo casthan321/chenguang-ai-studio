@@ -9,6 +9,7 @@ import type {
   ImportedPptxLayoutSummary,
   ImportedPptxMasterSummary,
   ImportedPptxPreviewPrimitive,
+  ImportedPptxThemeSummary,
   ImportedTemplateResult,
   PptxImportWarning,
   Template,
@@ -20,6 +21,8 @@ const MAX_ENTRY_BYTES = 20 * 1024 * 1024;
 const MAX_TOTAL_INFLATED_BYTES = 160 * 1024 * 1024;
 const MAX_ZIP_ENTRIES = 5_000;
 const EMUS_PER_INCH = 914_400;
+const MAX_EMBEDDED_TEMPLATE_IMAGE_BYTES = 2 * 1024 * 1024;
+const MAX_TOTAL_TEMPLATE_IMAGE_BYTES = 8 * 1024 * 1024;
 
 type XmlNode = Record<string, unknown>;
 
@@ -44,6 +47,12 @@ function asString(value: unknown): string | undefined {
   if (typeof value === "string") return value;
   if (typeof value === "number") return String(value);
   return undefined;
+}
+
+function ooxmlBoolean(value: unknown, fallback = true): boolean {
+  const normalized = asString(value)?.trim().toLowerCase();
+  if (normalized === undefined) return fallback;
+  return !["0", "false", "off", "no"].includes(normalized);
 }
 
 function first(value: unknown): unknown {
@@ -262,11 +271,23 @@ function extractTheme(themeXml: unknown): {
   const minor = asRecord(first(fontScheme?.minorFont));
   const majorLatin = asRecord(first(major?.latin));
   const minorLatin = asRecord(first(minor?.latin));
+  const majorEastAsian = asRecord(first(major?.ea));
+  const minorEastAsian = asRecord(first(minor?.ea));
+  const firstSupplementalTypeface = (node: XmlNode | undefined): string | undefined =>
+    allNodes(node, "font")
+      .map((font) => asString(font["@_typeface"])?.trim())
+      .find(Boolean);
   return {
     name: asString(theme?.["@_name"]),
     colors,
-    headingFont: asString(majorLatin?.["@_typeface"]) || undefined,
-    bodyFont: asString(minorLatin?.["@_typeface"]) || undefined,
+    headingFont:
+      asString(majorLatin?.["@_typeface"])?.trim() ||
+      asString(majorEastAsian?.["@_typeface"])?.trim() ||
+      firstSupplementalTypeface(major),
+    bodyFont:
+      asString(minorLatin?.["@_typeface"])?.trim() ||
+      asString(minorEastAsian?.["@_typeface"])?.trim() ||
+      firstSupplementalTypeface(minor),
   };
 }
 
@@ -465,17 +486,176 @@ function extractFrameWithEvidence(
   };
 }
 
+function observedFrame(
+  shape: XmlNode,
+  pageSize: TemplatePageSize,
+): ImportedPptxLayoutRegion["frame"] | undefined {
+  const shapeProperties = asRecord(first(shape.spPr));
+  const transform =
+    asRecord(first(shapeProperties?.xfrm)) ?? asRecord(first(shape.xfrm));
+  const offset = asRecord(first(transform?.off));
+  const extent = asRecord(first(transform?.ext));
+  const values = [
+    Number(asString(offset?.["@_x"])),
+    Number(asString(offset?.["@_y"])),
+    Number(asString(extent?.["@_cx"])),
+    Number(asString(extent?.["@_cy"])),
+  ];
+  if (!values.every(Number.isFinite) || values[2] <= 0 || values[3] <= 0)
+    return undefined;
+  return extractFrame(shape, "custom", pageSize, 0);
+}
+
+function colorMapFromNode(node: XmlNode | undefined): Record<string, string> {
+  const map =
+    asRecord(first(node?.clrMap)) ??
+    asRecord(first(node?.overrideClrMapping)) ??
+    (node && Object.keys(node).some((key) => key.startsWith("@_")) ? node : undefined);
+  if (!map) return {};
+  return Object.fromEntries(
+    Object.entries(map)
+      .filter(([key, value]) => key.startsWith("@_") && asString(value))
+      .map(([key, value]) => [key.slice(2), asString(value)!]),
+  );
+}
+
+function mappedSchemeKey(
+  key: string | undefined,
+  colorMap: Record<string, string>,
+): string | undefined {
+  if (!key) return undefined;
+  return colorMap[key] || key;
+}
+
+function ooxmlPercent(node: XmlNode | undefined): number | undefined {
+  const value = Number(asString(node?.["@_val"]));
+  return Number.isFinite(value) ? Math.max(0, Math.min(100_000, value)) / 100_000 : undefined;
+}
+
+function colorOpacity(value: unknown): number | undefined {
+  const record = asRecord(first(value));
+  if (!record) return undefined;
+  const color =
+    asRecord(first(record.srgbClr)) ??
+    asRecord(first(record.sysClr)) ??
+    asRecord(first(record.schemeClr));
+  return ooxmlPercent(asRecord(first(color?.alpha)));
+}
+
+function shapeRotation(shapeProperties: XmlNode | undefined): number | undefined {
+  const transform = asRecord(first(shapeProperties?.xfrm));
+  const raw = Number(asString(transform?.["@_rot"]));
+  if (!Number.isFinite(raw)) return undefined;
+  let degrees = raw / 60_000;
+  degrees = ((degrees % 360) + 360) % 360;
+  if (degrees > 180) degrees -= 360;
+  return Number(degrees.toFixed(4));
+}
+
+function strokeWidth(line: XmlNode | undefined): number | undefined {
+  const raw = Number(asString(line?.["@_w"]));
+  return Number.isFinite(raw) && raw > 0
+    ? Number(Math.max(0.1, Math.min(100, raw / 12_700)).toFixed(3))
+    : undefined;
+}
+
+function strokeDash(line: XmlNode | undefined): "solid" | "dash" | "dot" | undefined {
+  const preset = asString(
+    asRecord(first(line?.prstDash))?.["@_val"],
+  )?.toLowerCase();
+  if (!preset || preset === "solid") return preset ? "solid" : undefined;
+  if (preset.includes("dot")) return "dot";
+  if (preset.includes("dash")) return "dash";
+  return undefined;
+}
+
+function transformHexColor(base: HexColor, colorNode: XmlNode | undefined): HexColor {
+  if (!colorNode) return base;
+  let channels = [
+    Number.parseInt(base.slice(0, 2), 16),
+    Number.parseInt(base.slice(2, 4), 16),
+    Number.parseInt(base.slice(4, 6), 16),
+  ];
+  const shade = ooxmlPercent(asRecord(first(colorNode.shade)));
+  if (shade !== undefined) channels = channels.map((channel) => channel * shade);
+  const tint = ooxmlPercent(asRecord(first(colorNode.tint)));
+  if (tint !== undefined)
+    channels = channels.map((channel) => channel + (255 - channel) * (1 - tint));
+  const lumMod = ooxmlPercent(asRecord(first(colorNode.lumMod)));
+  if (lumMod !== undefined) channels = channels.map((channel) => channel * lumMod);
+  const lumOff = ooxmlPercent(asRecord(first(colorNode.lumOff)));
+  if (lumOff !== undefined) channels = channels.map((channel) => channel + 255 * lumOff);
+  return channels
+    .map((channel) => Math.round(Math.max(0, Math.min(255, channel))).toString(16).padStart(2, "0"))
+    .join("")
+    .toUpperCase();
+}
+
 function schemeAwareColor(
   value: unknown,
   themeColors: Record<string, string>,
+  colorMap: Record<string, string> = {},
 ): HexColor | undefined {
   const record = asRecord(first(value));
   if (!record) return undefined;
-  const direct = extractColor(record);
-  if (direct) return direct;
+  const srgb = asRecord(first(record.srgbClr));
+  const system = asRecord(first(record.sysClr));
+  const direct = hex(srgb?.["@_val"]) ?? hex(system?.["@_lastClr"]);
+  if (direct) return transformHexColor(direct, srgb ?? system);
   const scheme = asRecord(first(record.schemeClr));
-  const key = asString(scheme?.["@_val"]);
-  return key ? themeColors[key] : undefined;
+  const key = mappedSchemeKey(asString(scheme?.["@_val"]), colorMap);
+  const base = key ? themeColors[key] : undefined;
+  return base ? transformHexColor(base, scheme) : undefined;
+}
+
+function directShapeNodes(
+  commonSlideData: XmlNode | undefined,
+): Array<{ node: XmlNode; kind: "shape" | "media" | "data" | "group" }> {
+  const tree = asRecord(first(commonSlideData?.spTree));
+  if (!tree) return [];
+  const values = <T extends string>(key: T, kind: "shape" | "media" | "data" | "group") => {
+    const raw = tree[key];
+    const nodes = Array.isArray(raw) ? raw : raw ? [raw] : [];
+    return nodes.filter(isRecord).map((node) => ({ node, kind }));
+  };
+  return [
+    ...values("sp", "shape"),
+    ...values("pic", "media"),
+    ...values("graphicFrame", "data"),
+    ...values("grpSp", "group"),
+  ];
+}
+
+function nonVisualProperties(node: XmlNode): {
+  properties?: XmlNode;
+  application?: XmlNode;
+  placeholder?: XmlNode;
+} {
+  const nonVisual =
+    asRecord(first(node.nvSpPr)) ??
+    asRecord(first(node.nvGraphicFramePr)) ??
+    asRecord(first(node.nvPicPr)) ??
+    asRecord(first(node.nvGrpSpPr));
+  const application = asRecord(first(nonVisual?.nvPr));
+  return {
+    properties: asRecord(first(nonVisual?.cNvPr)),
+    application,
+    placeholder: asRecord(first(application?.ph)),
+  };
+}
+
+function placeholderIdentity(node: XmlNode): {
+  type: string;
+  index: number;
+  hasPlaceholder: boolean;
+} {
+  const placeholder = nonVisualProperties(node).placeholder;
+  const parsedIndex = Number(asString(placeholder?.["@_idx"]));
+  return {
+    type: asString(placeholder?.["@_type"])?.trim() || "obj",
+    index: Number.isFinite(parsedIndex) && parsedIndex >= 0 ? parsedIndex : 0,
+    hasPlaceholder: Boolean(placeholder),
+  };
 }
 
 function shapeText(shape: XmlNode): string | undefined {
@@ -503,74 +683,340 @@ function shapeText(shape: XmlNode): string | undefined {
   return text ? text.slice(0, 160) : undefined;
 }
 
-function structuralPreviewPrimitives(
+interface EmbeddedMediaBudget {
+  remainingBytes: number;
+  cache: Map<string, { dataUrl?: string; mimeType?: string; reason?: string }>;
+}
+
+function imageMimeType(partName: string): string | undefined {
+  const extension = partName.split(".").pop()?.toLowerCase();
+  if (extension === "png") return "image/png";
+  if (extension === "jpg" || extension === "jpeg") return "image/jpeg";
+  if (extension === "gif") return "image/gif";
+  return undefined;
+}
+
+function matchesImageMagic(bytes: Uint8Array, mimeType: string): boolean {
+  if (mimeType === "image/png") {
+    const signature = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+    return signature.every((value, index) => bytes[index] === value);
+  }
+  if (mimeType === "image/jpeg")
+    return bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+  if (mimeType === "image/gif") {
+    const header = String.fromCharCode(...bytes.slice(0, 6));
+    return header === "GIF87a" || header === "GIF89a";
+  }
+  return false;
+}
+
+async function relationshipMap(
+  entries: JSZip.JSZipObject[],
+  partName: string,
+): Promise<Map<string, { type: string; target?: string }>> {
+  const entry = entries.find(
+    (candidate) => candidate.name === relationshipEntryName(partName),
+  );
+  if (!entry) return new Map();
+  const relationships = allNodes(await readXml(entry), "Relationship");
+  return new Map(
+    relationships.flatMap((relationship) => {
+      const id = asString(relationship["@_Id"])?.trim();
+      const type = asString(relationship["@_Type"])?.trim() || "";
+      if (!id || relationshipIsExternal(relationship)) return [];
+      return [[id, { type, target: resolvePartTarget(partName, relationTarget(relationship)) }]];
+    }),
+  );
+}
+
+async function embeddedImageForNode(
+  entries: JSZip.JSZipObject[],
+  partName: string,
+  node: XmlNode,
+  budget: EmbeddedMediaBudget,
+): Promise<{ dataUrl?: string; mimeType?: string; reason?: string }> {
+  const blipFill = asRecord(first(node.blipFill));
+  const blip = asRecord(first(blipFill?.blip));
+  const relationshipId =
+    asString(blip?.["@_embed"])?.trim() || asString(blip?.["@_link"])?.trim();
+  if (!relationshipId) return { reason: "图片对象没有可读取的内嵌媒体关系。" };
+  const relationships = await relationshipMap(entries, partName);
+  const relationship = relationships.get(relationshipId);
+  if (!relationship?.target || !relationship.type.toLowerCase().endsWith("/image"))
+    return { reason: "图片对象未关联到安全的内嵌图片。" };
+  const cached = budget.cache.get(relationship.target);
+  if (cached) return cached;
+  const mimeType = imageMimeType(relationship.target);
+  if (!mimeType) {
+    const unsupported = {
+      reason: `暂不支持的模板图片格式：.${relationship.target.split(".").pop()?.toLowerCase() || "unknown"}`,
+    };
+    budget.cache.set(relationship.target, unsupported);
+    return unsupported;
+  }
+  const mediaEntry = entries.find((candidate) => candidate.name === relationship.target);
+  if (!mediaEntry) return { reason: "图片关系指向的包内媒体不存在。" };
+  const bytes = await mediaEntry.async("uint8array");
+  if (!matchesImageMagic(bytes, mimeType)) {
+    const mismatched = { reason: "内嵌图片的实际文件签名与声明格式不一致，只保留结构边界。" };
+    budget.cache.set(relationship.target, mismatched);
+    return mismatched;
+  }
+  if (
+    bytes.byteLength > MAX_EMBEDDED_TEMPLATE_IMAGE_BYTES ||
+    bytes.byteLength > budget.remainingBytes
+  ) {
+    const oversized = { reason: "内嵌图片超过模板保留预算，只记录结构边界。" };
+    budget.cache.set(relationship.target, oversized);
+    return oversized;
+  }
+  budget.remainingBytes -= bytes.byteLength;
+  const base64 = await mediaEntry.async("base64");
+  const resolved = { dataUrl: `data:${mimeType};base64,${base64}`, mimeType };
+  budget.cache.set(relationship.target, resolved);
+  return resolved;
+}
+
+function firstTextStyle(
+  node: XmlNode,
+  themeColors: Record<string, string>,
+  colorMap: Record<string, string>,
+  fallbackFont: string | undefined,
+): Pick<
+  ImportedPptxPreviewPrimitive,
+  | "fontFamily"
+  | "fontSize"
+  | "fontColor"
+  | "bold"
+  | "italic"
+  | "alignment"
+  | "verticalAlign"
+  | "unsupportedReason"
+> {
+  const runProperties = allNodes(node, "rPr")[0] ?? allNodes(node, "defRPr")[0];
+  const latin = asRecord(first(runProperties?.latin));
+  const eastAsian = asRecord(first(runProperties?.ea));
+  const rawFont =
+    asString(latin?.["@_typeface"])?.trim() ||
+    asString(eastAsian?.["@_typeface"])?.trim();
+  const fontFamily = rawFont?.startsWith("+") ? fallbackFont : rawFont || fallbackFont;
+  const rawSize = Number(asString(runProperties?.["@_sz"]));
+  const paragraph =
+    allNodes(node, "pPr")[0] ?? allNodes(node, "lvl1pPr")[0];
+  const alignmentValue = asString(paragraph?.["@_algn"]);
+  const alignment =
+    alignmentValue === "ctr"
+      ? "center"
+      : alignmentValue === "r"
+        ? "right"
+        : alignmentValue === "just"
+          ? "justify"
+          : alignmentValue === "l"
+            ? "left"
+            : undefined;
+  const bodyProperties = allNodes(node, "bodyPr")[0];
+  const anchor = asString(bodyProperties?.["@_anchor"]);
+  const verticalAlign =
+    anchor === "ctr"
+      ? "middle"
+      : anchor === "b"
+        ? "bottom"
+        : anchor === "t"
+          ? "top"
+          : undefined;
+  const textDirection = asString(bodyProperties?.["@_vert"]);
+  const unsupportedReason =
+    textDirection && textDirection !== "horz"
+      ? `暂不支持的 PowerPoint 文字方向：${textDirection}`
+      : undefined;
+  const boldValue = asString(runProperties?.["@_b"]);
+  const italicValue = asString(runProperties?.["@_i"]);
+  return {
+    fontFamily,
+    fontSize: Number.isFinite(rawSize) && rawSize > 0 ? rawSize / 100 : undefined,
+    fontColor: schemeAwareColor(runProperties?.solidFill, themeColors, colorMap),
+    bold:
+      boldValue === undefined
+        ? undefined
+        : boldValue === "1" || boldValue === "true",
+    italic:
+      italicValue === undefined
+        ? undefined
+        : italicValue === "1" || italicValue === "true",
+    alignment,
+    verticalAlign,
+    unsupportedReason,
+  };
+}
+
+function placeholderTextStyle(
+  node: XmlNode | undefined,
+  themeColors: Record<string, string>,
+  colorMap: Record<string, string>,
+  fallbackFont: string | undefined,
+): {
+  style?: ImportedPptxLayoutRegion["textStyle"];
+  unsupportedReason?: string;
+} {
+  if (!node) return {};
+  const extracted = firstTextStyle(node, themeColors, colorMap, fallbackFont);
+  const style = {
+    fontFamily: extracted.fontFamily,
+    fontSize: extracted.fontSize,
+    color: extracted.fontColor,
+    bold: extracted.bold,
+    italic: extracted.italic,
+    align: extracted.alignment,
+    verticalAlign: extracted.verticalAlign,
+  };
+  const defined = Object.fromEntries(
+    Object.entries(style).filter(([, value]) => value !== undefined),
+  ) as NonNullable<ImportedPptxLayoutRegion["textStyle"]>;
+  return {
+    style: Object.keys(defined).length ? defined : undefined,
+    unsupportedReason: extracted.unsupportedReason,
+  };
+}
+
+async function structuralPreviewPrimitives(
   commonSlideData: XmlNode | undefined,
   source: ImportedPptxPreviewPrimitive["source"],
   pageSize: TemplatePageSize,
   themeColors: Record<string, string>,
-): ImportedPptxPreviewPrimitive[] {
-  const nodes: Array<{ node: XmlNode; kind: "shape" | "media" | "data" }> = [
-    ...allNodes(commonSlideData, "sp").map((node) => ({ node, kind: "shape" as const })),
-    ...allNodes(commonSlideData, "pic").map((node) => ({ node, kind: "media" as const })),
-    ...allNodes(commonSlideData, "graphicFrame").map((node) => ({ node, kind: "data" as const })),
-  ];
-  return nodes.slice(0, 120).map(({ node, kind }, index) => {
-    const nonVisual =
-      asRecord(first(node.nvSpPr)) ??
-      asRecord(first(node.nvGraphicFramePr)) ??
-      asRecord(first(node.nvPicPr));
-    const properties = asRecord(first(nonVisual?.cNvPr));
-    const application = asRecord(first(nonVisual?.nvPr));
-    const placeholder = asRecord(first(application?.ph));
-    const placeholderType = asString(placeholder?.["@_type"])?.trim();
-    const contract = placeholderContract(placeholderType || "custom");
+  options: {
+    colorMap?: Record<string, string>;
+    entries?: JSZip.JSZipObject[];
+    partName?: string;
+    mediaBudget?: EmbeddedMediaBudget;
+    fallbackFont?: string;
+  } = {},
+): Promise<ImportedPptxPreviewPrimitive[]> {
+  const colorMap = options.colorMap ?? {};
+  const nodes = directShapeNodes(commonSlideData).slice(0, 120);
+  return Promise.all(nodes.map(async ({ node, kind }, index) => {
+    const { properties, placeholder } = nonVisualProperties(node);
+    const identity = placeholderIdentity(node);
+    const contract = placeholderContract(identity.type);
     const geometry = extractFrameWithEvidence(node, contract.role, pageSize, index);
-    const shapeProperties = asRecord(first(node.spPr));
+    const shapeProperties = asRecord(first(node.spPr)) ?? asRecord(first(node.grpSpPr));
     const presetGeometry = asString(
       asRecord(first(shapeProperties?.prstGeom))?.["@_prst"],
     )?.trim();
     const supportedPreset =
       !presetGeometry ||
-      [
-        "rect",
-        "roundRect",
-        "ellipse",
-        "line",
-        "triangle",
-        "rtTriangle",
-        "hexagon",
-        "rightArrow",
-        "leftArrow",
-        "upArrow",
-        "downArrow",
-      ].includes(presetGeometry);
-    const fill = schemeAwareColor(shapeProperties?.solidFill, themeColors);
+      ["rect", "roundRect", "ellipse", "line", "triangle", "rtTriangle", "hexagon", "rightArrow", "leftArrow", "upArrow", "downArrow"].includes(presetGeometry);
+    const fill = schemeAwareColor(shapeProperties?.solidFill, themeColors, colorMap);
+    const fillOpacity = colorOpacity(shapeProperties?.solidFill);
     const line = asRecord(first(shapeProperties?.ln));
-    const stroke = schemeAwareColor(line?.solidFill, themeColors);
+    const stroke = schemeAwareColor(line?.solidFill, themeColors, colorMap);
+    const resolvedStrokeWidth = strokeWidth(line);
+    const resolvedStrokeOpacity = colorOpacity(line?.solidFill);
+    const resolvedStrokeDash = strokeDash(line);
+    const rawStrokeDash = asString(
+      asRecord(first(line?.prstDash))?.["@_val"],
+    )?.trim();
+    const strokeUnsupportedReason =
+      rawStrokeDash && !resolvedStrokeDash
+        ? `Unsupported PowerPoint line dash: ${rawStrokeDash}`
+        : undefined;
+    const rotation = shapeRotation(shapeProperties);
     const text = shapeText(node);
+    const textEvidence = firstTextStyle(
+      node,
+      themeColors,
+      colorMap,
+      options.fallbackFont,
+    );
+    const image =
+      kind === "media" && options.entries && options.partName && options.mediaBudget
+        ? await embeddedImageForNode(
+            options.entries,
+            options.partName,
+            node,
+            options.mediaBudget,
+          )
+        : undefined;
+    const visualUnsupportedReason =
+      kind === "group"
+        ? "组合对象只保留外框；不会用错误的子对象坐标冒充原始布局。"
+        : !supportedPreset
+          ? `不支持的 PowerPoint 预设几何：${presetGeometry}`
+          : kind === "data"
+            ? "图表、表格或 SmartArt 只保留结构边界。"
+            : image?.reason;
+    const unsupportedReason = [
+      visualUnsupportedReason,
+      strokeUnsupportedReason,
+      textEvidence.unsupportedReason,
+    ]
+      .filter(Boolean)
+      .join("；") || undefined;
     return {
       id: `${source}-primitive-${index + 1}`,
       source,
-      kind: placeholder ? "placeholder" : text ? "text" : kind,
+      kind: placeholder ? "placeholder" : text ? "text" : kind === "group" ? "shape" : kind,
       name:
         asString(properties?.["@_name"])?.trim().slice(0, 160) ||
         `${source === "master" ? "母版" : "版式"}对象 ${index + 1}`,
       frame: geometry.frame,
       fill,
+      fillOpacity,
       stroke,
+      strokeWidth: resolvedStrokeWidth,
+      strokeOpacity: resolvedStrokeOpacity,
+      strokeDash: resolvedStrokeDash,
+      rotation,
       text,
-      placeholderType: placeholderType?.slice(0, 40),
+      placeholderType: placeholder ? identity.type.slice(0, 40) : undefined,
       presetGeometry: presetGeometry?.slice(0, 80),
+      imageDataUrl: image?.dataUrl,
+      imageMimeType: image?.mimeType,
+      geometrySource: geometry.source,
+      ...textEvidence,
       structuralOnly:
         geometry.source === "inferred" ||
-        kind === "media" ||
+        kind === "group" ||
         kind === "data" ||
-        !supportedPreset,
-      unsupportedReason: !supportedPreset
-        ? `不支持的 PowerPoint 预设几何：${presetGeometry}`
-        : undefined,
+        (kind === "media" && !image?.dataUrl) ||
+        !supportedPreset ||
+        Boolean(strokeUnsupportedReason) ||
+        Boolean(textEvidence.unsupportedReason),
+      unsupportedReason,
     };
-  });
+  }));
+}
+
+async function backgroundPreviewPrimitive(
+  commonSlideData: XmlNode | undefined,
+  source: ImportedPptxPreviewPrimitive["source"],
+  pageSize: TemplatePageSize,
+  entries: JSZip.JSZipObject[],
+  partName: string,
+  budget: EmbeddedMediaBudget,
+): Promise<ImportedPptxPreviewPrimitive | undefined> {
+  const background = asRecord(first(commonSlideData?.bg));
+  const properties = asRecord(first(background?.bgPr));
+  if (!properties) return undefined;
+  const hasBlip = Boolean(asRecord(first(properties.blipFill)));
+  const hasGradient = Boolean(asRecord(first(properties.gradFill)));
+  if (!hasBlip && !hasGradient) return undefined;
+  const image = hasBlip
+    ? await embeddedImageForNode(entries, partName, properties, budget)
+    : undefined;
+  return {
+    id: `${source}-background-media`,
+    source,
+    kind: hasBlip ? "media" : "shape",
+    name: source === "master" ? "母版背景图片" : "版式背景图片",
+    frame: { x: 0, y: 0, width: pageSize.width, height: pageSize.height },
+    imageDataUrl: image?.dataUrl,
+    imageMimeType: image?.mimeType,
+    geometrySource: "observed",
+    structuralOnly: hasGradient || !image?.dataUrl,
+    unsupportedReason: hasGradient
+      ? "渐变背景会保留主题背景色，但当前不声称像素级复刻渐变。"
+      : image?.reason,
+  };
 }
 
 function relationshipEntryName(partName: string): string {
@@ -615,24 +1061,92 @@ async function relatedPart(
     : undefined;
 }
 
+async function orderedPresentationSlideEntries(
+  entries: JSZip.JSZipObject[],
+): Promise<JSZip.JSZipObject[]> {
+  const fallback = entries
+    .filter((entry) => /^ppt\/slides\/slide\d+\.xml$/i.test(entry.name))
+    .sort((left, right) =>
+      left.name.localeCompare(right.name, undefined, { numeric: true }),
+    );
+  const presentation = entries.find(
+    (entry) => entry.name === "ppt/presentation.xml",
+  );
+  const relationships = entries.find(
+    (entry) => entry.name === "ppt/_rels/presentation.xml.rels",
+  );
+  if (!presentation || !relationships) return fallback;
+
+  const raw = await presentation.async("string");
+  if (/<!DOCTYPE|<!ENTITY/i.test(raw))
+    throw new Error("PPTX 包含不安全的 XML 实体声明。");
+  const relationshipIds = [
+    ...raw.matchAll(/<(?:[\w.-]+:)?sldId\b([^>]*)\/?\s*>/gi),
+  ]
+    .map((match) =>
+      match[1].match(/\s(?:[A-Za-z_][\w.-]*):id\s*=\s*(["'])(.*?)\1/i)?.[2],
+    )
+    .filter((id): id is string => Boolean(id));
+  if (!relationshipIds.length) return fallback;
+
+  const relationById = new Map(
+    allNodes(await readXml(relationships, 2 * 1024 * 1024), "Relationship")
+      .filter(
+        (relationship) =>
+          !relationshipIsExternal(relationship) &&
+          (asString(relationship["@_Type"])?.toLowerCase() ?? "").endsWith(
+            "/slide",
+          ),
+      )
+      .flatMap((relationship) => {
+        const id = asString(relationship["@_Id"])?.trim();
+        const target = resolvePartTarget(
+          presentation.name,
+          relationTarget(relationship),
+        );
+        return id && target ? [[id, target] as const] : [];
+      }),
+  );
+  const entryByName = new Map(entries.map((entry) => [entry.name, entry]));
+  const seen = new Set<string>();
+  const ordered = relationshipIds.flatMap((id) => {
+    const target = relationById.get(id);
+    const entry = target ? entryByName.get(target) : undefined;
+    if (!entry || seen.has(entry.name)) return [];
+    seen.add(entry.name);
+    return [entry];
+  });
+  return ordered.length ? ordered : fallback;
+}
+
 function commonSlideBackground(
   commonSlideData: XmlNode | undefined,
   themeColors: Record<string, string>,
+  colorMap: Record<string, string> = {},
 ): HexColor | undefined {
   const background = asRecord(first(commonSlideData?.bg));
   const properties = asRecord(first(background?.bgPr));
-  const direct = schemeAwareColor(properties?.solidFill, themeColors);
+  const direct = schemeAwareColor(properties?.solidFill, themeColors, colorMap);
   if (direct) return direct;
   const reference = asRecord(first(background?.bgRef));
-  return schemeAwareColor(reference, themeColors);
+  return schemeAwareColor(reference, themeColors, colorMap);
 }
 
-function layoutCategory(type: string): string {
-  if (["title", "tx"].includes(type)) return "cover";
-  if (["titleOnly", "secHead"].includes(type)) return "section";
-  if (["chart", "tbl"].includes(type)) return "data";
-  if (["pic", "clipArt"].includes(type)) return "media";
-  if (type === "blank") return "blank";
+function layoutCategory(
+  type: string,
+  name: string,
+  placeholderTypes: string[] = [],
+): string {
+  const normalizedName = name.toLowerCase();
+  if (/(closing|ending|thank|thanks|end\b|结尾|结束|谢谢|致谢)/i.test(normalizedName))
+    return "closing";
+  if (/(cover|title slide|封面|首页)/i.test(normalizedName) || type === "title")
+    return "cover";
+  if (
+    placeholderTypes.some((value) => value === "chart" || value === "tbl") ||
+    /(chart|table|data|dashboard|图表|数据|仪表盘)/i.test(normalizedName)
+  )
+    return "data";
   if (
     [
       "obj",
@@ -642,20 +1156,83 @@ function layoutCategory(type: string): string {
       "objAndTx",
       "twoColTx",
     ].includes(type)
-  ) {
+  )
     return "content";
-  }
-  return "custom";
+  if (
+    placeholderTypes.some((value) => value === "pic" || value === "media") ||
+    /(picture|photo|media|image|图片|照片|媒体)/i.test(normalizedName)
+  )
+    return "media";
+  if (["titleOnly", "secHead"].includes(type)) return "section";
+  if (type === "blank") return "blank";
+  return placeholderTypes.length ? "content" : "custom";
 }
 
-function extractLayoutSummary(
+interface ParsedMasterContext {
+  summary: ImportedPptxMasterSummary;
+  commonSlideData?: XmlNode;
+  theme: ReturnType<typeof extractTheme>;
+  colorMap: Record<string, string>;
+  textStyles: Record<
+    "title" | "body" | "footer" | "custom",
+    ReturnType<typeof placeholderTextStyle>
+  >;
+}
+
+function masterPlaceholderTextStyles(
+  master: XmlNode | undefined,
+  theme: ReturnType<typeof extractTheme>,
+  colorMap: Record<string, string>,
+): ParsedMasterContext["textStyles"] {
+  const textStyles = asRecord(first(master?.txStyles));
+  const title = placeholderTextStyle(
+    asRecord(first(textStyles?.titleStyle)),
+    theme.colors,
+    colorMap,
+    theme.headingFont,
+  );
+  const body = placeholderTextStyle(
+    asRecord(first(textStyles?.bodyStyle)),
+    theme.colors,
+    colorMap,
+    theme.bodyFont,
+  );
+  const other = placeholderTextStyle(
+    asRecord(first(textStyles?.otherStyle)),
+    theme.colors,
+    colorMap,
+    theme.bodyFont,
+  );
+  return { title, body, footer: other, custom: other };
+}
+
+function placeholderNodeMatch(
+  commonSlideData: XmlNode | undefined,
+  type: string,
+  index: number,
+): XmlNode | undefined {
+  const placeholders = directShapeNodes(commonSlideData)
+    .map(({ node }) => node)
+    .filter((node) => placeholderIdentity(node).hasPlaceholder);
+  return (
+    placeholders.find((node) => {
+      const identity = placeholderIdentity(node);
+      return identity.index === index && identity.type === type;
+    }) ??
+    placeholders.find((node) => placeholderIdentity(node).index === index) ??
+    placeholders.find((node) => placeholderIdentity(node).type === type)
+  );
+}
+
+async function extractLayoutSummary(
   layoutXml: unknown,
   entryName: string,
   pageSize: TemplatePageSize,
   ordinal: number,
-  themeColors: Record<string, string>,
-  masterId?: string,
-): ImportedPptxLayoutSummary | undefined {
+  entries: JSZip.JSZipObject[],
+  mediaBudget: EmbeddedMediaBudget,
+  master?: ParsedMasterContext,
+): Promise<ImportedPptxLayoutSummary | undefined> {
   const layout = asRecord(first(asRecord(layoutXml)?.sldLayout));
   if (!layout) return undefined;
   const commonSlideData = asRecord(first(layout.cSld));
@@ -664,32 +1241,78 @@ function extractLayoutSummary(
     asString(commonSlideData?.["@_name"])?.trim() ||
     asString(layout["@_matchingName"])?.trim() ||
     `Imported layout ${ordinal + 1}`;
+  const themeColors = master?.theme.colors ?? {};
+  const override = asRecord(first(layout.clrMapOvr));
+  const overrideMap = colorMapFromNode(override);
+  const colorMap = Object.keys(overrideMap).length
+    ? { ...(master?.colorMap ?? {}), ...overrideMap }
+    : master?.colorMap ?? {};
   const layoutKey = `${entryName
     .replace(/^.*\//, "")
     .replace(/\.xml$/i, "")}-${slug(name)}`;
-  const shapes = [
-    ...allNodes(commonSlideData, "sp"),
-    ...allNodes(commonSlideData, "graphicFrame"),
-    ...allNodes(commonSlideData, "pic"),
-  ];
+  const shapes = directShapeNodes(commonSlideData)
+    .map(({ node }) => node)
+    .filter((node) => placeholderIdentity(node).hasPlaceholder);
   const regions: ImportedPptxLayoutRegion[] = [];
   shapes.slice(0, 100).forEach((shape, index) => {
-    const nonVisual =
-      asRecord(first(shape.nvSpPr)) ??
-      asRecord(first(shape.nvGraphicFramePr)) ??
-      asRecord(first(shape.nvPicPr));
-    const applicationProperties = asRecord(first(nonVisual?.nvPr));
-    const placeholder = asRecord(first(applicationProperties?.ph));
-    const drawingProperties = asRecord(first(nonVisual?.cNvPr));
-    const placeholderType =
-      asString(placeholder?.["@_type"])?.trim() || "custom";
+    const { properties: drawingProperties } = nonVisualProperties(shape);
+    const identity = placeholderIdentity(shape);
+    const placeholderType = identity.type;
     const contract = placeholderContract(placeholderType);
-    const geometry = extractFrameWithEvidence(
-      shape,
-      contract.role,
-      pageSize,
-      index,
+    const localFrame = observedFrame(shape, pageSize);
+    const inheritedShape = localFrame
+      ? undefined
+      : placeholderNodeMatch(
+          master?.commonSlideData,
+          placeholderType,
+          identity.index,
+        );
+    const inheritedFrame = inheritedShape
+      ? observedFrame(inheritedShape, pageSize)
+      : undefined;
+    const fallbackFont =
+      contract.role === "title"
+        ? master?.theme.headingFont
+        : master?.theme.bodyFont;
+    const masterTypographyRole =
+      contract.role === "title" ||
+      contract.role === "body" ||
+      contract.role === "footer"
+        ? contract.role
+        : "custom";
+    const masterTypography = master?.textStyles[masterTypographyRole] ?? {};
+    const inheritedTypography = placeholderTextStyle(
+      inheritedShape,
+      themeColors,
+      colorMap,
+      fallbackFont,
     );
+    const localTypography = placeholderTextStyle(
+      shape,
+      themeColors,
+      colorMap,
+      undefined,
+    );
+    const mergedTextStyle = {
+      ...(masterTypography.style ?? {}),
+      ...(inheritedTypography.style ?? {}),
+      ...(localTypography.style ?? {}),
+    };
+    const typographyUnsupported = [
+      masterTypography.unsupportedReason,
+      inheritedTypography.unsupportedReason,
+      localTypography.unsupportedReason,
+    ]
+      .filter(Boolean)
+      .join("；") || undefined;
+    const geometry = localFrame
+      ? { frame: localFrame, source: "observed" as const }
+      : inheritedFrame
+        ? { frame: inheritedFrame, source: "inherited" as const }
+        : {
+            frame: fallbackRegionFrame(contract.role, pageSize, index),
+            source: "inferred" as const,
+          };
     const shapeName = asString(drawingProperties?.["@_name"])?.trim();
     const regionName = shapeName || `${contract.role} ${index + 1}`;
     regions.push({
@@ -699,61 +1322,372 @@ function extractLayoutSummary(
       frame: geometry.frame,
       accepts: [...contract.accepts],
       required: contract.required,
-      placeholderType: placeholder ? placeholderType.slice(0, 40) : undefined,
+      placeholderType: placeholderType.slice(0, 40),
+      placeholderIndex: identity.index,
       geometrySource: geometry.source,
+      textStyle: Object.keys(mergedTextStyle).length
+        ? mergedTextStyle
+        : undefined,
+      unsupportedReason: typographyUnsupported,
+      derivationSource:
+        geometry.source === "inherited"
+          ? "master-placeholder"
+          : geometry.source === "observed"
+            ? "layout-placeholder"
+            : "semantic-fallback",
     });
   });
+  const explicitBackground = commonSlideBackground(commonSlideData, themeColors, colorMap);
+  const previewPrimitives = await structuralPreviewPrimitives(
+    commonSlideData,
+    "layout",
+    pageSize,
+    themeColors,
+    {
+      colorMap,
+      entries,
+      partName: entryName,
+      mediaBudget,
+      fallbackFont: master?.theme.bodyFont,
+    },
+  );
+  const backgroundPrimitive = await backgroundPreviewPrimitive(
+    commonSlideData,
+    "layout",
+    pageSize,
+    entries,
+    entryName,
+    mediaBudget,
+  );
+  if (backgroundPrimitive) previewPrimitives.unshift(backgroundPrimitive);
+  const remainingRegions = [...regions];
+  for (const primitive of previewPrimitives) {
+    if (primitive.kind !== "placeholder") continue;
+    const matchIndex = remainingRegions.findIndex(
+      (region) => region.placeholderType === primitive.placeholderType,
+    );
+    if (matchIndex < 0) continue;
+    const [region] = remainingRegions.splice(matchIndex, 1);
+    primitive.frame = region.frame;
+    primitive.geometrySource = region.geometrySource;
+    primitive.structuralOnly =
+      primitive.structuralOnly || region.geometrySource === "inferred";
+  }
+  const placeholderTypes = regions.map((region) => region.placeholderType || "");
   return {
     id: `pptx-${layoutKey}`.slice(0, 160),
     name: name.slice(0, 160),
-    category: layoutCategory(type),
+    category: layoutCategory(type, name, placeholderTypes),
     sourceEntry: entryName,
-    masterId,
+    sourceType: type,
+    masterId: master?.summary.id,
+    showMasterShapes: ooxmlBoolean(layout["@_showMasterSp"], true),
+    background: explicitBackground ?? master?.summary.background,
+    backgroundSource: explicitBackground
+      ? "observed"
+      : master?.summary.background
+        ? "inherited"
+        : "unsupported",
     regions,
-    previewPrimitives: structuralPreviewPrimitives(
-      commonSlideData,
-      "layout",
-      pageSize,
-      themeColors,
-    ),
+    previewPrimitives,
+    usageCount: 0,
+    sourceSlideNumbers: [],
+    derivationSource: "ooxml-layout",
     minElements: regions.filter((region) => region.required).length,
-    maxElements: Math.max(regions.length, 1) * 4,
+    maxElements: Math.max(regions.length, 1) * 3,
   };
+}
+
+interface ParsedSlideContext {
+  number: number;
+  partName: string;
+  layoutPart?: string;
+  commonSlideData?: XmlNode;
+  showMasterShapes: boolean;
+  regions: ImportedPptxLayoutRegion[];
+  decorationPrimitives: ImportedPptxPreviewPrimitive[];
+}
+
+function slideDerivedRegions(
+  commonSlideData: XmlNode | undefined,
+  pageSize: TemplatePageSize,
+  slideNumber: number,
+  options: {
+    themeColors: Record<string, string>;
+    colorMap: Record<string, string>;
+    headingFont?: string;
+    bodyFont?: string;
+  },
+): ImportedPptxLayoutRegion[] {
+  const candidates = directShapeNodes(commonSlideData).flatMap(
+    ({ node, kind }, index): ImportedPptxLayoutRegion[] => {
+      const identity = placeholderIdentity(node);
+      if (["dt", "ftr", "sldNum"].includes(identity.type)) return [];
+      const frame = observedFrame(node, pageSize);
+      if (!frame) return [];
+      const text = shapeText(node);
+      let role: ImportedPptxLayoutRegion["role"];
+      let accepts: ImportedPptxElementType[];
+      if (kind === "media") {
+        role = "media";
+        accepts = ["image", "icon", "shape"];
+      } else if (kind === "data") {
+        role = "data";
+        accepts = ["chart", "table", "metric"];
+      } else if (text) {
+        const nearTop = frame.y < pageSize.height * 0.24;
+        role = identity.type === "title" || identity.type === "ctrTitle" || nearTop
+          ? "title"
+          : "body";
+        accepts = role === "title" ? ["text"] : ["text", "shape", "quote", "metric"];
+      } else return [];
+      const typography = placeholderTextStyle(
+        node,
+        options.themeColors,
+        options.colorMap,
+        role === "title" ? options.headingFont : options.bodyFont,
+      );
+      return [{
+        id: `slide-${slideNumber}-derived-${role}-${index + 1}`,
+        name:
+          role === "title"
+            ? "页面标题区"
+            : role === "body"
+              ? "正文内容区"
+              : role === "media"
+                ? "图片媒体区"
+                : "数据证据区",
+        role,
+        frame,
+        accepts,
+        required: role === "title",
+        placeholderType: identity.hasPlaceholder ? identity.type : undefined,
+        placeholderIndex: identity.hasPlaceholder ? identity.index : undefined,
+        geometrySource: "observed",
+        derivationSource: "slide-derived",
+        textStyle: typography.style,
+        unsupportedReason: typography.unsupportedReason,
+      }];
+    },
+  );
+  return candidates.slice(0, 24);
+}
+
+function rounded(value: number, precision = 20): number {
+  return Math.round(value * precision) / precision;
+}
+
+function regionSignature(region: ImportedPptxLayoutRegion): string {
+  return [
+    region.role,
+    rounded(region.frame.x),
+    rounded(region.frame.y),
+    rounded(region.frame.width),
+    rounded(region.frame.height),
+  ].join(":");
+}
+
+function aggregateSlideRegions(
+  slides: ParsedSlideContext[],
+  key: string,
+): ImportedPptxLayoutRegion[] {
+  const groups = new Map<string, ImportedPptxLayoutRegion[]>();
+  for (const region of slides.flatMap((slide) => slide.regions)) {
+    const signature = regionSignature(region);
+    groups.set(signature, [...(groups.get(signature) ?? []), region]);
+  }
+  return [...groups.entries()]
+    .sort((left, right) =>
+      right[1].length - left[1].length ||
+      (left[1][0].role === "title" ? -1 : right[1][0].role === "title" ? 1 : 0),
+    )
+    .slice(0, 12)
+    .map(([signature, matches], index) => ({
+      ...matches[0],
+      id: `${key}-slide-region-${index + 1}-${slug(signature)}`.slice(0, 160),
+      name: `${matches[0].name}${matches.length > 1 ? ` · ${matches.length} 页重复` : ""}`,
+      required: matches[0].role === "title" && matches.length >= Math.max(1, Math.ceil(slides.length / 2)),
+    }));
+}
+
+function primitiveSignature(primitive: ImportedPptxPreviewPrimitive): string {
+  const mediaTail = primitive.imageDataUrl
+    ? primitive.imageDataUrl.slice(-96)
+    : "";
+  return [
+    primitive.kind,
+    rounded(primitive.frame.x),
+    rounded(primitive.frame.y),
+    rounded(primitive.frame.width),
+    rounded(primitive.frame.height),
+    primitive.fill || "",
+    primitive.stroke || "",
+    primitive.presetGeometry || "",
+    mediaTail,
+  ].join(":");
+}
+
+function slideLayoutSignature(slide: ParsedSlideContext): string {
+  const roleCounts = new Map<string, number>();
+  for (const region of slide.regions)
+    roleCounts.set(region.role, (roleCounts.get(region.role) ?? 0) + 1);
+  return [
+    `showMasterShapes:${slide.showMasterShapes}`,
+    ...[...roleCounts.entries()].sort().map(([role, count]) => `${role}:${count}`),
+    ...slide.regions.map(regionSignature).sort(),
+  ].join("|") || "blank";
+}
+
+function clusterSlideContexts(slides: ParsedSlideContext[]): ParsedSlideContext[][] {
+  const groups = new Map<string, ParsedSlideContext[]>();
+  for (const slide of slides) {
+    const signature = slideLayoutSignature(slide);
+    groups.set(signature, [...(groups.get(signature) ?? []), slide]);
+  }
+  return [...groups.values()];
+}
+
+function slideDerivedCategory(
+  regions: ImportedPptxLayoutRegion[],
+  order: number,
+  groupCount: number,
+): string {
+  if (regions.some((region) => region.role === "data")) return "data";
+  const title = regions.find((region) => region.role === "title");
+  const substantive = regions.filter(
+    (region) => !["title", "footer"].includes(region.role),
+  );
+  if (order === 0 && title) return "cover";
+  if (order === groupCount - 1 && title && substantive.length <= 1)
+    return "closing";
+  if (substantive.length || title) return "content";
+  return "custom";
+}
+
+function repeatedSlideDecorations(
+  slides: ParsedSlideContext[],
+  layoutId: string,
+): ImportedPptxPreviewPrimitive[] {
+  if (slides.length < 2) return [];
+  const groups = new Map<string, ImportedPptxPreviewPrimitive[]>();
+  for (const primitive of slides.flatMap((slide) => slide.decorationPrimitives)) {
+    const signature = primitiveSignature(primitive);
+    groups.set(signature, [...(groups.get(signature) ?? []), primitive]);
+  }
+  const threshold = Math.max(2, Math.ceil(slides.length * 0.6));
+  return [...groups.values()]
+    .filter((matches) => matches.length >= threshold)
+    .slice(0, 40)
+    .map((matches, index) => ({
+      ...matches[0],
+      id: `${layoutId}-repeated-decoration-${index + 1}`,
+      source: "layout",
+      text: undefined,
+      name: `重复版式装饰 ${index + 1}`,
+    }));
+}
+
+function frameOverlap(
+  left: ImportedPptxLayoutRegion["frame"],
+  right: ImportedPptxLayoutRegion["frame"],
+): number {
+  const width = Math.max(0, Math.min(left.x + left.width, right.x + right.width) - Math.max(left.x, right.x));
+  const height = Math.max(0, Math.min(left.y + left.height, right.y + right.height) - Math.max(left.y, right.y));
+  const intersection = width * height;
+  const minimumArea = Math.min(left.width * left.height, right.width * right.height);
+  return minimumArea > 0 ? intersection / minimumArea : 0;
 }
 
 async function extractTemplateStructure(
   entries: JSZip.JSZipObject[],
   pageSize: TemplatePageSize,
-  themeColors: Record<string, string>,
+  defaultTheme: ReturnType<typeof extractTheme>,
 ): Promise<{
   masters: ImportedPptxMasterSummary[];
   layouts: ImportedPptxLayoutSummary[];
+  themes: ImportedPptxThemeSummary[];
+  primaryTheme: ReturnType<typeof extractTheme>;
+  slideDerivedRegionCount: number;
+  slideCount: number;
 }> {
+  const mediaBudget: EmbeddedMediaBudget = {
+    remainingBytes: MAX_TOTAL_TEMPLATE_IMAGE_BYTES,
+    cache: new Map(),
+  };
   const masterEntries = entries
     .filter((entry) => /^ppt\/slideMasters\/slideMaster\d+\.xml$/i.test(entry.name))
     .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
   const masterPathToId = new Map<string, string>();
-  const masters: ImportedPptxMasterSummary[] = [];
+  const masterContexts: ParsedMasterContext[] = [];
+  const themesByPath = new Map<string, ImportedPptxThemeSummary>();
   for (const [index, entry] of masterEntries.slice(0, 100).entries()) {
     const xml = await readXml(entry);
     const master = asRecord(first(asRecord(xml)?.sldMaster));
     const commonSlideData = asRecord(first(master?.cSld));
+    const themePath = await relatedPart(entries, entry.name, "theme");
+    const themeEntry = themePath
+      ? entries.find((candidate) => candidate.name === themePath)
+      : undefined;
+    const theme = themeEntry ? extractTheme(await readXml(themeEntry)) : defaultTheme;
+    if (themePath && !themesByPath.has(themePath)) {
+      themesByPath.set(themePath, {
+        sourceEntry: themePath,
+        name: theme.name,
+        colors: theme.colors,
+        headingFont: theme.headingFont,
+        bodyFont: theme.bodyFont,
+      });
+    }
+    const colorMap = colorMapFromNode(master);
     const id = `pptx-master-${slug(entry.name.replace(/^.*\//, "").replace(/\.xml$/i, ""))}`;
     masterPathToId.set(entry.name, id);
-    masters.push({
+    const background = commonSlideBackground(commonSlideData, theme.colors, colorMap);
+    const previewPrimitives = await structuralPreviewPrimitives(
+      commonSlideData,
+      "master",
+      pageSize,
+      theme.colors,
+      {
+        colorMap,
+        entries,
+        partName: entry.name,
+        mediaBudget,
+        fallbackFont: theme.bodyFont,
+      },
+    );
+    const backgroundPrimitive = await backgroundPreviewPrimitive(
+      commonSlideData,
+      "master",
+      pageSize,
+      entries,
+      entry.name,
+      mediaBudget,
+    );
+    if (backgroundPrimitive) previewPrimitives.unshift(backgroundPrimitive);
+    const summary: ImportedPptxMasterSummary = {
       id,
       name:
         asString(commonSlideData?.["@_name"])?.trim().slice(0, 160) ||
         `母版 ${index + 1}`,
       sourceEntry: entry.name,
-      background: commonSlideBackground(commonSlideData, themeColors),
+      background,
+      backgroundSource: background ? "observed" : "unsupported",
+      themeSourceEntry: themePath,
+      themeName: theme.name,
+      themeColors: theme.colors,
+      colorMap,
+      headingFont: theme.headingFont,
+      bodyFont: theme.bodyFont,
+      themeTokenPrefix: `pptxMaster${index + 1}`,
       layoutIds: [],
-      previewPrimitives: structuralPreviewPrimitives(
-        commonSlideData,
-        "master",
-        pageSize,
-        themeColors,
-      ),
+      previewPrimitives,
+    };
+    masterContexts.push({
+      summary,
+      commonSlideData,
+      theme,
+      colorMap,
+      textStyles: masterPlaceholderTextStyles(master, theme, colorMap),
     });
   }
   const layoutEntries = entries
@@ -762,26 +1696,191 @@ async function extractTemplateStructure(
     )
     .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
   const summaries: ImportedPptxLayoutSummary[] = [];
+  const layoutByPath = new Map<string, ImportedPptxLayoutSummary>();
   for (const [index, entry] of layoutEntries.slice(0, 200).entries()) {
     const masterPath = await relatedPart(entries, entry.name, "slideMaster");
     const masterId = masterPath ? masterPathToId.get(masterPath) : undefined;
-    const summary = extractLayoutSummary(
+    const master = masterId
+      ? masterContexts.find((candidate) => candidate.summary.id === masterId)
+      : undefined;
+    const summary = await extractLayoutSummary(
       await readXml(entry),
       entry.name,
       pageSize,
       index,
-      themeColors,
-      masterId,
+      entries,
+      mediaBudget,
+      master,
     );
     if (summary) {
       summaries.push(summary);
+      layoutByPath.set(entry.name, summary);
       if (masterId) {
-        const master = masters.find((candidate) => candidate.id === masterId);
-        master?.layoutIds.push(summary.id);
+        master?.summary.layoutIds.push(summary.id);
       }
     }
   }
-  return { masters, layouts: summaries };
+  const slideEntries = await orderedPresentationSlideEntries(entries);
+  const parsedSlides: ParsedSlideContext[] = [];
+  for (const [index, entry] of slideEntries.entries()) {
+    const slideXml = await readXml(entry);
+    const slide = asRecord(first(asRecord(slideXml)?.sld));
+    const commonSlideData = asRecord(first(slide?.cSld));
+    const layoutPart = await relatedPart(entries, entry.name, "slideLayout");
+    const layout = layoutPart ? layoutByPath.get(layoutPart) : undefined;
+    const master = layout?.masterId
+      ? masterContexts.find((candidate) => candidate.summary.id === layout.masterId)
+      : undefined;
+    const slidePrimitives = await structuralPreviewPrimitives(
+      commonSlideData,
+      "layout",
+      pageSize,
+      master?.theme.colors ?? defaultTheme.colors,
+      {
+        colorMap: master?.colorMap,
+        entries,
+        partName: entry.name,
+        mediaBudget,
+        fallbackFont: master?.theme.bodyFont ?? defaultTheme.bodyFont,
+      },
+    );
+    parsedSlides.push({
+      number: index + 1,
+      partName: entry.name,
+      layoutPart,
+      commonSlideData,
+      showMasterShapes: ooxmlBoolean(slide?.["@_showMasterSp"], true),
+      regions: slideDerivedRegions(commonSlideData, pageSize, index + 1, {
+        themeColors: master?.theme.colors ?? defaultTheme.colors,
+        colorMap: master?.colorMap ?? {},
+        headingFont: master?.theme.headingFont ?? defaultTheme.headingFont,
+        bodyFont: master?.theme.bodyFont ?? defaultTheme.bodyFont,
+      }),
+      decorationPrimitives: slidePrimitives.filter(
+        (primitive) =>
+          !primitive.text &&
+          !primitive.placeholderType &&
+          primitive.kind !== "data" &&
+          !primitive.structuralOnly &&
+          Boolean(primitive.fill || primitive.stroke || primitive.imageDataUrl),
+      ),
+    });
+  }
+  let slideDerivedRegionCount = 0;
+  const extraDerivedLayouts: ImportedPptxLayoutSummary[] = [];
+  for (const layout of summaries) {
+    const relatedSlides = parsedSlides.filter(
+      (slide) => slide.layoutPart === layout.sourceEntry,
+    );
+    layout.usageCount = relatedSlides.length;
+    layout.sourceSlideNumbers = relatedSlides.map((slide) => slide.number);
+    if (
+      relatedSlides.length > 0 &&
+      relatedSlides.every((slide) => !slide.showMasterShapes)
+    )
+      layout.showMasterShapes = false;
+    const derived = aggregateSlideRegions(relatedSlides, layout.id);
+    const usableNativeRegions = layout.regions.filter(
+      (region) => !["footer"].includes(region.role),
+    );
+    const genericLinkedLayout =
+      relatedSlides.length > 1 &&
+      (layout.sourceType === "blank" || usableNativeRegions.length < 2);
+    const clustered = genericLinkedLayout
+      ? clusterSlideContexts(relatedSlides.filter((slide) => slide.regions.length > 0))
+      : [];
+    if (genericLinkedLayout && clustered.length > 1) {
+      clustered.forEach((slides, groupIndex) => {
+        const id = `${layout.id}-page-pattern-${groupIndex + 1}`;
+        const regions = aggregateSlideRegions(slides, id);
+        slideDerivedRegionCount += regions.length;
+        extraDerivedLayouts.push({
+          id,
+          name: `${layout.name} · 页面模式 ${groupIndex + 1}`,
+          category: slideDerivedCategory(regions, groupIndex, clustered.length),
+          sourceEntry: `observed:${slides.map((slide) => slide.partName).join(",")}`,
+          sourceType: layout.sourceType,
+          masterId: layout.masterId,
+          background: layout.background,
+          backgroundSource: layout.backgroundSource,
+          showMasterShapes: slides.every((slide) => slide.showMasterShapes),
+          regions,
+          previewPrimitives: [
+            ...(layout.previewPrimitives ?? []).filter(
+              (primitive) => primitive.kind !== "placeholder",
+            ),
+            ...repeatedSlideDecorations(slides, id),
+          ],
+          usageCount: slides.length,
+          sourceSlideNumbers: slides.map((slide) => slide.number),
+          derivationSource: "slide-derived",
+          minElements: regions.filter((region) => region.required).length,
+          maxElements: Math.max(regions.length, 1) * 3,
+        });
+      });
+      layout.usageCount = 0;
+      layout.sourceSlideNumbers = [];
+    } else if (usableNativeRegions.length < 2 && derived.length) {
+      const additions = derived.filter(
+        (candidate) =>
+          !layout.regions.some(
+            (region) =>
+              region.role === candidate.role &&
+              frameOverlap(region.frame, candidate.frame) >= 0.72,
+          ),
+      );
+      layout.regions.push(...additions);
+      slideDerivedRegionCount += additions.length;
+      layout.minElements = layout.regions.filter((region) => region.required).length;
+      layout.maxElements = Math.max(layout.regions.length, 1) * 3;
+    }
+    const repeated = repeatedSlideDecorations(relatedSlides, layout.id);
+    if (repeated.length)
+      layout.previewPrimitives = [...(layout.previewPrimitives ?? []), ...repeated];
+  }
+  summaries.push(...extraDerivedLayouts);
+  const unlinkedSlides = parsedSlides.filter(
+    (slide) =>
+      (!slide.layoutPart || !layoutByPath.has(slide.layoutPart)) &&
+      slide.regions.length > 0,
+  );
+  const unlinkedGroups = clusterSlideContexts(unlinkedSlides);
+  for (const [groupIndex, slides] of unlinkedGroups.entries()) {
+    const id = `pptx-slide-derived-${groupIndex + 1}`;
+    const regions = aggregateSlideRegions(slides, id);
+    slideDerivedRegionCount += regions.length;
+    summaries.push({
+      id,
+      name: `页面派生版式 ${groupIndex + 1}`,
+      category: slideDerivedCategory(regions, groupIndex, unlinkedGroups.length),
+      sourceEntry: `observed:${slides.map((slide) => slide.partName).join(",")}`,
+      showMasterShapes: slides.every((slide) => slide.showMasterShapes),
+      regions,
+      previewPrimitives: repeatedSlideDecorations(slides, id),
+      usageCount: slides.length,
+      sourceSlideNumbers: slides.map((slide) => slide.number),
+      derivationSource: "slide-derived",
+      minElements: regions.filter((region) => region.required).length,
+      maxElements: Math.max(regions.length, 1) * 3,
+    });
+  }
+  summaries.sort(
+    (left, right) =>
+      (right.usageCount ?? 0) - (left.usageCount ?? 0) ||
+      (left.sourceEntry || "").localeCompare(right.sourceEntry || "", undefined, { numeric: true }),
+  );
+  const primaryTheme =
+    masterContexts.find((master) => master.summary.layoutIds.some((layoutId) =>
+      summaries.find((layout) => layout.id === layoutId && (layout.usageCount ?? 0) > 0),
+    ))?.theme ?? masterContexts[0]?.theme ?? defaultTheme;
+  return {
+    masters: masterContexts.map((master) => master.summary),
+    layouts: summaries,
+    themes: [...themesByPath.values()],
+    primaryTheme,
+    slideDerivedRegionCount,
+    slideCount: parsedSlides.length,
+  };
 }
 
 function extractionEvidence(options: {
@@ -794,6 +1893,8 @@ function extractionEvidence(options: {
   masters: ImportedPptxMasterSummary[];
   layouts: ImportedPptxLayoutSummary[];
   observedLayoutCount: number;
+  themeCount?: number;
+  slideDerivedRegionCount?: number;
 }): ImportedPptxExtractionEvidence[] {
   const placeholderCount = options.layouts.reduce(
     (total, layout) => total + layout.regions.filter((region) => region.placeholderType).length,
@@ -804,10 +1905,20 @@ function extractionEvidence(options: {
       total + layout.regions.filter((region) => region.geometrySource === "inferred").length,
     0,
   );
+  const inheritedGeometryCount = options.layouts.reduce(
+    (total, layout) =>
+      total + layout.regions.filter((region) => region.geometrySource === "inherited").length,
+    0,
+  );
   const unsupportedPrimitiveCount = [
     ...options.masters.flatMap((master) => master.previewPrimitives),
     ...options.layouts.flatMap((layout) => layout.previewPrimitives ?? []),
   ].filter((primitive) => primitive.unsupportedReason).length;
+  const unsupportedRegionCount = options.layouts.reduce(
+    (total, layout) =>
+      total + layout.regions.filter((region) => region.unsupportedReason).length,
+    0,
+  );
   const evidence: ImportedPptxExtractionEvidence[] = [
     {
       level: "observed",
@@ -823,7 +1934,7 @@ function extractionEvidence(options: {
       level: options.themeName ? "observed" : "inferred",
       category: "theme",
       summary: options.themeName
-        ? `读取到 Office 主题“${options.themeName}”及 ${Object.keys(options.colors).length} 个主题色。`
+        ? `沿母版关系读取到 ${options.themeCount || 1} 套 Office 主题；当前主主题“${options.themeName}”包含 ${Object.keys(options.colors).length} 个主题色。`
         : "未读取到命名 Office 主题；模板色使用安全回退。",
     },
     {
@@ -843,7 +1954,7 @@ function extractionEvidence(options: {
     {
       level: "observed",
       category: "layout",
-      summary: `读取到 ${options.observedLayoutCount} 个原生版式和 ${placeholderCount} 个可用结构占位区。`,
+      summary: `读取到 ${options.observedLayoutCount} 个原生/页面派生版式和 ${placeholderCount} 个真实占位区。装饰对象与可填内容区严格分离。`,
     },
     {
       level: "inferred",
@@ -875,11 +1986,32 @@ function extractionEvidence(options: {
       summary: `${inferredGeometryCount} 个无显式几何的占位区使用语义安全框作为预览。`,
     });
   }
+  if (inheritedGeometryCount) {
+    evidence.splice(evidence.length - 2, 0, {
+      level: "observed",
+      category: "placeholder",
+      summary: `${inheritedGeometryCount} 个版式占位区按 type + idx 从关联母版继承了真实几何。`,
+    });
+  }
+  if (options.slideDerivedRegionCount) {
+    evidence.splice(evidence.length - 2, 0, {
+      level: "inferred",
+      category: "layout",
+      summary: `母版/版式槽位不足时，从实际页面对象的类型和几何补充了 ${options.slideDerivedRegionCount} 个安全区域；未复制任何普通页面正文。`,
+    });
+  }
   if (unsupportedPrimitiveCount) {
     evidence.push({
       level: "unsupported",
       category: "visual",
       summary: `${unsupportedPrimitiveCount} 个不支持的预设几何仅保留边界预览，不会降级复制为普通矩形。`,
+    });
+  }
+  if (unsupportedRegionCount) {
+    evidence.push({
+      level: "unsupported",
+      category: "placeholder",
+      summary: `${unsupportedRegionCount} 个占位区包含当前不能忠实导出的文字方向等属性；已保留可安全样式并明确标记剩余边界。`,
     });
   }
   return evidence;
@@ -910,6 +2042,9 @@ function fallbackTemplateLayouts(
     name,
     category,
     sourceEntry: "inferred:safe-fallback",
+    usageCount: 0,
+    sourceSlideNumbers: [],
+    derivationSource: "semantic-fallback",
     regions,
     previewPrimitives: regions.map((region) => ({
       id: `preview-${region.id}`,
@@ -939,6 +2074,7 @@ function fallbackTemplateLayouts(
     required,
     placeholderType: role,
     geometrySource: "inferred",
+    derivationSource: "semantic-fallback",
   });
   return [
     create("cover", "推断 · 封面", [
@@ -1132,7 +2268,7 @@ export async function importPptxTemplate(
     throw new Error("文件缺少 ppt/presentation.xml，不是有效的 PPTX。");
   const presentationXml = await readXml(presentationEntry);
   const pageSize = extractPageSize(presentationXml);
-  const slideCount = entries.filter((entry) =>
+  let slideCount = entries.filter((entry) =>
     /^ppt\/slides\/slide\d+\.xml$/i.test(entry.name),
   ).length;
   if (!slideCount) throw new Error("演示文稿中没有可读取的幻灯片。");
@@ -1154,26 +2290,43 @@ export async function importPptxTemplate(
       message: "未找到 Office 主题，已使用安全默认配色。",
     });
   }
+  const structure = await extractTemplateStructure(
+    entries,
+    pageSize,
+    extracted,
+  );
+  slideCount = structure.slideCount || slideCount;
+  extracted = structure.primaryTheme;
   if (Object.keys(extracted.colors).length < 4) {
     warnings.push({
       code: "MISSING_COLORS",
-      message: "主题色信息不完整，缺失颜色已自动补齐。",
+      message: "关联母版主题的颜色信息不完整，缺失颜色已自动补齐。",
     });
   }
   if (!extracted.headingFont || !extracted.bodyFont) {
     warnings.push({
       code: "MISSING_FONTS",
-      message: "字体信息不完整，缺失字体已回退到 Aptos。",
+      message: "关联母版主题的字体信息不完整，缺失字体已回退到 Aptos。",
     });
   }
-  const structure = await extractTemplateStructure(
-    entries,
-    pageSize,
-    extracted.colors,
-  );
   const inferredLayouts = structure.layouts.length
     ? structure.layouts
     : fallbackTemplateLayouts(pageSize);
+  const requiredTrialCategories = ["cover", "content", "data", "closing"] as const;
+  const missingTrialCategories = requiredTrialCategories.filter(
+    (category) => !inferredLayouts.some((layout) => layout.category === category),
+  );
+  if (structure.layouts.length && missingTrialCategories.length) {
+    const fallbacksByCategory = new Map(
+      fallbackTemplateLayouts(pageSize).map((layout) => [layout.category, layout]),
+    );
+    inferredLayouts.push(
+      ...missingTrialCategories.flatMap((category) => {
+        const fallback = fallbacksByCategory.get(category);
+        return fallback ? [fallback] : [];
+      }),
+    );
+  }
   const evidence = extractionEvidence({
     slideCount,
     pageSize,
@@ -1184,7 +2337,22 @@ export async function importPptxTemplate(
     masters: structure.masters,
     layouts: inferredLayouts,
     observedLayoutCount: structure.layouts.length,
+    themeCount: structure.themes.length,
+    slideDerivedRegionCount: structure.slideDerivedRegionCount,
   });
+  if (missingTrialCategories.length) {
+    evidence.push({
+      level: "inferred",
+      category: "layout",
+      summary: `原稿没有覆盖 ${missingTrialCategories.join(" / ")} 代表类型；只为缺失类型加入明确标记的安全回退版式，不冒充原稿结构。`,
+    });
+  }
+  if (structure.slideDerivedRegionCount) {
+    warnings.push({
+      code: "LAYOUTS_STRUCTURALLY_INFERRED",
+      message: `检测到母版/版式槽位不足，已从实际页面的对象类型与几何补充 ${structure.slideDerivedRegionCount} 个区域；正文内容未进入模板。`,
+    });
+  }
   const aspectRatio = pageSize.width / pageSize.height;
   if (Math.abs(aspectRatio - 16 / 9) > 0.035) {
     warnings.push({
@@ -1201,12 +2369,12 @@ export async function importPptxTemplate(
   if (structure.layouts.length) {
     warnings.push({
       code: "LAYOUTS_STRUCTURALLY_INFERRED",
-      message: `已从 ${inferredLayouts.length} 套原始版式中安全推断占位区域与几何结构，可继续在 Studio 中编辑。`,
+      message: `已读取 ${inferredLayouts.length} 套真实使用/页面派生版式；只把占位符和页面类型区域作为可编辑槽位，装饰对象不会再变成错误内容框。`,
     });
     warnings.push({
       code: "MEDIA_ANIMATIONS_IGNORED",
       message:
-        "媒体、动画、宏、外部关系与原生母版行为不会执行或复制；版式结构为安全推断结果。",
+        "安全的内嵌 PNG/JPEG/GIF 与简单装饰会保留；动画、宏、外部关系、复杂效果及不支持的媒体不会执行或伪装复制。",
     });
   } else {
     warnings.push({
@@ -1262,7 +2430,7 @@ export async function importPptxTemplate(
     },
     studioDesignSystem: {
       source: "pptx-inferred",
-      inferenceVersion: "2.0",
+      inferenceVersion: "3.0",
       layouts: inferredLayouts,
       importedMasters: structure.masters,
       extractionEvidence: evidence,
@@ -1280,6 +2448,7 @@ export async function importPptxTemplate(
       themeColors: extracted.colors,
       headingFont: extracted.headingFont,
       bodyFont: extracted.bodyFont,
+      themes: structure.themes,
       masters: structure.masters,
       inferredLayouts,
       extractionEvidence: evidence,

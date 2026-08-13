@@ -346,6 +346,12 @@ export interface StudioMaster {
   name: string;
   background?: StudioFill;
   elements: StudioElement[];
+  /** Optional per-master OOXML theme tokens retained by template extraction. */
+  theme?: {
+    colors: Record<string, StudioColor>;
+    headingFont?: string;
+    bodyFont?: string;
+  };
 }
 
 export interface StudioLayoutRegion {
@@ -355,6 +361,8 @@ export interface StudioLayoutRegion {
   frame: StudioFrame;
   accepts: StudioElement["type"][];
   required?: boolean;
+  textStyle?: Partial<StudioTextStyle>;
+  unsupportedReason?: string;
 }
 
 export interface StudioLayout {
@@ -362,6 +370,12 @@ export interface StudioLayout {
   name: string;
   category: string;
   masterId?: StudioId;
+  /** Layout background overrides the linked master background when present. */
+  background?: StudioFill;
+  /** False implements OOXML `showMasterSp=0`; master background still inherits. */
+  showMasterShapes?: boolean;
+  /** Locked visual furniture inherited from the layout, separate from slots. */
+  elements?: StudioElement[];
   regions: StudioLayoutRegion[];
   minElements?: number;
   maxElements?: number;

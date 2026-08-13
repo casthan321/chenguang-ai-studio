@@ -1,4 +1,10 @@
-import type { DeckMetric, DeckSlide, DeckSpec, Template } from "./types";
+import type {
+  DeckMetric,
+  DeckSlide,
+  DeckSpec,
+  ImportedPptxPreviewPrimitive,
+  Template,
+} from "./types";
 import type {
   JsonValue,
   StudioBlock,
@@ -385,6 +391,37 @@ function normalizeTextStyle(
         : Math.round(safeNumber(raw.maxLines, 1, 1, 200)),
     overflow,
   };
+}
+
+function normalizePartialTextStyle(
+  value: unknown,
+  fallback: StudioTextStyle,
+): Partial<StudioTextStyle> | undefined {
+  if (!isRecord(value)) return undefined;
+  const normalized = normalizeTextStyle(value, fallback);
+  const keys: Array<keyof StudioTextStyle> = [
+    "fontFamily",
+    "fontSize",
+    "color",
+    "bold",
+    "italic",
+    "underline",
+    "letterSpacing",
+    "lineHeight",
+    "paragraphSpacing",
+    "align",
+    "verticalAlign",
+    "list",
+    "columns",
+    "maxLines",
+    "overflow",
+  ];
+  const output: Partial<StudioTextStyle> = {};
+  for (const key of keys) {
+    if (value[key] !== undefined)
+      (output as Record<string, unknown>)[key] = normalized[key];
+  }
+  return Object.keys(output).length ? output : undefined;
 }
 
 function normalizePartialTableCellStyle(
@@ -1012,6 +1049,128 @@ function defaultLayouts(themeId: string): StudioLayout[] {
   }));
 }
 
+function importedPrimitiveElement(
+  theme: StudioTheme,
+  primitive: ImportedPptxPreviewPrimitive,
+  frame: StudioFrame,
+  elementId: string,
+  templateSource: "master" | "layout",
+  zIndex: number,
+): StudioElement | undefined {
+  if (
+    primitive.structuralOnly ||
+    primitive.kind === "placeholder" ||
+    primitive.kind === "data"
+  )
+    return undefined;
+  const metadata = {
+    pptxTemplateSource: templateSource,
+    pptxStructuralPrimitiveId: primitive.id,
+    ...(primitive.id.endsWith("background-media")
+      ? { pptxTemplateBackground: true }
+      : {}),
+    ...(primitive.imageMimeType
+      ? { pptxTemplateImageMimeType: primitive.imageMimeType }
+      : {}),
+  };
+  if (primitive.kind === "media" && primitive.imageDataUrl) {
+    return {
+      ...baseElement(
+        elementId,
+        primitive.name,
+        "image",
+        frame,
+        "decorative",
+        undefined,
+        zIndex,
+      ),
+      type: "image",
+      rotation: primitive.rotation ?? 0,
+      source: primitive.imageDataUrl,
+      fit: "contain",
+      locked: true,
+      altText: primitive.name,
+      metadata,
+    };
+  }
+  const textStyle = primitive.text
+    ? {
+        ...defaultTextStyle(theme, "caption"),
+        fontFamily: primitive.fontFamily || theme.fonts.body,
+        fontSize: primitive.fontSize || 12,
+        color: primitive.fontColor || primitive.stroke || theme.colors.muted,
+        bold: primitive.bold,
+        italic: primitive.italic,
+        align: primitive.alignment,
+        verticalAlign: primitive.verticalAlign,
+        overflow: "shrink" as const,
+      }
+    : undefined;
+  if (primitive.text && !primitive.fill && !primitive.stroke) {
+    return {
+      ...textElement(
+        theme,
+        elementId,
+        primitive.name,
+        primitive.text,
+        frame,
+        "decorative",
+        undefined,
+        textStyle,
+        zIndex,
+      ),
+      locked: true,
+      rotation: primitive.rotation ?? 0,
+      metadata,
+    };
+  }
+  return {
+    ...baseElement(
+      elementId,
+      primitive.name,
+      "shape",
+      frame,
+      "decorative",
+      undefined,
+      zIndex,
+    ),
+    type: "shape",
+    rotation: primitive.rotation ?? 0,
+    shape:
+      primitive.presetGeometry === "roundRect"
+        ? "rounded-rectangle"
+        : primitive.presetGeometry === "ellipse"
+          ? "ellipse"
+          : primitive.presetGeometry === "line"
+            ? "line"
+            : primitive.presetGeometry === "triangle" ||
+                primitive.presetGeometry === "rtTriangle"
+              ? "triangle"
+              : primitive.presetGeometry === "hexagon"
+                ? "hexagon"
+                : primitive.presetGeometry?.endsWith("Arrow")
+                  ? "arrow"
+                  : "rectangle",
+    locked: true,
+    text: primitive.text,
+    textStyle,
+    style: {
+      fill: primitive.fill
+        ? { ...solidFill(primitive.fill), opacity: primitive.fillOpacity }
+        : { type: "none" },
+      stroke: primitive.stroke
+        ? {
+            color: primitive.stroke,
+            width: primitive.strokeWidth ?? 1,
+            opacity: primitive.strokeOpacity,
+            dash: primitive.strokeDash,
+          }
+        : undefined,
+    },
+    metadata,
+  };
+}
+
 function themeFromTemplate(
   template: Template,
   canvas: { width: number; height: number } = STUDIO_CANVAS,
@@ -1114,16 +1273,8 @@ function themeFromTemplate(
           `${id}:${master.id}:${masterIndex}`,
         );
         importedMasterIds.set(master.id, masterId);
-        const elements = master.previewPrimitives
-          .filter(
-            (primitive) =>
-              !primitive.structuralOnly &&
-              primitive.kind !== "placeholder" &&
-              primitive.kind !== "media" &&
-              primitive.kind !== "data" &&
-              (primitive.fill || primitive.stroke || primitive.text),
-          )
-          .map((primitive, primitiveIndex): StudioElement => {
+        const elements = master.previewPrimitives.flatMap(
+          (primitive, primitiveIndex): StudioElement[] => {
             const frame = {
               x: primitive.frame.x * scaleX,
               y: primitive.frame.y * scaleY,
@@ -1134,115 +1285,92 @@ function themeFromTemplate(
               "master-element",
               `${masterId}:${primitive.id}:${primitiveIndex}`,
             );
-            if (primitive.text && !primitive.fill && !primitive.stroke) {
-              return {
-                ...textElement(
-                  theme,
-                  elementId,
-                  primitive.name,
-                  primitive.text,
-                  frame,
-                  "decorative",
-                  undefined,
-                  {
-                    fontFamily: theme.fonts.body,
-                    fontSize: 12,
-                    color: theme.colors.muted,
-                    overflow: "shrink",
-                  },
-                  primitiveIndex,
-                ),
-                locked: true,
-                metadata: {
-                  pptxTemplateSource: "master",
-                  pptxStructuralPrimitiveId: primitive.id,
-                },
-              };
-            }
-            return {
-              ...baseElement(
-                elementId,
-                primitive.name,
-                "shape",
-                frame,
-                "decorative",
-                undefined,
-                primitiveIndex,
-              ),
-              type: "shape",
-              shape:
-                primitive.presetGeometry === "roundRect"
-                  ? "rounded-rectangle"
-                  : primitive.presetGeometry === "ellipse"
-                    ? "ellipse"
-                    : primitive.presetGeometry === "line"
-                      ? "line"
-                      : primitive.presetGeometry === "triangle" ||
-                          primitive.presetGeometry === "rtTriangle"
-                        ? "triangle"
-                        : primitive.presetGeometry === "hexagon"
-                          ? "hexagon"
-                          : primitive.presetGeometry?.endsWith("Arrow")
-                            ? "arrow"
-                            : "rectangle",
-              locked: true,
-              text: primitive.text,
-              textStyle: primitive.text
-                ? {
-                    ...defaultTextStyle(theme, "caption"),
-                    fontSize: 12,
-                    verticalAlign: "middle",
-                  }
-                : undefined,
-              style: {
-                fill: primitive.fill
-                  ? solidFill(primitive.fill)
-                  : { type: "none" },
-                stroke: primitive.stroke
-                  ? { color: primitive.stroke, width: 1 }
-                  : undefined,
-              },
-              metadata: {
-                pptxTemplateSource: "master",
-                pptxStructuralPrimitiveId: primitive.id,
-              },
-            };
-          });
+            const element = importedPrimitiveElement(
+              theme,
+              primitive,
+              frame,
+              elementId,
+              "master",
+              -2_000 + primitiveIndex,
+            );
+            return element ? [element] : [];
+          },
+        );
         return {
           id: masterId,
           name: safeString(master.name, `Imported master ${masterIndex + 1}`, 160),
           background: solidFill(master.background || colors.background),
           elements,
+          theme: {
+            colors: safeClone(master.themeColors ?? {}),
+            headingFont: master.headingFont,
+            bodyFont: master.bodyFont,
+          },
         };
       });
     }
-    theme.layouts = inferredLayouts.map((layout, layoutIndex) => ({
-      id: createStableId("layout", `${id}:${layout.id}:${layoutIndex}`),
-      name: safeString(layout.name, `Imported layout ${layoutIndex + 1}`, 160),
-      category: safeString(layout.category, "imported", 160),
-      masterId:
-        (layout.masterId
-          ? importedMasterIds.get(layout.masterId)
-          : undefined) ?? theme.masters[0]?.id,
-      regions: layout.regions.map((region, regionIndex) => ({
-        id: createStableId(
-          "region",
-          `${id}:${layout.id}:${region.id}:${regionIndex}`,
-        ),
-        name: safeString(region.name, `Region ${regionIndex + 1}`, 160),
-        role: region.role,
-        frame: {
-          x: region.frame.x * scaleX,
-          y: region.frame.y * scaleY,
-          width: region.frame.width * scaleX,
-          height: region.frame.height * scaleY,
+    theme.layouts = inferredLayouts.map((layout, layoutIndex) => {
+      const layoutId = createStableId("layout", `${id}:${layout.id}:${layoutIndex}`);
+      const elements = (layout.previewPrimitives ?? []).flatMap(
+        (primitive, primitiveIndex): StudioElement[] => {
+          const frame = {
+            x: primitive.frame.x * scaleX,
+            y: primitive.frame.y * scaleY,
+            width: primitive.frame.width * scaleX,
+            height: primitive.frame.height * scaleY,
+          };
+          const element = importedPrimitiveElement(
+            theme,
+            primitive,
+            frame,
+            createStableId(
+              "layout-element",
+              `${layoutId}:${primitive.id}:${primitiveIndex}`,
+            ),
+            "layout",
+            -1_000 + primitiveIndex,
+          );
+          return element ? [element] : [];
         },
-        accepts: [...region.accepts],
-        required: region.required,
-      })),
-      minElements: layout.minElements,
-      maxElements: layout.maxElements,
-    }));
+      );
+      return {
+        id: layoutId,
+        name: safeString(layout.name, `Imported layout ${layoutIndex + 1}`, 160),
+        category: safeString(layout.category, "imported", 160),
+        masterId:
+          (layout.masterId
+            ? importedMasterIds.get(layout.masterId)
+            : undefined) ?? theme.masters[0]?.id,
+        background:
+          layout.background && layout.backgroundSource === "observed"
+          ? solidFill(layout.background)
+          : undefined,
+        showMasterShapes: layout.showMasterShapes ?? true,
+        elements,
+        regions: layout.regions.map((region, regionIndex) => ({
+          id: createStableId(
+            "region",
+            `${id}:${layout.id}:${region.id}:${regionIndex}`,
+          ),
+          name: safeString(region.name, `Region ${regionIndex + 1}`, 160),
+          role: region.role,
+          frame: {
+            x: region.frame.x * scaleX,
+            y: region.frame.y * scaleY,
+            width: region.frame.width * scaleX,
+            height: region.frame.height * scaleY,
+          },
+          accepts: [...region.accepts],
+          required: region.required,
+          textStyle: region.textStyle
+            ? safeClone(region.textStyle)
+            : undefined,
+          unsupportedReason: region.unsupportedReason,
+        })),
+        minElements: layout.minElements,
+        maxElements: layout.maxElements,
+      };
+    });
   }
   return theme;
 }
@@ -1320,6 +1448,29 @@ function normalizeTheme(value: unknown, ids: IdAllocator): StudioTheme {
                   ),
                 )
             : [],
+          theme: isRecord(master.theme)
+            ? {
+                colors: isRecord(master.theme.colors)
+                  ? Object.fromEntries(
+                      Object.entries(master.theme.colors)
+                        .filter(([, color]) => typeof color === "string")
+                        .slice(0, 64)
+                        .map(([key, color]) => [
+                          safeString(key, "token", 80),
+                          safeColor(color, colors.text),
+                        ]),
+                    )
+                  : {},
+                headingFont:
+                  master.theme.headingFont === undefined
+                    ? undefined
+                    : safeString(master.theme.headingFont, theme.fonts.heading, 160),
+                bodyFont:
+                  master.theme.bodyFont === undefined
+                    ? undefined
+                    : safeString(master.theme.bodyFont, theme.fonts.body, 160),
+              }
+            : undefined,
         };
       })
     : [];
@@ -1341,6 +1492,23 @@ function normalizeTheme(value: unknown, ids: IdAllocator): StudioTheme {
             layout.masterId === undefined
               ? theme.masters[0]?.id
               : safeString(layout.masterId, theme.masters[0]?.id, 160),
+          background:
+            layout.background === undefined
+              ? undefined
+              : normalizeFill(layout.background, solidFill(colors.background)),
+          showMasterShapes: safeBoolean(layout.showMasterShapes, true),
+          elements: Array.isArray(layout.elements)
+            ? layout.elements
+                .slice(0, 500)
+                .map((element, elementIndex) =>
+                  normalizeElement(
+                    element,
+                    theme,
+                    ids,
+                    `${theme.id}:layout:${index}:element:${elementIndex}`,
+                  ),
+                )
+            : [],
           regions: Array.isArray(layout.regions)
             ? layout.regions.slice(0, 100).map((regionValue, regionIndex) => {
                 const region = isRecord(regionValue) ? regionValue : {};
@@ -1378,6 +1546,17 @@ function normalizeTheme(value: unknown, ids: IdAllocator): StudioTheme {
                       )
                     : [],
                   required: safeBoolean(region.required, false),
+                  textStyle: normalizePartialTextStyle(
+                    region.textStyle,
+                    defaultTextStyle(
+                      theme,
+                      region.role === "title" ? "slide-title" : "body",
+                    ),
+                  ),
+                  unsupportedReason:
+                    region.unsupportedReason === undefined
+                      ? undefined
+                      : safeString(region.unsupportedReason, "", 1_000),
                 };
               })
             : [],
@@ -1604,6 +1783,28 @@ function regionForElement(
   );
 }
 
+function applyRegionTextStyle(
+  element: StudioElement,
+  region: StudioLayout["regions"][number],
+): void {
+  if (!region.textStyle) return;
+  if (element.type === "text")
+    element.textStyle = { ...element.textStyle, ...region.textStyle };
+  else if (element.type === "shape" && element.textStyle)
+    element.textStyle = { ...element.textStyle, ...region.textStyle };
+  else if (element.type === "quote") {
+    element.quoteStyle = { ...element.quoteStyle, ...region.textStyle };
+    if (element.attributionStyle)
+      element.attributionStyle = {
+        ...element.attributionStyle,
+        ...(region.textStyle.fontFamily
+          ? { fontFamily: region.textStyle.fontFamily }
+          : {}),
+        ...(region.textStyle.color ? { color: region.textStyle.color } : {}),
+      };
+  }
+}
+
 function setElementFrame(element: StudioElement, frame: StudioFrame): void {
   element.frame = {
     x: Number(frame.x.toFixed(4)),
@@ -1695,6 +1896,7 @@ function applyLayoutRegions(
   >();
   for (const entry of pending) {
     const region = regionForElement(layout, entry, kind);
+    applyRegionTextStyle(entry.element, region);
     const group = groups.get(region.id) || { region, entries: [] };
     group.entries.push(entry);
     groups.set(region.id, group);
@@ -1724,6 +1926,22 @@ function createElementsFromDeckSlide(
 ): { header: StudioElement[]; body: StudioElement[] } {
   const seed = `${slide.id || slideIndex}:${slide.title}`;
   const kind = slideType(slide.type);
+  const linkedMaster = layout.masterId
+    ? theme.masters.find((master) => master.id === layout.masterId)
+    : undefined;
+  const masterHeadingFont = linkedMaster?.theme?.headingFont || theme.fonts.heading;
+  const masterBodyFont = linkedMaster?.theme?.bodyFont || theme.fonts.body;
+  const masterColors = linkedMaster?.theme?.colors ?? {};
+  const masterTextColor = masterColors.dk1 || theme.colors.text;
+  const masterMutedColor = masterColors.dk2 || theme.colors.muted;
+  const headingOverride = {
+    fontFamily: masterHeadingFont,
+    color: masterTextColor,
+  };
+  const bodyOverride = {
+    fontFamily: masterBodyFont,
+    color: masterTextColor,
+  };
   const pending: PendingLayoutElement[] = [];
   const add = (element: StudioElement, placement: LayoutPlacement) =>
     pending.push({ element, placement });
@@ -1737,7 +1955,7 @@ function createElementsFromDeckSlide(
         { x: 0, y: 0, width: 1, height: 1 },
         "deck-title",
         "slide.title",
-        { fontSize: 54, maxLines: 2 },
+        { ...headingOverride, fontSize: 54, maxLines: 2 },
         2,
       ),
       "title",
@@ -1752,7 +1970,7 @@ function createElementsFromDeckSlide(
           { x: 0, y: 0, width: 1, height: 1 },
           "subtitle",
           "slide.subtitle",
-          { fontSize: 22 },
+          { ...bodyOverride, fontSize: 22 },
           2,
         ),
         "body",
@@ -1768,7 +1986,7 @@ function createElementsFromDeckSlide(
           { x: 0, y: 0, width: 1, height: 1 },
           "caption",
           "slide.author",
-          { fontSize: 14 },
+          { ...bodyOverride, fontSize: 14 },
           2,
         ),
         "footer",
@@ -1784,7 +2002,7 @@ function createElementsFromDeckSlide(
           { x: 0, y: 0, width: 1, height: 1 },
           "caption",
           "slide.date",
-          { align: "right", fontSize: 14 },
+          { ...bodyOverride, align: "right", fontSize: 14 },
           2,
         ),
         "footer",
@@ -1800,7 +2018,7 @@ function createElementsFromDeckSlide(
         { x: 0, y: 0, width: 1, height: 1 },
         "slide-title",
         "slide.title",
-        { fontSize: 42, verticalAlign: "middle" },
+        { ...headingOverride, fontSize: 42, verticalAlign: "middle" },
         2,
       ),
       "title",
@@ -1815,7 +2033,7 @@ function createElementsFromDeckSlide(
           { x: 0, y: 0, width: 1, height: 1 },
           "subtitle",
           "slide.subtitle",
-          {},
+          bodyOverride,
           2,
         ),
         "body",
@@ -1831,7 +2049,7 @@ function createElementsFromDeckSlide(
           { x: 0, y: 0, width: 1, height: 1 },
           "slide-title",
           "slide.title",
-          { fontSize: 36, maxLines: 1 },
+          { ...headingOverride, fontSize: 36, maxLines: 1 },
           2,
         ),
         "title",
@@ -1857,12 +2075,16 @@ function createElementsFromDeckSlide(
         attribution: slide.quoteAttribution,
         quoteStyle: {
           ...defaultTextStyle(theme, "body"),
+          fontFamily: masterBodyFont,
+          color: masterTextColor,
           fontSize: 30,
           italic: true,
           verticalAlign: "middle",
         },
         attributionStyle: {
           ...defaultTextStyle(theme, "caption"),
+          fontFamily: masterBodyFont,
+          color: masterMutedColor,
           fontSize: 16,
           align: "right",
         },
@@ -1880,6 +2102,7 @@ function createElementsFromDeckSlide(
         "slide-title",
         "slide.title",
         {
+          ...headingOverride,
           fontSize: kind === "closing" ? 42 : 36,
           maxLines: kind === "closing" ? 2 : 1,
           verticalAlign: kind === "closing" ? "middle" : "top",
@@ -1898,7 +2121,7 @@ function createElementsFromDeckSlide(
           { x: 0, y: 0, width: 1, height: 1 },
           "subtitle",
           "slide.subtitle",
-          { fontSize: 20 },
+          { ...bodyOverride, fontSize: 20 },
           2,
         ),
         "body",
@@ -1915,7 +2138,7 @@ function createElementsFromDeckSlide(
         { x: 0, y: 0, width: 1, height: 1 },
         "body",
         "slide.body",
-        { fontSize: 18 },
+        { ...bodyOverride, fontSize: 18 },
         2,
       ),
       "body",
@@ -1994,7 +2217,12 @@ function createElementsFromDeckSlide(
         { x: 0, y: 0, width: 1, height: 1 },
         "caption",
         "slide.insight",
-        { color: theme.colors.primary, fontSize: 16, bold: true },
+        {
+          ...bodyOverride,
+          color: masterColors.accent1 || theme.colors.primary,
+          fontSize: 16,
+          bold: true,
+        },
         4,
       ),
       "footer",
@@ -2024,7 +2252,7 @@ function createElementsFromDeckSlide(
         { x: 0, y: 0, width: 1, height: 1 },
         "caption",
         "slide.contact",
-        { align: "center" },
+        { ...bodyOverride, align: "center" },
         3,
       ),
       "footer",
@@ -2068,7 +2296,13 @@ function createElementsFromDeckSlide(
         isOverflow
           ? `${contentBinding}.${index}...${content.length - 1}`
           : `${contentBinding}.${index}`,
-        { fontSize: 18, list: "bullet", verticalAlign: "middle", maxLines: 6 },
+        {
+          ...bodyOverride,
+          fontSize: 18,
+          list: "bullet",
+          verticalAlign: "middle",
+          maxLines: 6,
+        },
         2,
       ),
       "body",
@@ -2094,14 +2328,16 @@ function createElementsFromDeckSlide(
         trend: metric.trend || "neutral",
         valueStyle: {
           ...defaultTextStyle(theme, "data"),
+          fontFamily: masterHeadingFont,
           fontSize: 38,
           bold: true,
-          color: theme.colors.primary,
+          color: masterColors.accent1 || theme.colors.primary,
         },
         labelStyle: {
           ...defaultTextStyle(theme, "body"),
+          fontFamily: masterBodyFont,
           fontSize: 16,
-          color: theme.colors.muted,
+          color: masterMutedColor,
         },
         style: { fill: solidFill(theme.colors.surface), cornerRadius: 0.16 },
       },
@@ -2246,7 +2482,9 @@ function createStudioSlide(
     type: slideType(slide.type),
     layoutId: layout.id,
     masterId: layout.masterId || theme.masters[0]?.id,
-    background: solidFill(theme.colors.background),
+    // Undefined means inherit layout -> master. An explicit slide background
+    // is introduced only by a later slide-scoped edit/import.
+    background: undefined,
     hidden: false,
     notes: slide.notes || "",
     sections,
@@ -2543,10 +2781,10 @@ function normalizeSlide(
       (left, right) =>
         left.zIndex - right.zIndex || left.id.localeCompare(right.id),
     );
-  const background = normalizeFill(
-    raw.background,
-    solidFill(theme.colors.background),
-  );
+  const background =
+    raw.background === undefined
+      ? undefined
+      : normalizeFill(raw.background, solidFill(theme.colors.background));
   return {
     originalId,
     slide: {

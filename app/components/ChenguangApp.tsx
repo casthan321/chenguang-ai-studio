@@ -120,6 +120,8 @@ type PreparedPptxImport = {
   kind: "document" | "template";
   template: Template;
   document?: StudioDocument;
+  /** Editable, isolated source reference used only to compare extraction fidelity. */
+  sourceDocument?: StudioDocument;
   metadata: ImportedPptxMetadata;
   warnings: string[];
   fidelity?: PptxDocumentFidelityReport;
@@ -1511,14 +1513,39 @@ function ImportDialog({
           templateResult: result.templateResult,
         });
       } else {
-        const { importPptxTemplate } = await import("@/lib/pptx-import");
-        const result = await importPptxTemplate(file);
+        let result: ImportedTemplateResult;
+        let sourceDocument: StudioDocument | undefined;
+        let previewWarning = "";
+        try {
+          // Document import already returns the same safely extracted template.
+          // Reuse that result instead of starting a second top-level template
+          // import after the source-reference document has been prepared.
+          const { importPptxDocument } = await import(
+            "@/lib/pptx-document-import"
+          );
+          const source = await importPptxDocument(file);
+          result = source.templateResult;
+          sourceDocument = source.document;
+        } catch (previewError) {
+          // A source-page preview is useful evidence, but it must never make an
+          // otherwise safe template extraction unavailable.
+          const { importPptxTemplate } = await import("@/lib/pptx-import");
+          result = await importPptxTemplate(file);
+          previewWarning = `源页面参考暂时无法生成：${
+            previewError instanceof Error
+              ? previewError.message
+              : "不支持的页面对象"
+          }；仍可核对母版、版式与四类试套用结果。`;
+        }
         if (epoch !== requestEpochRef.current) return;
         setPrepared({
           kind: "template",
           template: normalizeImportedTemplate(result.template, 0),
+          sourceDocument,
           metadata: result.metadata,
-          warnings: result.warnings,
+          warnings: previewWarning
+            ? [...result.warnings, previewWarning]
+            : result.warnings,
           templateResult: result,
         });
       }
@@ -1711,6 +1738,7 @@ function ImportDialog({
             </div>
             <TemplateImportWorkbench
               imported={prepared.templateResult}
+              sourceDocument={prepared.sourceDocument}
               onSave={(template) =>
                 onImported(
                   {
@@ -2148,9 +2176,10 @@ export function ChenguangApp() {
   const [selectedTemplateId, setSelectedTemplateId] = useState(
     BUILT_IN_TEMPLATES[0]?.id || "",
   );
-  const [customTemplates, setCustomTemplates] = useState<Template[]>(() =>
-    safeParse("chenguang-templates", []),
-  );
+  // Keep the server render and the browser's first render identical. Device
+  // templates are restored after hydration; reading localStorage here would
+  // make the client render extra cards/text that the server never rendered.
+  const [customTemplates, setCustomTemplates] = useState<Template[]>([]);
   const [studioDocument, setStudioDocument] = useState<StudioDocument | null>(
     null,
   );
@@ -2183,11 +2212,9 @@ export function ChenguangApp() {
       }),
     }),
   );
-  const [provider, setProvider] = useState<ProviderSettings>(() => ({
+  const [provider, setProvider] = useState<ProviderSettings>({
     ...initialProvider,
-    ...safeParse<Partial<ProviderSettings>>("chenguang-provider-v2", {}),
-    apiKey: "",
-  }));
+  });
   const [generating, setGenerating] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [wizardOpen, setWizardOpen] = useState(false);
@@ -2248,6 +2275,39 @@ export function ChenguangApp() {
     setStudioDocument(null);
     commitSaveState(CLEAN_SAVE_STATE);
   };
+
+  useEffect(() => {
+    let cancelled = false;
+    // Defer browser-only persistence reads until after hydration. This also
+    // keeps corrupt storage from blocking the home screen.
+    void Promise.resolve().then(() => {
+      if (cancelled) return;
+      const storedTemplates = safeParse<unknown>("chenguang-templates", []);
+      if (Array.isArray(storedTemplates)) {
+        setCustomTemplates(
+          storedTemplates.filter(
+            (value): value is Template =>
+              typeof value === "object" &&
+              value !== null &&
+              typeof (value as Partial<Template>).id === "string" &&
+              typeof (value as Partial<Template>).name === "string",
+          ),
+        );
+      }
+      const storedProvider = safeParse<Partial<ProviderSettings>>(
+        "chenguang-provider-v2",
+        {},
+      );
+      setProvider({
+        ...initialProvider,
+        ...storedProvider,
+        apiKey: "",
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;

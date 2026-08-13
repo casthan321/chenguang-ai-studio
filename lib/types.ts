@@ -72,8 +72,24 @@ export interface ImportedPptxLayoutRegion {
   required?: boolean;
   /** Original OOXML placeholder type, retained only as inert metadata. */
   placeholderType?: string;
-  /** Whether the geometry came directly from OOXML or a semantic fallback. */
-  geometrySource?: "observed" | "inferred";
+  /** Original OOXML placeholder index used for layout -> master inheritance. */
+  placeholderIndex?: number;
+  /** The OOXML layer that supplied this reusable slot. */
+  derivationSource?: "layout-placeholder" | "master-placeholder" | "slide-derived" | "semantic-fallback";
+  /** Whether geometry was local, inherited from the linked master, or inferred. */
+  geometrySource?: "observed" | "inherited" | "inferred";
+  /** Safe placeholder typography, never placeholder/sample text. */
+  textStyle?: {
+    fontFamily?: string;
+    fontSize?: number;
+    color?: HexColor;
+    bold?: boolean;
+    italic?: boolean;
+    align?: "left" | "center" | "right" | "justify";
+    verticalAlign?: "top" | "middle" | "bottom";
+  };
+  /** OOXML behavior/style that cannot be represented without loss. */
+  unsupportedReason?: string;
 }
 
 export interface ImportedPptxPreviewPrimitive {
@@ -87,6 +103,23 @@ export interface ImportedPptxPreviewPrimitive {
   text?: string;
   placeholderType?: string;
   presetGeometry?: string;
+  /** Embedded package image. Never contains an external relationship. */
+  imageDataUrl?: string;
+  imageMimeType?: string;
+  fontFamily?: string;
+  fontSize?: number;
+  fontColor?: HexColor;
+  bold?: boolean;
+  italic?: boolean;
+  alignment?: "left" | "center" | "right" | "justify";
+  verticalAlign?: "top" | "middle" | "bottom";
+  rotation?: number;
+  fillOpacity?: number;
+  strokeWidth?: number;
+  strokeOpacity?: number;
+  strokeDash?: "solid" | "dash" | "dot";
+  /** Whether geometry was local or inherited from a linked OOXML part. */
+  geometrySource?: "observed" | "inherited" | "inferred";
   /** True when unsupported rendering was reduced to a bounded structural box. */
   structuralOnly?: boolean;
   unsupportedReason?: string;
@@ -97,6 +130,15 @@ export interface ImportedPptxMasterSummary {
   name: string;
   sourceEntry: string;
   background?: HexColor;
+  backgroundSource?: "observed" | "inherited" | "unsupported";
+  themeSourceEntry?: string;
+  themeName?: string;
+  themeColors?: Record<string, HexColor>;
+  colorMap?: Record<string, string>;
+  headingFont?: string;
+  bodyFont?: string;
+  /** Stable per-master token aliases consumed by inherited decorative text. */
+  themeTokenPrefix?: string;
   layoutIds: string[];
   previewPrimitives: ImportedPptxPreviewPrimitive[];
 }
@@ -106,11 +148,29 @@ export interface ImportedPptxLayoutSummary {
   name: string;
   category: string;
   sourceEntry?: string;
+  /** Original `p:sldLayout/@type`; classification remains a separate field. */
+  sourceType?: string;
   masterId?: string;
+  background?: HexColor;
+  backgroundSource?: "observed" | "inherited" | "unsupported";
+  /** `p:sldLayout/@showMasterSp`; false hides master shapes, not its background. */
+  showMasterShapes?: boolean;
+  /** Number of source slides that actually reference this layout. */
+  usageCount?: number;
+  sourceSlideNumbers?: number[];
+  derivationSource?: "ooxml-layout" | "slide-derived" | "semantic-fallback";
   regions: ImportedPptxLayoutRegion[];
   previewPrimitives?: ImportedPptxPreviewPrimitive[];
   minElements?: number;
   maxElements?: number;
+}
+
+export interface ImportedPptxThemeSummary {
+  sourceEntry: string;
+  name?: string;
+  colors: Record<string, HexColor>;
+  headingFont?: string;
+  bodyFont?: string;
 }
 
 export interface ImportedPptxExtractionEvidence {
@@ -282,6 +342,8 @@ export interface ImportedPptxMetadata {
   themeColors: Record<string, HexColor>;
   headingFont?: string;
   bodyFont?: string;
+  /** Every theme actually referenced by a master, not an arbitrary zip entry. */
+  themes?: ImportedPptxThemeSummary[];
   masters: ImportedPptxMasterSummary[];
   inferredLayouts: ImportedPptxLayoutSummary[];
   extractionEvidence: ImportedPptxExtractionEvidence[];
