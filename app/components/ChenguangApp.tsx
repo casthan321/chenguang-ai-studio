@@ -982,12 +982,14 @@ function SettingsView({
     "ai" | "generation" | "privacy" | "export" | "experimental"
   >("ai");
   const [testingProvider, setTestingProvider] = useState(false);
+  const [probingProvider, setProbingProvider] = useState(false);
   const [providerTest, setProviderTest] = useState<{
     tone: "success" | "error" | "warning";
     message: string;
   } | null>(null);
-  const testProviderConnection = async () => {
-    setTestingProvider(true);
+  const testProviderConnection = async (probe = false) => {
+    if (probe) setProbingProvider(true);
+    else setTestingProvider(true);
     setProviderTest(null);
     try {
       const response = await fetch("/api/providers/test", {
@@ -1000,6 +1002,7 @@ function SettingsView({
           provider: settings.provider,
           ...(settings.baseUrl ? { baseUrl: settings.baseUrl } : {}),
           ...(settings.model ? { model: settings.model } : {}),
+          probe,
         }),
       });
       const payload = (await response.json()) as {
@@ -1007,19 +1010,28 @@ function SettingsView({
         models?: string[];
         modelAvailable?: boolean;
         latencyMs?: number;
+        generationProbe?: {
+          performed: true;
+          ok: true;
+          model: string;
+          latencyMs: number;
+        };
         error?: string;
       };
       if (!response.ok || !payload.ok)
         throw new Error(payload.error || "连接测试失败。");
       const selected = settings.model.trim();
       const unavailable = selected && payload.modelAvailable === false;
+      const generationProbe = payload.generationProbe;
       setProviderTest({
         tone: unavailable ? "warning" : "success",
         message: unavailable
           ? `服务连接成功，但模型「${selected}」不在当前账户返回的模型列表中。`
-          : `连接成功${payload.latencyMs ? ` · ${payload.latencyMs} ms` : ""}${
-              payload.models?.length ? ` · 可用模型 ${payload.models.length} 个` : ""
-            }。`,
+          : generationProbe?.performed && generationProbe.ok
+            ? `实际生成成功 · ${generationProbe.model} · ${generationProbe.latencyMs} ms。该探针只要求最多 16 个输出 token。`
+            : `连接成功${payload.latencyMs ? ` · ${payload.latencyMs} ms` : ""}${
+                payload.models?.length ? ` · 可用模型 ${payload.models.length} 个` : ""
+              }。`,
       });
     } catch (error) {
       setProviderTest({
@@ -1027,7 +1039,8 @@ function SettingsView({
         message: error instanceof Error ? error.message : "连接测试失败，请稍后重试。",
       });
     } finally {
-      setTestingProvider(false);
+      if (probe) setProbingProvider(false);
+      else setTestingProvider(false);
     }
   };
   const providers: Array<{
@@ -1259,7 +1272,7 @@ function SettingsView({
                   <div className="provider-test-row">
                     <Button
                       onClick={() => void testProviderConnection()}
-                      disabled={testingProvider}
+                      disabled={testingProvider || probingProvider}
                     >
                       {testingProvider ? (
                         <LoaderCircle className="spin" size={16} />
@@ -1268,7 +1281,21 @@ function SettingsView({
                       )}
                       {testingProvider ? "正在测试…" : "测试连接与模型"}
                     </Button>
-                    <small>读取模型列表，不发起内容生成，不消耗生成 token。</small>
+                    <Button
+                      variant="secondary"
+                      onClick={() => void testProviderConnection(true)}
+                      disabled={testingProvider || probingProvider}
+                    >
+                      {probingProvider ? (
+                        <LoaderCircle className="spin" size={16} />
+                      ) : (
+                        <WandSparkles size={16} />
+                      )}
+                      {probingProvider ? "正在实际生成…" : "低成本生成探针"}
+                    </Button>
+                    <small>
+                      “测试连接”只读取模型列表；“生成探针”会真实调用当前模型，最多使用 16 个输出 token。
+                    </small>
                   </div>
                   {providerTest ? (
                     <div
@@ -1984,10 +2011,13 @@ function SaveStatusView({
   autoSaveEnabled: boolean;
   onSave: () => void;
 }) {
-  if (state.phase === "clean") return null;
   const error = state.phase === "error";
   const saving = state.phase === "saving";
   const dirty = state.phase === "dirty";
+  const [expanded, setExpanded] = useState(error || dirty);
+
+  if (state.phase === "clean") return null;
+
   const title = error
     ? "修改尚未安全保存"
     : saving
@@ -2013,11 +2043,14 @@ function SaveStatusView({
           : "完整项目已写入设备项目库。";
   return (
     <div
-      className={`toast toast-${error ? "error" : dirty ? "warning" : "success"}`}
-      role="status"
-      aria-live="polite"
+      className={`studio-save-status studio-save-status-${
+        error ? "error" : dirty ? "warning" : saving ? "saving" : "success"
+      } ${expanded ? "is-expanded" : ""}`}
+      role={error ? "alert" : "status"}
+      aria-live={error ? "assertive" : "polite"}
+      data-save-phase={state.phase}
     >
-      <span>
+      <span className="studio-save-status-icon" aria-hidden="true">
         {saving ? (
           <LoaderCircle className="spin" size={18} />
         ) : error || dirty ? (
@@ -2026,13 +2059,29 @@ function SaveStatusView({
           <Check size={18} />
         )}
       </span>
-      <div>
+      <button
+        type="button"
+        className="studio-save-status-summary"
+        aria-expanded={expanded}
+        onClick={() => setExpanded((value) => !value)}
+        title={expanded ? "收起保存详情" : "查看保存详情"}
+      >
         <b>{title}</b>
-        <p>{message}</p>
-      </div>
+        <span className="studio-save-status-message">{message}</span>
+        <span className="studio-save-status-disclosure" aria-hidden="true">
+          {expanded ? "收起" : "详情"}
+        </span>
+      </button>
       {error || dirty ? (
-        <button onClick={onSave} title="立即保存" aria-label="立即保存">
+        <button
+          type="button"
+          className="studio-save-status-action"
+          onClick={onSave}
+          title="立即保存"
+          aria-label="立即保存当前项目"
+        >
           <Save size={17} />
+          <span>保存</span>
         </button>
       ) : null}
     </div>
@@ -2485,6 +2534,25 @@ export function ChenguangApp() {
 
   const generate = async (brief: CreationBrief) => {
     if (!selectedTemplate) return;
+    const requestedProvider = provider.provider;
+    if (requestedProvider !== "local" && provider.privacyMode === "strict") {
+      setToast({
+        title: "AI 生成尚未启动",
+        message:
+          "当前已选择远程模型，但严格隐私模式只允许本地生成。请在设置中关闭严格隐私模式，或明确切换为本地智能模式。",
+        tone: "warning",
+      });
+      return;
+    }
+    if (requestedProvider !== "local" && !provider.apiKey.trim()) {
+      setToast({
+        title: "AI 生成尚未启动",
+        message:
+          "当前远程模型缺少 API Key。请先在“设置 → AI 与模型”中填写密钥并测试连接；系统不会用本地内容冒充远程 AI 结果。",
+        tone: "error",
+      });
+      return;
+    }
     generationAbortRef.current?.abort();
     const controller = new AbortController();
     generationAbortRef.current = controller;
@@ -2494,8 +2562,7 @@ export function ChenguangApp() {
       const selectedScenarioCategory = SCENE_CATEGORIES.find(
         (item) => item.id === brief.scenarioId,
       );
-      const effectiveProvider =
-        provider.privacyMode === "strict" ? "local" : provider.provider;
+      const effectiveProvider = requestedProvider;
       const generationSources = buildGenerationSourcePayload(
         brief.sourceAttachments,
         brief.visualAssets,
@@ -2568,6 +2635,34 @@ export function ChenguangApp() {
           ? payload.deck
           : (payload as DeckSpec);
       const pipeline = "pipeline" in payload ? payload.pipeline : undefined;
+      const responseProvider = response.headers.get("x-deck-provider")?.trim();
+      const responseModel = response.headers.get("x-deck-model")?.trim();
+      const generatedProvider =
+        pipeline?.effectiveProvider || responseProvider || effectiveProvider;
+      if (
+        responseProvider &&
+        pipeline?.effectiveProvider &&
+        responseProvider !== pipeline.effectiveProvider
+      ) {
+        throw new Error(
+          "生成服务返回了互相矛盾的模型来源，结果未写入项目，请重试。",
+        );
+      }
+      if (
+        effectiveProvider !== "local" &&
+        generatedProvider !== effectiveProvider
+      ) {
+        throw new Error(
+          `请求的 ${effectiveProvider} 没有完成生成；服务实际返回 ${generatedProvider}。系统已阻止把回退内容标记为 AI 成果。`,
+        );
+      }
+      const generatedModel =
+        generatedProvider === "local"
+          ? undefined
+          : responseModel ||
+            (generatedProvider === effectiveProvider
+              ? provider.model || undefined
+              : undefined);
       const styledTemplate = applyStyleFacetToTemplate(
         selectedTemplate,
         brief.styleId,
@@ -2599,8 +2694,8 @@ export function ChenguangApp() {
           ...studio.generation.accessibility,
           requireAltText: brief.requireAltText,
         },
-        provider: effectiveProvider,
-        model: provider.model || undefined,
+        provider: generatedProvider,
+        model: generatedModel,
         skills: [
           ...new Set([
             ...studio.generation.skills,
@@ -2705,13 +2800,17 @@ export function ChenguangApp() {
       const generationNotice = visualAssetNotice
         ? `；${visualAssetNotice}`
         : "";
+      const providerNotice =
+        generatedProvider === "local"
+          ? "本地智能模式"
+          : `${generatedProvider}${generatedModel ? ` / ${generatedModel}` : ""}`;
       setToast({
         title: generationWarning
           ? "专业创作项目已建立，仍有边界提示"
           : "专业创作项目已建立",
         message: generationWarning
-          ? `${normalized.slides.length} 页已进入对象级工作台${generationNotice}；${generationWarning}`
-          : `${normalized.slides.length} 页已进入对象级工作台${generationNotice}；可继续编辑每个区块与元素。`,
+          ? `${providerNotice} 已生成 ${normalized.slides.length} 页并进入对象级工作台${generationNotice}；${generationWarning}`
+          : `${providerNotice} 已生成 ${normalized.slides.length} 页并进入对象级工作台${generationNotice}；可继续编辑每个区块与元素。`,
         tone: generationWarning ? "warning" : "success",
       });
     } catch (error) {
@@ -3057,6 +3156,16 @@ export function ChenguangApp() {
           onExport={(report) => setExportReport(report)}
           onOpenTemplateDesigner={() => setView("template-designer")}
           onNotify={setToast}
+          saveStatus={
+            saveState.phase === "clean" ? undefined : (
+              <SaveStatusView
+                key={saveState.phase}
+                state={saveState}
+                autoSaveEnabled={provider.autoSave}
+                onSave={() => void saveCurrentProject()}
+              />
+            )
+          }
         />
         {exportReport ? (
           <ExportDialog
@@ -3098,13 +3207,7 @@ export function ChenguangApp() {
         ) : null}
         {toast ? (
           <ToastView toast={toast} onClose={() => setToast(null)} />
-        ) : (
-          <SaveStatusView
-            state={saveState}
-            autoSaveEnabled={provider.autoSave}
-            onSave={() => void saveCurrentProject()}
-          />
-        )}
+        ) : null}
       </>
     );
   if (view === "workbook")

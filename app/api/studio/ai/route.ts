@@ -15,22 +15,47 @@ import {
   OutboundUrlError,
   parseOutboundBaseUrl,
 } from "@/lib/provider-security";
+import {
+  DEEPSEEK_DEFAULT_MODEL,
+  providerDiagnosticFromText,
+  sanitizeProviderDiagnostic,
+  type ProviderDiagnostic,
+} from "@/lib/provider-diagnostics";
 
 const MAX_REQUEST_BYTES = 128 * 1024;
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 45_000;
 
+type StudioErrorDetails = Record<string, string | number | boolean>;
+
 class StudioRouteError extends Error {
+  readonly code: string;
+  readonly details?: StudioErrorDetails;
+  readonly retryable: boolean;
+
   constructor(
     message: string,
     readonly status: number,
+    options: {
+      code?: string;
+      details?: StudioErrorDetails;
+      retryable?: boolean;
+    } = {},
   ) {
     super(message);
     this.name = "StudioRouteError";
+    this.code = options.code ?? "STUDIO_AI_FAILED";
+    this.details = options.details;
+    this.retryable = options.retryable ?? false;
   }
 }
 
 type ProviderSettings = StudioAiRequest["providerConfig"];
+
+interface StudioProviderContext {
+  provider: Exclude<StudioProvider, "local">;
+  model: string;
+}
 
 function requestError(error: ZodError): string {
   const issue = error.issues[0];
@@ -106,11 +131,58 @@ function endpointUrl(baseUrl: URL, endpoint: "responses" | "chat/completions"): 
   return url.toString();
 }
 
+function upstreamStudioError(
+  upstreamStatus: number,
+  context: StudioProviderContext,
+  diagnostic: ProviderDiagnostic,
+): StudioRouteError {
+  const providerName = context.provider === "deepseek" ? "DeepSeek" : "AI 服务";
+  const details: StudioErrorDetails = {
+    provider: context.provider,
+    model: context.model,
+    upstreamStatus,
+    ...(diagnostic.providerCode ? { providerCode: diagnostic.providerCode } : {}),
+    ...(diagnostic.providerType ? { providerType: diagnostic.providerType } : {}),
+    ...(diagnostic.providerMessage
+      ? { providerMessage: diagnostic.providerMessage }
+      : {}),
+  };
+  if (upstreamStatus === 401 || upstreamStatus === 403) {
+    return new StudioRouteError(`${providerName} 拒绝了 API 密钥，请重新检查密钥。`, 502, {
+      code: "PROVIDER_AUTH_FAILED",
+      details,
+    });
+  }
+  if (upstreamStatus === 402) {
+    return new StudioRouteError(`${providerName} 账户余额不足，请充值后重试。`, 502, {
+      code: "PROVIDER_BALANCE_INSUFFICIENT",
+      details,
+    });
+  }
+  if (upstreamStatus === 429) {
+    return new StudioRouteError(`${providerName} 当前请求过多，请稍后重试。`, 503, {
+      code: "PROVIDER_RATE_LIMITED",
+      details,
+    });
+  }
+  if (upstreamStatus === 400 || upstreamStatus === 404 || upstreamStatus === 422) {
+    return new StudioRouteError(`${providerName} 拒绝了编辑参数，请检查模型名称。`, 502, {
+      code: "PROVIDER_REQUEST_REJECTED",
+      details,
+    });
+  }
+  return new StudioRouteError(`${providerName} 调用失败（HTTP ${upstreamStatus}）。`, 502, {
+    code: upstreamStatus >= 500 ? "PROVIDER_UNAVAILABLE" : "PROVIDER_HTTP_ERROR",
+    details,
+  });
+}
+
 async function fetchWithDeadline(
   request: Request,
   url: string,
   init: RequestInit,
   timeoutMs: number,
+  context: StudioProviderContext,
 ): Promise<Response> {
   const controller = new AbortController();
   let timedOut = false;
@@ -127,21 +199,51 @@ async function fetchWithDeadline(
       signal: controller.signal,
     });
     if (response.status >= 300 && response.status < 400)
-      throw new StudioRouteError("AI 服务不允许重定向，请使用最终 HTTPS API 地址。", 502);
+      throw new StudioRouteError("AI 服务不允许重定向，请使用最终 HTTPS API 地址。", 502, {
+        code: "PROVIDER_REDIRECT_REJECTED",
+        details: {
+          provider: context.provider,
+          model: context.model,
+          upstreamStatus: response.status,
+        },
+      });
     return response;
   } catch (error) {
     if (timedOut) {
-      throw new StudioRouteError(`AI 服务在 ${Math.ceil(timeoutMs / 1_000)} 秒内未响应。`, 504);
+      throw new StudioRouteError(`AI 服务在 ${Math.ceil(timeoutMs / 1_000)} 秒内未响应。`, 504, {
+        code: "PROVIDER_TIMEOUT",
+        details: {
+          provider: context.provider,
+          model: context.model,
+          timeoutMs,
+        },
+      });
     }
-    if (request.signal.aborted) throw new StudioRouteError("请求已取消。", 499);
-    throw error;
+    if (request.signal.aborted)
+      throw new StudioRouteError("请求已取消。", 499, { code: "REQUEST_CANCELLED" });
+    if (error instanceof StudioRouteError) throw error;
+    throw new StudioRouteError("无法连接 AI 服务，请检查网络或服务地址。", 502, {
+      code: "PROVIDER_NETWORK_ERROR",
+      details: {
+        provider: context.provider,
+        model: context.model,
+        reason:
+          sanitizeProviderDiagnostic(
+            error instanceof Error ? `${error.name}: ${error.message}` : "network error",
+            180,
+          ) ?? "network error",
+      },
+    });
   } finally {
     clearTimeout(timeout);
     request.signal.removeEventListener("abort", abort);
   }
 }
 
-async function readProviderJson(response: Response): Promise<unknown> {
+async function readProviderJson(
+  response: Response,
+  context: StudioProviderContext,
+): Promise<unknown> {
   const declaredLength = Number(response.headers.get("content-length") ?? "0");
   if (declaredLength > MAX_RESPONSE_BYTES) {
     throw new StudioRouteError("AI 返回内容过大，无法安全处理。", 502);
@@ -151,15 +253,20 @@ async function readProviderJson(response: Response): Promise<unknown> {
     throw new StudioRouteError("AI 返回内容过大，无法安全处理。", 502);
   }
   if (!response.ok) {
-    throw new StudioRouteError(
-      `AI 服务调用失败（HTTP ${response.status}）。请检查密钥、模型和服务地址。`,
-      502,
+    throw upstreamStudioError(
+      response.status,
+      context,
+      providerDiagnosticFromText(text),
     );
   }
   try {
     return JSON.parse(text) as unknown;
   } catch {
-    throw new StudioRouteError("AI 服务返回的响应不是有效 JSON。", 502);
+    throw new StudioRouteError("AI 服务返回的响应不是有效 JSON。", 502, {
+      code: "PROVIDER_RESPONSE_NOT_JSON",
+      details: { provider: context.provider, model: context.model },
+      retryable: context.provider === "deepseek",
+    });
   }
 }
 
@@ -169,11 +276,28 @@ function stripJsonFence(text: string): string {
 }
 
 function parseJsonText(text: string): unknown {
-  if (!text.trim()) throw new StudioRouteError("AI 没有返回可用提案。", 502);
+  if (!text.trim())
+    throw new StudioRouteError("AI 没有返回可用提案。", 502, {
+      code: "PROVIDER_EMPTY_CONTENT",
+      retryable: true,
+    });
+  const stripped = stripJsonFence(text);
   try {
-    return JSON.parse(stripJsonFence(text)) as unknown;
+    return JSON.parse(stripped) as unknown;
   } catch {
-    throw new StudioRouteError("AI 返回的提案不是有效 JSON。", 502);
+    const start = stripped.indexOf("{");
+    const end = stripped.lastIndexOf("}");
+    if (start >= 0 && end > start) {
+      try {
+        return JSON.parse(stripped.slice(start, end + 1)) as unknown;
+      } catch {
+        // Fall through to a bounded DeepSeek retry.
+      }
+    }
+    throw new StudioRouteError("AI 返回的提案不是有效 JSON。", 502, {
+      code: "PROVIDER_INVALID_JSON",
+      retryable: true,
+    });
   }
 }
 
@@ -210,14 +334,36 @@ function responseProposal(payload: unknown): unknown {
   return proposalCandidate(parseJsonText(text));
 }
 
-function chatProposal(payload: unknown): unknown {
+function chatProposal(payload: unknown, context: StudioProviderContext): unknown {
   if (!payload || typeof payload !== "object") {
-    throw new StudioRouteError("AI 服务响应结构无效。", 502);
+    throw new StudioRouteError("AI 服务响应结构无效。", 502, {
+      code: "PROVIDER_INVALID_RESPONSE",
+      details: { provider: context.provider, model: context.model },
+      retryable: context.provider === "deepseek",
+    });
   }
   if ("proposal" in payload || "operations" in payload) return proposalCandidate(payload);
   const choices = (payload as { choices?: unknown }).choices;
   if (!Array.isArray(choices) || !choices[0] || typeof choices[0] !== "object") {
-    throw new StudioRouteError("AI 服务响应中缺少提案内容。", 502);
+    throw new StudioRouteError("AI 服务响应中缺少提案内容。", 502, {
+      code: "PROVIDER_MISSING_CHOICE",
+      details: { provider: context.provider, model: context.model },
+      retryable: context.provider === "deepseek",
+    });
+  }
+  const finishReason = (choices[0] as { finish_reason?: unknown }).finish_reason;
+  if (finishReason === "length") {
+    throw new StudioRouteError("AI 输出达到长度限制，编辑提案未完整生成。", 502, {
+      code: "PROVIDER_OUTPUT_TRUNCATED",
+      details: { provider: context.provider, model: context.model },
+      retryable: context.provider === "deepseek",
+    });
+  }
+  if (finishReason === "content_filter") {
+    throw new StudioRouteError("AI 服务因内容安全策略停止了本次编辑。", 502, {
+      code: "PROVIDER_CONTENT_FILTERED",
+      details: { provider: context.provider, model: context.model },
+    });
   }
   const message = (choices[0] as { message?: unknown }).message;
   const content =
@@ -235,18 +381,35 @@ function chatProposal(payload: unknown): unknown {
       .join("");
     return proposalCandidate(parseJsonText(text));
   }
-  throw new StudioRouteError("AI 服务响应中缺少文本提案。", 502);
+  throw new StudioRouteError("AI 服务响应中缺少文本提案。", 502, {
+    code: "PROVIDER_EMPTY_CONTENT",
+    details: { provider: context.provider, model: context.model },
+    retryable: context.provider === "deepseek",
+  });
 }
 
 function validateProposal(value: unknown, input: StudioAiRequest): StudioProposal {
   let proposal: StudioProposal;
   try {
     proposal = normalizeStudioProposal(value);
-  } catch {
-    throw new StudioRouteError("AI 返回的提案结构不完整或字段无效，请重试。", 502);
+  } catch (error) {
+    throw new StudioRouteError("AI 返回的提案结构不完整或字段无效，请重试。", 502, {
+      code: "PROVIDER_SCHEMA_MISMATCH",
+      details: {
+        reason:
+          sanitizeProviderDiagnostic(
+            error instanceof Error ? error.message : "schema mismatch",
+            180,
+          ) ?? "schema mismatch",
+      },
+      retryable: true,
+    });
   }
   if (proposal.scope !== input.scope || proposal.intent !== input.intent) {
-    throw new StudioRouteError("AI 返回的提案超出了请求的编辑范围。", 502);
+    throw new StudioRouteError("AI 返回的提案超出了请求的编辑范围。", 502, {
+      code: "PROVIDER_SCOPE_MISMATCH",
+      retryable: true,
+    });
   }
   return proposal;
 }
@@ -258,10 +421,16 @@ async function providerProposal(
   apiKey: string,
   settings: ProviderSettings,
   baseUrl: URL,
+  onAttempt?: (attempt: number) => void,
 ): Promise<StudioProposal> {
   const prompt = compileDirectorPrompt(input);
   const timeoutMs = settings.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   if (provider === "openai") {
+    onAttempt?.(1);
+    const context: StudioProviderContext = {
+      provider,
+      model: settings.model ?? "gpt-5.6-terra",
+    };
     const reasoning = openAiReasoningForRequest(settings);
     const response = await fetchWithDeadline(
       request,
@@ -270,7 +439,7 @@ async function providerProposal(
         method: "POST",
         headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
         body: JSON.stringify({
-          model: settings.model ?? "gpt-5.6-terra",
+          model: context.model,
           store: false,
           input: [
             { role: "system", content: prompt.system },
@@ -289,52 +458,102 @@ async function providerProposal(
         }),
       },
       timeoutMs,
+      context,
     );
-    return validateProposal(responseProposal(await readProviderJson(response)), input);
+    return validateProposal(
+      responseProposal(await readProviderJson(response, context)),
+      input,
+    );
   }
 
   const defaultModel =
     provider === "deepseek"
-      ? "deepseek-v4-flash"
+      ? DEEPSEEK_DEFAULT_MODEL
       : provider === "codex-bridge"
         ? "codex-bridge"
         : "gpt-5.6-terra";
-  const response = await fetchWithDeadline(
-    request,
-    endpointUrl(baseUrl, "chat/completions"),
-    {
-      method: "POST",
-      headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
-      body: JSON.stringify({
-        model: settings.model ?? defaultModel,
-        ...(provider === "deepseek"
-          ? { thinking: { type: "disabled" as const } }
-          : {}),
-        messages: [
-          { role: "system", content: prompt.system },
-          { role: "user", content: `${prompt.task}\n${prompt.context}` },
-        ],
-        response_format: { type: "json_object" },
-        max_tokens: 10_000,
-        stream: false,
-      }),
-    },
-    timeoutMs,
-  );
-  return validateProposal(chatProposal(await readProviderJson(response)), input);
+  const context: StudioProviderContext = {
+    provider,
+    model: settings.model ?? defaultModel,
+  };
+  const maximumAttempts = provider === "deepseek" ? 2 : 1;
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= maximumAttempts; attempt += 1) {
+    onAttempt?.(attempt);
+    try {
+      const repairInstruction =
+        attempt === 1
+          ? ""
+          : "\nRETRY CORRECTION: The previous response was empty, truncated, invalid JSON, or outside the requested schema. Return one complete JSON object only and preserve the exact requested scope and intent.";
+      const response = await fetchWithDeadline(
+        request,
+        endpointUrl(baseUrl, "chat/completions"),
+        {
+          method: "POST",
+          headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
+          body: JSON.stringify({
+            model: context.model,
+            ...(provider === "deepseek"
+              ? { thinking: { type: "disabled" as const } }
+              : {}),
+            messages: [
+              { role: "system", content: `${prompt.system}${repairInstruction}` },
+              { role: "user", content: `${prompt.task}\n${prompt.context}` },
+            ],
+            response_format: { type: "json_object" },
+            max_tokens: 10_000,
+            stream: false,
+          }),
+        },
+        timeoutMs,
+        context,
+      );
+      return validateProposal(
+        chatProposal(await readProviderJson(response, context), context),
+        input,
+      );
+    } catch (error) {
+      lastError = error;
+      const shouldStop =
+        provider !== "deepseek" ||
+        attempt >= maximumAttempts ||
+        !(error instanceof StudioRouteError) ||
+        !error.retryable;
+      if (shouldStop) {
+        if (error instanceof StudioRouteError) {
+          throw new StudioRouteError(error.message, error.status, {
+            code: error.code,
+            retryable: error.retryable,
+            details: {
+              provider: context.provider,
+              model: context.model,
+              attempts: attempt,
+              ...(error.details ?? {}),
+            },
+          });
+        }
+        throw error;
+      }
+    }
+  }
+  throw lastError;
 }
 
 function response(
   proposal: StudioProposal,
   provider: StudioProvider,
-  fallbackReason?: string,
+  model: string,
+  attempts = 1,
 ): Response {
   return Response.json(
-    { proposal, provider, ...(fallbackReason ? { fallbackReason } : {}) },
+    { proposal, provider },
     {
       headers: {
         "cache-control": "no-store",
         "x-studio-provider": provider,
+        "x-studio-model": model,
+        "x-studio-provenance": provider === "local" ? "deterministic-local" : "remote-ai",
+        "x-studio-provider-attempts": String(attempts),
       },
     },
   );
@@ -358,7 +577,12 @@ export async function POST(request: Request) {
     const parsed = studioAiRequestSchema.safeParse(body);
     if (!parsed.success) throw new StudioRouteError(requestError(parsed.error), 400);
     const input = parsed.data;
-    if (input.provider === "local") return response(createLocalStudioProposal(input), "local");
+    if (input.provider === "local")
+      return response(
+        createLocalStudioProposal(input),
+        "local",
+        "local-deterministic",
+      );
 
     const settings: ProviderSettings = {
       ...input.providerConfig,
@@ -366,8 +590,27 @@ export async function POST(request: Request) {
       model: headerValue(request, "x-ai-model") ?? input.providerConfig.model,
     };
     const apiKey = readApiKey(request, settings.apiKey);
-    // A missing key is an intentional offline mode, not a half-completed remote request.
-    if (!apiKey) return response(createLocalStudioProposal({ ...input, provider: "local" }), "local");
+    if (!apiKey) {
+      throw new StudioRouteError(
+        "所选 AI 提供商缺少 API Key，请在设置中填写后重试。",
+        400,
+        {
+          code: "PROVIDER_API_KEY_MISSING",
+          details: {
+            provider: input.provider,
+            model:
+              settings.model ??
+              (input.provider === "deepseek"
+                ? DEEPSEEK_DEFAULT_MODEL
+                : input.provider === "openai"
+                  ? "gpt-5.6-terra"
+                  : input.provider === "codex-bridge"
+                    ? "codex-bridge"
+                    : "unspecified"),
+          },
+        },
+      );
+    }
 
     const baseUrl = validatedBaseUrl(
       settings.baseUrl ?? defaultBaseUrl(input.provider),
@@ -393,33 +636,39 @@ export async function POST(request: Request) {
       throw error;
     }
 
-    try {
-      const proposal = await providerProposal(
-        request,
-        input,
-        input.provider,
-        apiKey,
-        settings,
-        baseUrl,
-      );
-      return response(proposal, input.provider);
-    } catch (error) {
-      if (request.signal.aborted) throw error;
-      const fallbackReason =
-        "远程 AI 未能返回有效提案，已自动使用本地确定性 AI；请检查密钥、模型、额度或网络。";
-      const local = createLocalStudioProposal({ ...input, provider: "local" });
-      return response(
-        {
-          ...local,
-          risks: [...new Set([...local.risks, fallbackReason])],
-        },
-        "local",
-        fallbackReason,
-      );
-    }
+    const resolvedModel =
+      settings.model ??
+      (input.provider === "deepseek"
+        ? DEEPSEEK_DEFAULT_MODEL
+        : input.provider === "openai"
+          ? "gpt-5.6-terra"
+          : input.provider === "codex-bridge"
+            ? "codex-bridge"
+            : "gpt-5.6-terra");
+    let attempts = 0;
+    const proposal = await providerProposal(
+      request,
+      input,
+      input.provider,
+      apiKey,
+      settings,
+      baseUrl,
+      (attempt) => {
+        attempts = attempt;
+      },
+    );
+    return response(proposal, input.provider, resolvedModel, attempts || 1);
   } catch (error) {
     if (error instanceof StudioRouteError) {
-      return Response.json({ error: error.message }, { status: error.status });
+      return Response.json(
+        {
+          error: error.message,
+          code: error.code,
+          retryable: error.retryable,
+          ...(error.details ? { details: error.details } : {}),
+        },
+        { status: error.status },
+      );
     }
     return Response.json({ error: "生成 AI 编辑提案时发生错误，请稍后重试。" }, { status: 500 });
   }

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 import { generateRequestSchema } from "../lib/ai-schema.ts";
@@ -9,6 +10,10 @@ import {
   runLocalGenerationPipeline,
   runRemoteGenerationPipeline,
 } from "../lib/generation-pipeline.ts";
+import { createStudioDocument, runStudioQa } from "../lib/studio-core.ts";
+import { exportStudioPptxBlob } from "../lib/studio-presentation.ts";
+import { validatePptxPackage } from "../lib/pptx-package-validator.ts";
+import { BUILT_IN_TEMPLATES } from "../lib/templates.ts";
 
 function request(overrides = {}) {
   return generateRequestSchema.parse({
@@ -19,6 +24,125 @@ function request(overrides = {}) {
     provider: "local",
     ...overrides,
   });
+}
+
+const DEEPSEEK_DECK_FIXTURE = {
+  title: "AI 战略执行",
+  subtitle: "从决策到行动",
+  audience: "管理层",
+  language: "zh",
+  theme: "professional",
+  slides: [
+    {
+      id: "provider-cover",
+      type: "cover",
+      title: "AI 战略执行",
+      subtitle: "从决策到行动",
+      content: [],
+      notes: "说明会议目标。",
+      visualHint: "简洁封面",
+    },
+    {
+      id: "provider-context",
+      type: "content",
+      title: "当前约束决定试点应聚焦",
+      content: [
+        "优先选择流程稳定的场景",
+        "明确人工复核边界",
+        "记录每次输出的来源",
+      ],
+      notes: "先对齐范围。",
+      visualHint: "三项横向流程",
+    },
+    {
+      id: "provider-evidence",
+      type: "data",
+      title: "用可验证指标管理试点",
+      content: [
+        "基线：记录当前周期与人工投入",
+        "过程：跟踪采纳率与返工原因",
+        "结果：复盘质量、效率与风险",
+      ],
+      notes: "数字需由用户补充。",
+      visualHint: "三阶段指标卡",
+    },
+    {
+      id: "provider-plan",
+      type: "content",
+      title: "四周内完成闭环验证",
+      content: [
+        "第一周：确认样本与负责人",
+        "第二周：运行受控试点",
+        "第三周：修复高频问题",
+        "第四周：评审是否扩展",
+      ],
+      notes: "逐项确认负责人。",
+      visualHint: "四步时间线",
+    },
+    {
+      id: "provider-governance",
+      type: "content",
+      title: "治理机制让扩展可控",
+      content: [
+        "输入资料按敏感等级处理",
+        "关键输出保留人工审批",
+        "失败案例进入评测集",
+      ],
+      notes: "强调治理与效率并行。",
+      visualHint: "治理闭环",
+    },
+    {
+      id: "provider-closing",
+      type: "closing",
+      title: "批准受控试点并确认负责人",
+      subtitle: "下一步：锁定范围、样本与复盘日期",
+      content: [],
+      notes: "请求决策。",
+      visualHint: "行动收束页",
+    },
+  ],
+};
+
+function deepSeekRouteRequest() {
+  return new Request("http://localhost/api/generate", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-ai-api-key": "test-only-not-a-real-key",
+    },
+    body: JSON.stringify({
+      topic: DEEPSEEK_DECK_FIXTURE.title,
+      audience: DEEPSEEK_DECK_FIXTURE.audience,
+      pageCount: DEEPSEEK_DECK_FIXTURE.slides.length,
+      language: "zh",
+      provider: "deepseek",
+      providerConfig: {
+        baseUrl: "https://93.184.216.34/v1",
+        model: "deepseek-v4-flash",
+      },
+      profileId: "professional",
+      sourcePolicy: "provided-only",
+      includeSpeakerNotes: true,
+    }),
+  });
+}
+
+function deepSeekChatCompletion(content) {
+  return new Response(
+    JSON.stringify({
+      id: "fixture-chat-completion",
+      object: "chat.completion",
+      choices: [
+        {
+          index: 0,
+          message: { role: "assistant", content },
+          finish_reason: "stop",
+        },
+      ],
+      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+    }),
+    { status: 200, headers: { "content-type": "application/json" } },
+  );
 }
 
 test("extended generation settings are accepted while legacy requests remain valid", () => {
@@ -332,13 +456,15 @@ test("generate route keeps the legacy top-level deck shape and appends the pipel
 
   assert.equal(response.status, 200);
   assert.equal(response.headers.get("x-deck-provider"), "local");
+  assert.equal(response.headers.get("x-deck-model"), "local-deterministic");
+  assert.equal(response.headers.get("x-deck-provenance"), "deterministic-local");
   assert.equal(payload.title, "产品发布计划");
   assert.equal(payload.slides.length, 6);
   assert.equal(payload.deck, undefined);
   assert.deepEqual(payload.pipeline.stageOrder, [...GENERATION_STAGE_IDS]);
 });
 
-test("missing remote credentials are disclosed as a local fallback", async () => {
+test("missing remote credentials fail explicitly instead of creating a local impostor", async () => {
   const { POST } = await import("../app/api/generate/route.ts");
   const response = await POST(
     new Request("http://localhost/api/generate", {
@@ -355,15 +481,16 @@ test("missing remote credentials are disclosed as a local fallback", async () =>
   );
   const payload = await response.json();
 
-  assert.equal(response.status, 200);
-  assert.equal(response.headers.get("x-deck-provider"), "local");
-  assert.equal(payload.pipeline.requestedProvider, "deepseek");
-  assert.equal(payload.pipeline.effectiveProvider, "local");
-  assert.equal(payload.pipeline.stages[0].status, "warning");
-  assert.match(payload.pipeline.warnings.join("\n"), /credentials were unavailable/);
+  assert.equal(response.ok, false);
+  assert.notEqual(response.status, 200);
+  assert.equal(response.headers.get("x-deck-provider"), null);
+  assert.equal("slides" in payload, false);
+  assert.equal("pipeline" in payload, false);
+  assert.equal(typeof payload.error, "string");
+  assert.ok(payload.error.length > 0);
 });
 
-test("DeepSeek structured generation disables thinking and falls back without losing the deck", async () => {
+test("DeepSeek structured generation disables thinking and exposes provider failure", async () => {
   const { POST } = await import("../app/api/generate/route.ts");
   const originalFetch = globalThis.fetch;
   let providerRequest;
@@ -396,15 +523,178 @@ test("DeepSeek structured generation disables thinking and falls back without lo
       }),
     );
     const payload = await response.json();
-    assert.equal(response.status, 200);
-    assert.equal(response.headers.get("x-deck-provider"), "local");
+    assert.equal(response.ok, false);
+    assert.notEqual(response.status, 200);
+    assert.equal(response.headers.get("x-deck-provider"), null);
     assert.deepEqual(providerRequest.thinking, { type: "disabled" });
     assert.equal(providerRequest.model, "deepseek-v4-flash");
-    assert.equal(payload.slides.length, 5);
-    assert.equal(payload.pipeline.requestedProvider, "deepseek");
-    assert.equal(payload.pipeline.effectiveProvider, "local");
-    assert.match(payload.pipeline.warnings.join("\n"), /deterministic local pipeline/);
+    assert.equal("slides" in payload, false);
+    assert.equal("pipeline" in payload, false);
+    assert.equal(typeof payload.error, "string");
+    assert.ok(payload.error.length > 0);
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test("a DeepSeek-shaped provider response completes DeckSpec to QA-clean editable PPTX", async () => {
+  const { POST } = await import("../app/api/generate/route.ts");
+  const originalFetch = globalThis.fetch;
+  let outboundUrl = "";
+  let outboundHeaders;
+  let outboundBody;
+  let calls = 0;
+  globalThis.fetch = async (url, init) => {
+    calls += 1;
+    outboundUrl = String(url);
+    outboundHeaders = new Headers(init?.headers);
+    outboundBody = JSON.parse(String(init?.body || "{}"));
+    return deepSeekChatCompletion(JSON.stringify(DEEPSEEK_DECK_FIXTURE));
+  };
+  try {
+    const response = await POST(deepSeekRouteRequest());
+    const payload = await response.json();
+
+    assert.equal(response.status, 200);
+    assert.equal(calls, 1, "one deck must consume exactly one provider request");
+    assert.equal(outboundUrl, "https://93.184.216.34/v1/chat/completions");
+    assert.equal(outboundHeaders.get("authorization"), "Bearer test-only-not-a-real-key");
+    assert.equal(outboundBody.model, "deepseek-v4-flash");
+    assert.deepEqual(outboundBody.thinking, { type: "disabled" });
+    assert.deepEqual(outboundBody.response_format, { type: "json_object" });
+    assert.equal(outboundBody.stream, false);
+    assert.equal(response.headers.get("x-deck-provider"), "deepseek");
+    assert.equal(response.headers.get("x-deck-model"), "deepseek-v4-flash");
+    assert.equal(response.headers.get("x-deck-provenance"), "remote-ai");
+    assert.equal(response.headers.get("x-deck-provider-attempts"), "1");
+    assert.equal(payload.pipeline.requestedProvider, "deepseek");
+    assert.equal(payload.pipeline.effectiveProvider, "deepseek");
+    assert.equal(payload.pipeline.execution, "remote-single-call");
+    assert.equal(payload.slides.length, DEEPSEEK_DECK_FIXTURE.slides.length);
+
+    const template = BUILT_IN_TEMPLATES[0];
+    assert.ok(template, "a built-in template is required for generation acceptance");
+    const studio = createStudioDocument(payload, template);
+    studio.generation = {
+      ...studio.generation,
+      provider: payload.pipeline.effectiveProvider,
+      model: outboundBody.model,
+    };
+    const qa = runStudioQa(studio);
+    assert.equal(qa.summary.errors, 0, JSON.stringify(qa.issues, null, 2));
+    assert.equal(qa.summary.warnings, 0, JSON.stringify(qa.issues, null, 2));
+    assert.equal(studio.generation.provider, "deepseek");
+    assert.equal(studio.generation.model, "deepseek-v4-flash");
+
+    const pptx = await exportStudioPptxBlob(studio, {
+      includeSpeakerNotes: true,
+    });
+    assert.ok(pptx.size > 10_000, "exported PPTX should contain a real OOXML package");
+    const packageReport = await validatePptxPackage(pptx, {
+      allowExternalHyperlinks: true,
+      allowSafeChartWorkbooks: true,
+      expectations: {
+        slideCount: studio.slides.length,
+        notesCount: studio.slides.length,
+        widthInches: studio.canvas.width,
+        heightInches: studio.canvas.height,
+      },
+    });
+    assert.equal(packageReport.valid, true, JSON.stringify(packageReport.issues, null, 2));
+    assert.equal(packageReport.slideCount, studio.slides.length);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+for (const failure of [
+  {
+    name: "provider HTTP failure",
+    code: "PROVIDER_BALANCE_INSUFFICIENT",
+    calls: 1,
+    response: () =>
+      new Response(JSON.stringify({ error: { message: "quota unavailable" } }), {
+        status: 402,
+        headers: { "content-type": "application/json" },
+      }),
+  },
+  {
+    name: "empty provider content",
+    code: "PROVIDER_EMPTY_CONTENT",
+    calls: 2,
+    response: () => deepSeekChatCompletion(""),
+  },
+  {
+    name: "schema-invalid provider deck",
+    code: "PROVIDER_SLIDE_COUNT_MISMATCH",
+    calls: 2,
+    response: () =>
+      deepSeekChatCompletion(
+        JSON.stringify({
+          ...DEEPSEEK_DECK_FIXTURE,
+          slides: DEEPSEEK_DECK_FIXTURE.slides.slice(0, 2),
+        }),
+      ),
+  },
+]) {
+  test(`${failure.name} is explicit and never masquerades as a generated local deck`, async () => {
+    const { POST } = await import("../app/api/generate/route.ts");
+    const originalFetch = globalThis.fetch;
+    let calls = 0;
+    globalThis.fetch = async () => {
+      calls += 1;
+      return failure.response();
+    };
+    try {
+      const response = await POST(deepSeekRouteRequest());
+      const payload = await response.json();
+
+      assert.notEqual(response.status, 200);
+      assert.equal(response.ok, false);
+      assert.equal("slides" in payload, false);
+      assert.equal("pipeline" in payload, false);
+      assert.equal(response.headers.get("x-deck-provider"), null);
+      assert.equal(response.headers.get("x-deck-model"), null);
+      assert.equal(typeof payload.error, "string");
+      assert.ok(payload.error.length > 0);
+      assert.equal(payload.code, failure.code);
+      assert.equal(calls, failure.calls);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+}
+
+test("generation UI blocks silent local substitution and records effective provider provenance", async () => {
+  const source = await readFile(
+    new URL("../app/components/ChenguangApp.tsx", import.meta.url),
+    "utf8",
+  );
+
+  assert.match(
+    source,
+    /requestedProvider !== "local" && provider\.privacyMode === "strict"/,
+  );
+  assert.match(
+    source,
+    /requestedProvider !== "local" && !provider\.apiKey\.trim\(\)/,
+  );
+  assert.match(source, /系统不会用本地内容冒充远程 AI 结果/);
+  assert.match(source, /response\.headers\.get\("x-deck-provider"\)/);
+  assert.match(source, /response\.headers\.get\("x-deck-model"\)/);
+  assert.match(
+    source,
+    /pipeline\?\.effectiveProvider \|\| responseProvider \|\| effectiveProvider/,
+  );
+  assert.match(source, /provider: generatedProvider/);
+  assert.match(source, /model: generatedModel/);
+  assert.doesNotMatch(
+    source,
+    /provider\.privacyMode === "strict" \? "local" : provider\.provider/,
+  );
+  assert.match(source, /testProviderConnection = async \(probe = false\)/);
+  assert.match(source, /testProviderConnection\(true\)/);
+  assert.match(source, /低成本生成探针/);
+  assert.match(source, /最多使用 16 个输出 token/);
+  assert.match(source, /generationProbe\?\.performed && generationProbe\.ok/);
 });

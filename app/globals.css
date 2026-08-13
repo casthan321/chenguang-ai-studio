@@ -4600,7 +4600,7 @@ button:disabled {
   min-width: 0;
   overflow: hidden;
   display: grid;
-  grid-template-rows: 34px minmax(0, 1fr) 28px;
+  grid-template-rows: 34px minmax(0, 1fr) auto;
 }
 .left-collapsed .studio-center {
   grid-column-start: 1;
@@ -5142,6 +5142,7 @@ button:disabled {
   font-size: 10px;
 }
 .studio-bottom-status {
+  min-height: 28px;
   padding: 0 12px;
   border-top: 1px solid #d9dbe3;
   display: flex;
@@ -5151,11 +5152,100 @@ button:disabled {
   background: rgba(245, 246, 249, 0.9);
   font-size: 7px;
 }
-.studio-bottom-status span:first-child {
+.studio-save-status-default {
   display: flex;
   gap: 4px;
   align-items: center;
   color: #12805c;
+}
+.studio-save-status {
+  min-width: 0;
+  max-width: min(620px, 72%);
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: #12805c;
+}
+.studio-save-status-icon {
+  width: 22px;
+  height: 22px;
+  flex: 0 0 22px;
+  display: grid;
+  place-items: center;
+  border-radius: 7px;
+  background: rgba(18, 128, 92, 0.09);
+}
+.studio-save-status-warning,
+.studio-save-status-saving {
+  color: #9a5b0a;
+}
+.studio-save-status-warning .studio-save-status-icon,
+.studio-save-status-saving .studio-save-status-icon {
+  background: rgba(185, 104, 16, 0.1);
+}
+.studio-save-status-error {
+  color: var(--danger);
+}
+.studio-save-status-error .studio-save-status-icon {
+  background: rgba(200, 62, 85, 0.1);
+}
+.studio-save-status-summary,
+.studio-save-status-action {
+  border: 0;
+  font: inherit;
+  cursor: pointer;
+}
+.studio-save-status-summary {
+  min-width: 0;
+  min-height: 26px;
+  padding: 2px 5px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: inherit;
+  background: transparent;
+  text-align: left;
+}
+.studio-save-status-summary b {
+  flex: 0 0 auto;
+  font-size: 9px;
+}
+.studio-save-status-message {
+  min-width: 0;
+  overflow: hidden;
+  color: #777d8b;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.studio-save-status:not(.is-expanded) .studio-save-status-message {
+  display: none;
+}
+.studio-save-status-disclosure {
+  flex: 0 0 auto;
+  color: #8b909d;
+  font-size: 8px;
+}
+.studio-save-status-action {
+  min-height: 24px;
+  padding: 2px 8px;
+  border: 1px solid currentColor;
+  border-radius: 7px;
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 4px;
+  color: inherit;
+  background: white;
+  font-weight: 700;
+}
+.studio-save-status-action:hover,
+.studio-save-status-summary:hover {
+  background: rgba(94, 84, 224, 0.06);
+}
+.studio-save-status-action:focus-visible,
+.studio-save-status-summary:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 1px;
 }
 .studio-right {
   grid-column: 4;
@@ -7652,7 +7742,7 @@ button:disabled {
     min-width: 0;
     grid-column: 1;
     grid-row: 3;
-    grid-template-rows: 28px minmax(0, 1fr) 28px;
+    grid-template-rows: 28px minmax(0, 1fr) auto;
   }
 
   .studio-canvas-meta {
@@ -7686,12 +7776,78 @@ button:disabled {
 
   .studio-bottom-status {
     min-width: 0;
-    padding: 0 12px;
+    min-height: 48px;
+    padding: 2px max(8px, env(safe-area-inset-right, 0px)) 2px
+      max(8px, env(safe-area-inset-left, 0px));
     font-size: 10px;
   }
 
-  .studio-bottom-status span:nth-child(2),
-  .studio-bottom-status span:nth-child(3) {
+  .studio-save-status {
+    width: 100%;
+    max-width: none;
+    min-height: 44px;
+    gap: 3px;
+  }
+
+  .studio-save-status-icon {
+    width: 32px;
+    height: 32px;
+    flex-basis: 32px;
+    border-radius: 10px;
+  }
+
+  .studio-save-status-summary {
+    min-height: 44px;
+    flex: 1 1 auto;
+    padding: 3px 5px;
+  }
+
+  .studio-save-status-summary b {
+    font-size: 11px;
+  }
+
+  .studio-save-status-message {
+    display: none;
+  }
+
+  .studio-save-status.is-expanded {
+    align-items: flex-start;
+    padding-block: 3px;
+  }
+
+  .studio-save-status.is-expanded .studio-save-status-summary {
+    flex-wrap: wrap;
+  }
+
+  .studio-save-status.is-expanded .studio-save-status-message {
+    order: 3;
+    flex-basis: 100%;
+    display: block;
+    overflow: visible;
+    font-size: 10px;
+    line-height: 1.35;
+    text-overflow: clip;
+    white-space: normal;
+  }
+
+  .studio-save-status.is-expanded .studio-save-status-action {
+    align-self: center;
+  }
+
+  .studio-save-status-disclosure {
+    font-size: 10px;
+  }
+
+  .studio-save-status-action {
+    min-width: 64px;
+    min-height: 44px;
+    justify-content: center;
+    border-radius: 11px;
+    font-size: 11px;
+  }
+
+  .studio-bottom-status > span:nth-child(2),
+  .studio-bottom-status > span:nth-child(3) {
     display: none;
   }
 

@@ -29,3 +29,32 @@ test("mobile Studio exposes five touch-first journeys and safe-area sheets", asy
   assert.match(css, /height:\s*min\(70dvh, 640px\)/u);
   assert.match(layout, /viewportFit:\s*"cover"/u);
 });
+
+test("save feedback is embedded, collapsible, actionable and never a fixed editor toast", async () => {
+  const [app, editor, css] = await Promise.all([
+    readFile(new URL("../app/components/ChenguangApp.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/components/StudioEditor.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/globals.css", import.meta.url), "utf8"),
+  ]);
+
+  assert.match(app, /saveStatus=\{[\s\S]*?<SaveStatusView/u);
+  assert.doesNotMatch(
+    app.slice(app.indexOf("function SaveStatusView"), app.indexOf("function LeaveEditorDialog")),
+    /className=\{`toast/u,
+  );
+  assert.match(app, /className="studio-save-status-summary"[\s\S]*?aria-expanded=\{expanded\}/u);
+  assert.match(app, /className="studio-save-status-action"[\s\S]*?onClick=\{onSave\}/u);
+  assert.match(editor, /<div className="studio-bottom-status">[\s\S]*?\{saveStatus \?\?/u);
+
+  assert.match(css, /\.studio-center\s*\{[^}]*grid-template-rows:\s*34px minmax\(0, 1fr\) auto;/s);
+  assert.match(css, /\.studio-save-status\s*\{[^}]*display:\s*flex;/s);
+  assert.doesNotMatch(css, /\.studio-save-status\s*\{[^}]*position:\s*fixed;/s);
+
+  const mobileStart = css.indexOf("/* Mobile Studio v2");
+  const mobile = css.slice(mobileStart);
+  assert.match(mobile, /\.studio-bottom-status\s*\{[^}]*min-height:\s*48px;/s);
+  assert.match(mobile, /\.studio-save-status-summary\s*\{[^}]*min-height:\s*44px;/s);
+  assert.match(mobile, /\.studio-save-status-action\s*\{[^}]*min-height:\s*44px;/s);
+  assert.match(mobile, /\.studio-save-status\.is-expanded \.studio-save-status-message\s*\{[^}]*display:\s*block;/s);
+  assert.match(mobile, /\.studio-bottom-status\s*\{[^}]*safe-area-inset-right[^}]*safe-area-inset-left/s);
+});

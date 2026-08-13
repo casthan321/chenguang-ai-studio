@@ -197,10 +197,11 @@ test("studio route keeps provider calls hardened and responses wrapped", async (
   assert.match(route, /response\.status >= 300 && response\.status < 400/);
   assert.match(route, /assertSafeOutboundUrl/);
   assert.match(route, /allowLoopback:\s*input\.provider === "codex-bridge"/);
-  assert.match(route, /\{ proposal, provider, \.\.\.\(fallbackReason/);
-  assert.match(route, /if \(!apiKey\) return response\(createLocalStudioProposal/);
+  assert.match(route, /\{ proposal, provider \}/);
+  assert.match(route, /PROVIDER_API_KEY_MISSING/);
   assert.match(route, /thinking:\s*\{\s*type:\s*"disabled"/);
-  assert.match(route, /createLocalStudioProposal\(\{ \.\.\.input, provider: "local" \}\)/);
+  assert.match(route, /x-studio-provenance/);
+  assert.match(route, /maximumAttempts = provider === "deepseek" \? 2 : 1/);
   assert.match(route, /const reasoning = openAiReasoningForRequest\(settings\)/);
   assert.match(route, /\.\.\.\(reasoning \? \{ reasoning \} : \{\}\)/);
   assert.doesNotMatch(route, /console\.(?:log|error).*apiKey/);

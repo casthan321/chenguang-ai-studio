@@ -71,6 +71,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ReactNode,
 } from "react";
 
 import {
@@ -196,6 +197,7 @@ export interface StudioEditorProps {
   onExport: (qa: StudioQaReport) => void;
   onOpenTemplateDesigner: () => void;
   onNotify: (toast: StudioToast) => void;
+  saveStatus?: ReactNode;
 }
 
 type LeftTab = "slides" | "story" | "layers" | "insert";
@@ -4118,6 +4120,7 @@ export function StudioEditor({
   onExport,
   onOpenTemplateDesigner,
   onNotify,
+  saveStatus,
 }: StudioEditorProps) {
   const [activeSlideId, setActiveSlideId] = useState(
     document.slides[0]?.id || "",
@@ -5760,10 +5763,12 @@ export function StudioEditor({
           }
         />
         <div className="studio-bottom-status">
-          <span>
-            <Check size={13} />
-            {autoSaveEnabled ? "更改将自动保存" : "手动保存模式；离开前请保存"}
-          </span>
+          {saveStatus ?? (
+            <span className="studio-save-status-default">
+              <Check size={13} />
+              {autoSaveEnabled ? "更改将自动保存" : "手动保存模式；离开前请保存"}
+            </span>
+          )}
           <span>选中对象后可在右侧精调，也可按 Ctrl+D 复制</span>
           <span>QA {qa.score} / 100</span>
         </div>

@@ -20,6 +20,12 @@ import {
   OutboundUrlError,
   parseOutboundBaseUrl,
 } from "@/lib/provider-security";
+import {
+  DEEPSEEK_DEFAULT_MODEL,
+  providerDiagnosticFromText,
+  sanitizeProviderDiagnostic,
+  type ProviderDiagnostic,
+} from "@/lib/provider-diagnostics";
 
 const MAX_REQUEST_BYTES = 64 * 1024;
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
@@ -32,14 +38,35 @@ type ProviderSettings = {
   timeoutMs?: number;
 };
 
+type RouteErrorDetails = Record<string, string | number | boolean>;
+
+interface RouteErrorOptions {
+  code?: string;
+  details?: RouteErrorDetails;
+  retryable?: boolean;
+}
+
 class RouteError extends Error {
+  readonly code: string;
+  readonly details?: RouteErrorDetails;
+  readonly retryable: boolean;
+
   constructor(
     message: string,
     readonly status: number,
+    options: RouteErrorOptions = {},
   ) {
     super(message);
     this.name = "RouteError";
+    this.code = options.code ?? "GENERATION_FAILED";
+    this.details = options.details;
+    this.retryable = options.retryable ?? false;
   }
+}
+
+interface ProviderRequestContext {
+  provider: Exclude<ProviderType, "local">;
+  model: string;
 }
 
 function chineseZodError(error: ZodError): string {
@@ -161,6 +188,65 @@ function normalizeProviderBaseUrl(base: URL, provider: ProviderType): URL {
   return copy;
 }
 
+function providerErrorDetails(
+  context: ProviderRequestContext,
+  upstreamStatus: number,
+  diagnostic: ProviderDiagnostic,
+): RouteErrorDetails {
+  return {
+    provider: context.provider,
+    model: context.model,
+    upstreamStatus,
+    ...(diagnostic.providerCode
+      ? { providerCode: diagnostic.providerCode }
+      : {}),
+    ...(diagnostic.providerType
+      ? { providerType: diagnostic.providerType }
+      : {}),
+    ...(diagnostic.providerMessage
+      ? { providerMessage: diagnostic.providerMessage }
+      : {}),
+  };
+}
+
+function upstreamRouteError(
+  upstreamStatus: number,
+  context: ProviderRequestContext,
+  diagnostic: ProviderDiagnostic,
+): RouteError {
+  const providerName = context.provider === "deepseek" ? "DeepSeek" : "AI 服务";
+  const details = providerErrorDetails(context, upstreamStatus, diagnostic);
+  if (upstreamStatus === 401 || upstreamStatus === 403) {
+    return new RouteError(`${providerName} 拒绝了 API 密钥，请重新检查密钥。`, 502, {
+      code: "PROVIDER_AUTH_FAILED",
+      details,
+    });
+  }
+  if (upstreamStatus === 402) {
+    return new RouteError(`${providerName} 账户余额不足，请充值后重试。`, 502, {
+      code: "PROVIDER_BALANCE_INSUFFICIENT",
+      details,
+    });
+  }
+  if (upstreamStatus === 429) {
+    return new RouteError(`${providerName} 当前请求过多，请稍后重试。`, 503, {
+      code: "PROVIDER_RATE_LIMITED",
+      details,
+    });
+  }
+  if (upstreamStatus === 400 || upstreamStatus === 404 || upstreamStatus === 422) {
+    return new RouteError(
+      `${providerName} 拒绝了生成参数，请检查模型名称和服务地址。`,
+      502,
+      { code: "PROVIDER_REQUEST_REJECTED", details },
+    );
+  }
+  return new RouteError(`${providerName} 调用失败（HTTP ${upstreamStatus}）。`, 502, {
+    code: upstreamStatus >= 500 ? "PROVIDER_UNAVAILABLE" : "PROVIDER_HTTP_ERROR",
+    details,
+  });
+}
+
 function systemPrompt(pageCount: number, language: "zh" | "en"): string {
   const languageInstruction =
     language === "zh"
@@ -220,6 +306,7 @@ async function fetchWithTimeout(
   init: RequestInit,
   timeoutMs: number,
   incomingSignal: AbortSignal,
+  context: ProviderRequestContext,
 ): Promise<Response> {
   const controller = new AbortController();
   let timedOut = false;
@@ -240,23 +327,56 @@ async function fetchWithTimeout(
       signal: controller.signal,
     });
     if (response.status >= 300 && response.status < 400)
-      throw new RouteError("AI 服务不允许重定向，请使用最终 HTTPS API 地址。", 502);
+      throw new RouteError("AI 服务不允许重定向，请使用最终 HTTPS API 地址。", 502, {
+        code: "PROVIDER_REDIRECT_REJECTED",
+        details: {
+          provider: context.provider,
+          model: context.model,
+          upstreamStatus: response.status,
+        },
+      });
     return response;
   } catch (error) {
     if (timedOut)
       throw new RouteError(
         `AI 服务在 ${Math.ceil(timeoutMs / 1_000)} 秒内未响应。`,
         504,
+        {
+          code: "PROVIDER_TIMEOUT",
+          details: {
+            provider: context.provider,
+            model: context.model,
+            timeoutMs,
+          },
+        },
       );
-    if (incomingSignal.aborted) throw new RouteError("请求已取消。", 499);
-    throw error;
+    if (incomingSignal.aborted)
+      throw new RouteError("请求已取消。", 499, {
+        code: "REQUEST_CANCELLED",
+      });
+    if (error instanceof RouteError) throw error;
+    throw new RouteError("无法连接 AI 服务，请检查网络或服务地址。", 502, {
+      code: "PROVIDER_NETWORK_ERROR",
+      details: {
+        provider: context.provider,
+        model: context.model,
+        reason:
+          sanitizeProviderDiagnostic(
+            error instanceof Error ? `${error.name}: ${error.message}` : "network error",
+            180,
+          ) ?? "network error",
+      },
+    });
   } finally {
     clearTimeout(timeout);
     incomingSignal.removeEventListener("abort", cancelForIncomingRequest);
   }
 }
 
-async function readJsonResponse(response: Response): Promise<unknown> {
+async function readJsonResponse(
+  response: Response,
+  context: ProviderRequestContext,
+): Promise<unknown> {
   const declaredLength = Number(response.headers.get("content-length") ?? "0");
   if (declaredLength > MAX_RESPONSE_BYTES) {
     throw new RouteError("AI 返回内容过大，无法安全处理。", 502);
@@ -267,16 +387,21 @@ async function readJsonResponse(response: Response): Promise<unknown> {
     throw new RouteError("AI 返回内容过大，无法安全处理。", 502);
   }
   if (!response.ok) {
-    throw new RouteError(
-      `AI 服务调用失败（HTTP ${response.status}）。请检查密钥、模型和服务地址。`,
-      502,
+    throw upstreamRouteError(
+      response.status,
+      context,
+      providerDiagnosticFromText(text),
     );
   }
 
   try {
     return JSON.parse(text) as unknown;
   } catch {
-    throw new RouteError("AI 服务返回的响应不是有效 JSON。", 502);
+    throw new RouteError("AI 服务返回的响应不是有效 JSON。", 502, {
+      code: "PROVIDER_RESPONSE_NOT_JSON",
+      details: { provider: context.provider, model: context.model },
+      retryable: context.provider === "deepseek",
+    });
   }
 }
 
@@ -287,17 +412,43 @@ function stripJsonFence(text: string): string {
 }
 
 function parseGeneratedJson(text: string): unknown {
-  if (!text.trim()) throw new RouteError("AI 没有返回可用内容，请重试。", 502);
+  if (!text.trim())
+    throw new RouteError("AI 没有返回可用内容，请重试。", 502, {
+      code: "PROVIDER_EMPTY_CONTENT",
+      retryable: true,
+    });
+  const stripped = stripJsonFence(text);
   try {
-    return JSON.parse(stripJsonFence(text)) as unknown;
+    return JSON.parse(stripped) as unknown;
   } catch {
-    throw new RouteError("AI 返回的演示文稿不是有效 JSON，请重试。", 502);
+    // Some compatible models wrap an otherwise valid object in a short sentence.
+    // Recover that bounded case before spending a second provider call.
+    const start = stripped.indexOf("{");
+    const end = stripped.lastIndexOf("}");
+    if (start >= 0 && end > start) {
+      try {
+        return JSON.parse(stripped.slice(start, end + 1)) as unknown;
+      } catch {
+        // Fall through to the explicit, retryable output error below.
+      }
+    }
+    throw new RouteError("AI 返回的演示文稿不是有效 JSON，请重试。", 502, {
+      code: "PROVIDER_INVALID_JSON",
+      retryable: true,
+    });
   }
 }
 
-function chatCompletionContent(payload: unknown): unknown {
+function chatCompletionContent(
+  payload: unknown,
+  context: ProviderRequestContext,
+): unknown {
   if (!payload || typeof payload !== "object") {
-    throw new RouteError("AI 服务响应结构无效。", 502);
+    throw new RouteError("AI 服务响应结构无效。", 502, {
+      code: "PROVIDER_INVALID_RESPONSE",
+      details: { provider: context.provider, model: context.model },
+      retryable: context.provider === "deepseek",
+    });
   }
 
   // A bridge may return a DeckSpec directly.
@@ -309,7 +460,31 @@ function chatCompletionContent(payload: unknown): unknown {
     !choices[0] ||
     typeof choices[0] !== "object"
   ) {
-    throw new RouteError("AI 服务响应中缺少生成内容。", 502);
+    throw new RouteError("AI 服务响应中缺少生成内容。", 502, {
+      code: "PROVIDER_MISSING_CHOICE",
+      details: { provider: context.provider, model: context.model },
+      retryable: context.provider === "deepseek",
+    });
+  }
+  const finishReason = (choices[0] as { finish_reason?: unknown }).finish_reason;
+  if (finishReason === "length") {
+    throw new RouteError("AI 输出达到长度限制，演示文稿 JSON 未完整生成。", 502, {
+      code: "PROVIDER_OUTPUT_TRUNCATED",
+      details: { provider: context.provider, model: context.model },
+      retryable: context.provider === "deepseek",
+    });
+  }
+  if (finishReason === "content_filter") {
+    throw new RouteError("AI 服务因内容安全策略停止了本次生成。", 502, {
+      code: "PROVIDER_CONTENT_FILTERED",
+      details: { provider: context.provider, model: context.model },
+    });
+  }
+  if (finishReason === "insufficient_system_resource") {
+    throw new RouteError("AI 服务当前资源不足，请稍后重试。", 503, {
+      code: "PROVIDER_UNAVAILABLE",
+      details: { provider: context.provider, model: context.model },
+    });
   }
   const message = (choices[0] as { message?: unknown }).message;
   const content =
@@ -330,7 +505,11 @@ function chatCompletionContent(payload: unknown): unknown {
       .join("");
     return parseGeneratedJson(text);
   }
-  throw new RouteError("AI 服务响应中缺少文本内容。", 502);
+  throw new RouteError("AI 服务响应中缺少文本内容。", 502, {
+    code: "PROVIDER_EMPTY_CONTENT",
+    details: { provider: context.provider, model: context.model },
+    retryable: context.provider === "deepseek",
+  });
 }
 
 function responsesContent(payload: unknown): unknown {
@@ -363,30 +542,59 @@ function responsesContent(payload: unknown): unknown {
 }
 
 function validateDeck(value: unknown, pageCount: number): DeckSpec {
+  const candidate =
+    value &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    "deck" in value &&
+    (value as { deck?: unknown }).deck
+      ? (value as { deck: unknown }).deck
+      : value;
   const parsed = DeckSpecSchema.safeParse(
-    normalizeDeckSpecForValidation(value),
+    normalizeDeckSpecForValidation(candidate),
   );
   if (!parsed.success) {
+    const issue = parsed.error.issues[0];
     throw new RouteError(
       "AI 返回的演示文稿结构不完整或字段无效，请重试。",
       502,
+      {
+        code: "PROVIDER_SCHEMA_MISMATCH",
+        details: {
+          path: issue?.path.length ? issue.path.join(".") : "deck",
+          reason:
+            sanitizeProviderDiagnostic(issue?.message, 180) ?? "schema mismatch",
+        },
+        retryable: true,
+      },
     );
   }
   if (parsed.data.slides.length !== pageCount) {
     throw new RouteError(
       `AI 返回了 ${parsed.data.slides.length} 页，但请求需要 ${pageCount} 页，请重试。`,
       502,
+      {
+        code: "PROVIDER_SLIDE_COUNT_MISMATCH",
+        details: { expectedSlides: pageCount, actualSlides: parsed.data.slides.length },
+        retryable: true,
+      },
     );
   }
   const ids = new Set(parsed.data.slides.map((slide) => slide.id));
   if (ids.size !== parsed.data.slides.length) {
-    throw new RouteError("AI 返回了重复的页面 ID，请重试。", 502);
+    throw new RouteError("AI 返回了重复的页面 ID，请重试。", 502, {
+      code: "PROVIDER_DUPLICATE_SLIDE_IDS",
+      retryable: true,
+    });
   }
   if (
     parsed.data.slides[0]?.type !== "cover" ||
     parsed.data.slides.at(-1)?.type !== "closing"
   ) {
-    throw new RouteError("AI 返回的首页或结束页类型无效，请重试。", 502);
+    throw new RouteError("AI 返回的首页或结束页类型无效，请重试。", 502, {
+      code: "PROVIDER_SLIDE_BOUNDARY_INVALID",
+      retryable: true,
+    });
   }
   return parsed.data;
 }
@@ -399,6 +607,10 @@ async function generateWithOpenAI(
   baseUrl: URL,
   language: "zh" | "en",
 ): Promise<DeckSpec> {
+  const context: ProviderRequestContext = {
+    provider: "openai",
+    model: settings.model ?? "gpt-5.6-terra",
+  };
   const requestedReasoning =
     typeof input.reasoning === "string"
       ? { effort: input.reasoning }
@@ -420,7 +632,7 @@ async function generateWithOpenAI(
         "content-type": "application/json",
       },
       body: JSON.stringify({
-        model: settings.model ?? "gpt-5.6-terra",
+        model: context.model,
         store: false,
         input: [
           {
@@ -443,11 +655,18 @@ async function generateWithOpenAI(
     },
     settings.timeoutMs ?? DEFAULT_TIMEOUT_MS,
     request.signal,
+    context,
   );
   return validateDeck(
-    responsesContent(await readJsonResponse(response)),
+    responsesContent(await readJsonResponse(response, context)),
     input.pageCount,
   );
+}
+
+function deepSeekMaxTokens(pageCount: number): number {
+  // A 40-page deck needs materially more room than an 8-page deck. This is a
+  // ceiling, not a spending target; concise prompts normally finish far below it.
+  return Math.min(32_000, Math.max(6_000, 1_200 + pageCount * 650));
 }
 
 async function generateWithChatCompletions(
@@ -458,45 +677,88 @@ async function generateWithChatCompletions(
   baseUrl: URL,
   provider: Exclude<ProviderType, "local" | "openai">,
   language: "zh" | "en",
+  onAttempt?: (attempt: number) => void,
 ): Promise<DeckSpec> {
   const defaultModel =
     provider === "deepseek"
-      ? "deepseek-v4-flash"
+      ? DEEPSEEK_DEFAULT_MODEL
       : provider === "codex-bridge"
         ? "codex-bridge"
         : "gpt-5.6-terra";
-  const response = await fetchWithTimeout(
-    endpointUrl(baseUrl, "chat/completions"),
-    {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${apiKey}`,
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({
-        model: settings.model ?? defaultModel,
-        ...(provider === "deepseek"
-          ? { thinking: { type: "disabled" as const } }
-          : {}),
-        messages: [
-          {
-            role: "system",
-            content: `${systemPrompt(input.pageCount, language)}\n\nGeneration pipeline policy:\n${generationPipelineInstructions(input)}`,
+  const context: ProviderRequestContext = {
+    provider,
+    model: settings.model ?? defaultModel,
+  };
+  const maximumAttempts = provider === "deepseek" ? 2 : 1;
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= maximumAttempts; attempt += 1) {
+    onAttempt?.(attempt);
+    try {
+      const repairInstruction =
+        attempt === 1
+          ? ""
+          : "\n\nRETRY CORRECTION: The previous response was empty, truncated, invalid JSON, or did not satisfy the required deck schema. Return one complete JSON object only, with the exact requested slide count and no extra keys or prose.";
+      const response = await fetchWithTimeout(
+        endpointUrl(baseUrl, "chat/completions"),
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${apiKey}`,
+            "content-type": "application/json",
           },
-          { role: "user", content: createGenerationUserPrompt(input, language) },
-        ],
-        response_format: { type: "json_object" },
-        max_tokens: 8_000,
-        stream: false,
-      }),
-    },
-    settings.timeoutMs ?? DEFAULT_TIMEOUT_MS,
-    request.signal,
-  );
-  return validateDeck(
-    chatCompletionContent(await readJsonResponse(response)),
-    input.pageCount,
-  );
+          body: JSON.stringify({
+            model: context.model,
+            ...(provider === "deepseek"
+              ? { thinking: { type: "disabled" as const } }
+              : {}),
+            messages: [
+              {
+                role: "system",
+                content: `${systemPrompt(input.pageCount, language)}\n\nGeneration pipeline policy:\n${generationPipelineInstructions(input)}${repairInstruction}`,
+              },
+              { role: "user", content: createGenerationUserPrompt(input, language) },
+            ],
+            response_format: { type: "json_object" },
+            max_tokens:
+              provider === "deepseek"
+                ? deepSeekMaxTokens(input.pageCount)
+                : 8_000,
+            stream: false,
+          }),
+        },
+        settings.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+        request.signal,
+        context,
+      );
+      return validateDeck(
+        chatCompletionContent(await readJsonResponse(response, context), context),
+        input.pageCount,
+      );
+    } catch (error) {
+      lastError = error;
+      const shouldStop =
+        provider !== "deepseek" ||
+        attempt >= maximumAttempts ||
+        !(error instanceof RouteError) ||
+        !error.retryable;
+      if (shouldStop) {
+        if (error instanceof RouteError) {
+          throw new RouteError(error.message, error.status, {
+            code: error.code,
+            retryable: error.retryable,
+            details: {
+              provider: context.provider,
+              model: context.model,
+              attempts: attempt,
+              ...(error.details ?? {}),
+            },
+          });
+        }
+        throw error;
+      }
+    }
+  }
+  throw lastError;
 }
 
 function localResponse(
@@ -513,7 +775,11 @@ function localResponse(
     options,
   );
   return Response.json(attachPipelineReport(result), {
-    headers: { "x-deck-provider": "local" },
+    headers: {
+      "x-deck-provider": "local",
+      "x-deck-model": "local-deterministic",
+      "x-deck-provenance": "deterministic-local",
+    },
   });
 }
 
@@ -549,10 +815,20 @@ export async function POST(request: Request) {
     };
     const apiKey = readApiKey(request, settings.apiKey);
     if (!apiKey) {
-      return localResponse(input, {
-        requestedProvider: provider,
-        fallbackReason:
-          "Remote provider credentials were unavailable, so the request used the deterministic local pipeline.",
+      throw new RouteError("所选 AI 提供商缺少 API Key，请在设置中填写后重试。", 400, {
+        code: "PROVIDER_API_KEY_MISSING",
+        details: {
+          provider,
+          model:
+            settings.model ??
+            (provider === "deepseek"
+              ? DEEPSEEK_DEFAULT_MODEL
+              : provider === "openai"
+                ? "gpt-5.6-terra"
+                : provider === "codex-bridge"
+                  ? "codex-bridge"
+                  : "unspecified"),
+        },
       });
     }
 
@@ -583,43 +859,61 @@ export async function POST(request: Request) {
       throw error;
     }
     const language = normalizeLanguage(input.language);
-    let result;
-    try {
-      result = await runRemoteGenerationPipeline(input, provider, () =>
-        provider === "openai"
-          ? generateWithOpenAI(
+    const resolvedModel =
+      settings.model ??
+      (provider === "deepseek"
+        ? DEEPSEEK_DEFAULT_MODEL
+        : provider === "openai"
+          ? "gpt-5.6-terra"
+          : provider === "codex-bridge"
+            ? "codex-bridge"
+            : "gpt-5.6-terra");
+    let remoteAttempts = 0;
+    const result = await runRemoteGenerationPipeline(input, provider, () => {
+      if (provider === "openai") {
+        remoteAttempts = 1;
+        return generateWithOpenAI(
               request,
               input,
               apiKey,
               settings,
               baseUrl,
               language,
-            )
-          : generateWithChatCompletions(
-              request,
-              input,
-              apiKey,
-              settings,
-              baseUrl,
-              provider,
-              language,
-            ),
+            );
+      }
+      return generateWithChatCompletions(
+        request,
+        input,
+        apiKey,
+        settings,
+        baseUrl,
+        provider,
+        language,
+        (attempt) => {
+          remoteAttempts = attempt;
+        },
       );
-    } catch (error) {
-      if (request.signal.aborted) throw error;
-      return localResponse(input, {
-        requestedProvider: provider,
-        fallbackReason:
-          "Remote AI did not return a valid deck, so generation completed with the deterministic local pipeline. Check the API key, model, quota, or network before retrying remote generation.",
-      });
-    }
+    });
 
     return Response.json(attachPipelineReport(result), {
-      headers: { "x-deck-provider": provider },
+      headers: {
+        "x-deck-provider": provider,
+        "x-deck-model": resolvedModel,
+        "x-deck-provenance": "remote-ai",
+        "x-deck-provider-attempts": String(remoteAttempts || 1),
+      },
     });
   } catch (error) {
     if (error instanceof RouteError) {
-      return Response.json({ error: error.message }, { status: error.status });
+      return Response.json(
+        {
+          error: error.message,
+          code: error.code,
+          retryable: error.retryable,
+          ...(error.details ? { details: error.details } : {}),
+        },
+        { status: error.status },
+      );
     }
     return Response.json(
       { error: "生成演示文稿时发生错误，请稍后重试。" },
