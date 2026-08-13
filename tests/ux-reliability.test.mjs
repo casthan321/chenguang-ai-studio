@@ -2,6 +2,13 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  advanceGenerationProgress,
+  displayedGenerationPercent,
+  failGenerationProgress,
+  formatGenerationElapsed,
+  startGenerationProgress,
+} from "../lib/generation-progress.ts";
+import {
   CLEAN_SAVE_STATE,
   commitHexDraft,
   createRestoredWorkingCopy,
@@ -13,6 +20,47 @@ import {
   savedSaveState,
   savingSaveState,
 } from "../lib/ux-reliability";
+
+test("generation progress is monotonic and never implies an unreceived AI response", () => {
+  const started = startGenerationProgress(1_000);
+  const requesting = advanceGenerationProgress(started, "requesting", 2_000);
+
+  assert.equal(requesting.percent, 10);
+  assert.equal(requesting.responseReceived, false);
+  assert.equal(displayedGenerationPercent(requesting, 3_000), 14);
+  assert.equal(displayedGenerationPercent(requesting, 122_000), 58);
+
+  const parsed = advanceGenerationProgress(requesting, "parsing", 123_000);
+  assert.equal(parsed.percent, 64);
+  assert.equal(parsed.responseReceived, true);
+  assert.deepEqual(
+    advanceGenerationProgress(parsed, "requesting", 124_000),
+    parsed,
+    "a late callback must not move progress backwards",
+  );
+
+  const completed = ["layout", "assets", "qa", "complete"].reduce(
+    (current, stage, index) =>
+      advanceGenerationProgress(current, stage, 125_000 + index),
+    parsed,
+  );
+  assert.equal(completed.status, "succeeded");
+  assert.equal(completed.percent, 100);
+});
+
+test("generation failure freezes the visible percentage and elapsed time stays readable", () => {
+  const requesting = advanceGenerationProgress(
+    startGenerationProgress(0),
+    "requesting",
+    1_000,
+  );
+  const failed = failGenerationProgress(requesting, "upstream unavailable", 21_000);
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.percent, 42);
+  assert.equal(failed.error, "upstream unavailable");
+  assert.equal(formatGenerationElapsed(0, 21_000), "21 秒");
+  assert.equal(formatGenerationElapsed(0, 125_000), "2 分 05 秒");
+});
 
 test("restoring a checkpoint creates an autosave-safe project fork", () => {
   const source = {

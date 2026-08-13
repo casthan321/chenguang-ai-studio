@@ -5,6 +5,7 @@ import test from "node:test";
 import {
   compileDirectorPrompt,
   createLocalStudioProposal,
+  normalizeStudioProposal,
   openAiReasoningForRequest,
   studioAiIntentSchema,
   studioAiRequestSchema,
@@ -76,6 +77,39 @@ function request(overrides = {}) {
     providerConfig: {},
     ...overrides,
   });
+}
+
+function deepSeekRouteRequest() {
+  return new Request("http://localhost/api/studio/ai", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-ai-api-key": "test-only-not-a-real-key",
+    },
+    body: JSON.stringify(
+      request({
+        provider: "deepseek",
+        providerConfig: {
+          baseUrl: "https://api.deepseek.com/v1",
+          model: "deepseek-v4-flash",
+        },
+      }),
+    ),
+  });
+}
+
+function deepSeekProposalCompletion(proposal, finishReason = "stop") {
+  return new Response(
+    JSON.stringify({
+      choices: [
+        {
+          finish_reason: finishReason,
+          message: { role: "assistant", content: JSON.stringify({ proposal }) },
+        },
+      ],
+    }),
+    { status: 200, headers: { "content-type": "application/json" } },
+  );
 }
 
 test("local director returns a valid preview proposal for every scope and intent", () => {
@@ -151,6 +185,18 @@ test("prompt compiler isolates user data and never includes provider credentials
   assert.doesNotMatch(JSON.stringify(prompt), /plain-text-test-secret/);
   assert.match(prompt.system, /Never invent metrics/i);
   assert.match(prompt.system, /overflow/i);
+  assert.match(prompt.system, /Never broaden the scope/i);
+  const task = JSON.parse(prompt.task);
+  assert.deepEqual(task.outputContract.allowedTargetIds, ["element-3"]);
+  assert.equal(task.outputContract.canonicalExample.scope, "element");
+  assert.equal(task.outputContract.canonicalExample.intent, "rewrite");
+  assert.equal(task.outputContract.canonicalExample.status, "proposal");
+  assert.equal(task.outputContract.canonicalExample.requiresConfirmation, true);
+  assert.ok(task.outputContract.canonicalExample.operations[0].changes.length > 0);
+  assert.equal(
+    task.outputContract.canonicalExample.diffs[0].operationId,
+    task.outputContract.canonicalExample.operations[0].id,
+  );
 });
 
 test("request and proposal schemas are strict and bounded", () => {
@@ -171,6 +217,191 @@ test("request and proposal schemas are strict and bounded", () => {
     studioProposalSchema.safeParse({ ...proposal, operations: [] }).success,
     false,
   );
+});
+
+test("proposal normalization repairs safe DeepSeek aliases and rebuilds preview diffs", () => {
+  const proposal = normalizeStudioProposal(
+    {
+      proposal_id: "proposal-remote-1",
+      scope: "element",
+      intent: "rewrite",
+      name: "改写当前结论",
+      description: "使结论更适合管理层决策。",
+      reasoning: "保留原意并强化行动导向。",
+      confidence: "86%",
+      edits: [
+        {
+          operation_id: "operation-remote-1",
+          action: "update",
+          target_id: "element-3",
+          summary: "改写当前文本",
+          change: {
+            property: "text",
+            oldValue: "旧文案需要更清晰。",
+            newValue: "请管理层确认试点范围与下一步行动。",
+          },
+        },
+      ],
+      ignored_provider_commentary: "this field must never reach the editor",
+    },
+    {
+      expectedScope: "element",
+      expectedIntent: "rewrite",
+      allowedTargetIds: ["element-3"],
+    },
+  );
+
+  assert.equal(studioProposalSchema.safeParse(proposal).success, true);
+  assert.equal(proposal.id, "proposal-remote-1");
+  assert.equal(proposal.proposalId, "proposal-remote-1");
+  assert.equal(proposal.status, "proposal");
+  assert.equal(proposal.requiresConfirmation, true);
+  assert.equal(proposal.operations[0].scope, "element");
+  assert.equal(proposal.operations[0].targetId, "element-3");
+  assert.equal(proposal.operations[0].changes[0].field, "text");
+  assert.equal(proposal.confidence, 0.86);
+  assert.deepEqual(proposal.affectedIds, ["element-3"]);
+  assert.deepEqual(proposal.diffs, [
+    {
+      operationId: "operation-remote-1",
+      targetId: "element-3",
+      field: "text",
+      before: "旧文案需要更清晰。",
+      after: "请管理层确认试点范围与下一步行动。",
+    },
+  ]);
+  assert.equal("ignored_provider_commentary" in proposal, false);
+});
+
+test("proposal normalization never repairs an explicit scope or target boundary violation", () => {
+  const base = {
+    scope: "element",
+    intent: "rewrite",
+    operations: [
+      {
+        type: "update",
+        scope: "slide",
+        targetId: "element-outside-selection",
+        changes: [{ field: "text", after: "越界修改" }],
+      },
+    ],
+  };
+
+  assert.throws(
+    () =>
+      normalizeStudioProposal(base, {
+        expectedScope: "element",
+        expectedIntent: "rewrite",
+        allowedTargetIds: ["element-3"],
+      }),
+    /scope|范围|target|选择/iu,
+  );
+});
+
+test("DeepSeek alias-only proposal succeeds in one paid call and stays inside selection", async () => {
+  const { POST } = await import("../app/api/studio/ai/route.ts");
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  let outboundBody;
+  globalThis.fetch = async (_url, init) => {
+    calls += 1;
+    outboundBody = JSON.parse(String(init?.body || "{}"));
+    return deepSeekProposalCompletion({
+      proposal_id: "proposal-deepseek-alias",
+      scope: "element",
+      intent: "rewrite",
+      name: "改写管理层结论",
+      description: "聚焦明确决策。",
+      edits: [
+        {
+          operation_id: "operation-deepseek-alias",
+          action: "update",
+          target_id: "element-3",
+          summary: "改写文本",
+          change: {
+            property: "text",
+            oldValue: "旧文案需要更清晰。",
+            newValue: "请管理层批准三团队试点。",
+          },
+        },
+      ],
+    });
+  };
+  try {
+    const response = await POST(deepSeekRouteRequest());
+    const payload = await response.json();
+
+    assert.equal(response.status, 200, JSON.stringify(payload));
+    assert.equal(calls, 1, "one user action must consume exactly one paid provider request");
+    assert.equal(response.headers.get("x-studio-provider-attempts"), "1");
+    assert.deepEqual(outboundBody.thinking, { type: "disabled" });
+    assert.deepEqual(outboundBody.response_format, { type: "json_object" });
+    assert.equal(payload.proposal.operations.length, 1);
+    assert.equal(payload.proposal.operations[0].scope, "element");
+    assert.equal(payload.proposal.operations[0].targetId, "element-3");
+    assert.equal(payload.proposal.diffs.length, 1);
+    assert.equal(studioProposalSchema.safeParse(payload.proposal).success, true);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("DeepSeek cross-selection proposal is blocked with an actionable error and no retry", async () => {
+  const { POST } = await import("../app/api/studio/ai/route.ts");
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls += 1;
+    return deepSeekProposalCompletion({
+      scope: "element",
+      intent: "rewrite",
+      operations: [
+        {
+          type: "update",
+          targetId: "element-outside-selection",
+          changes: [{ field: "text", after: "越界修改" }],
+        },
+      ],
+    });
+  };
+  try {
+    const response = await POST(deepSeekRouteRequest());
+    const payload = await response.json();
+
+    assert.equal(response.status, 502);
+    assert.equal(payload.code, "PROVIDER_TARGET_MISMATCH");
+    assert.match(payload.error, /当前选择之外|重新选中/u);
+    assert.equal(calls, 1);
+    assert.equal("proposal" in payload, false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("DeepSeek proposal without operations explains how to recover and does not retry", async () => {
+  const { POST } = await import("../app/api/studio/ai/route.ts");
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls += 1;
+    return deepSeekProposalCompletion({
+      scope: "element",
+      intent: "rewrite",
+      title: "只有说明，没有修改",
+      summary: "无法执行",
+    });
+  };
+  try {
+    const response = await POST(deepSeekRouteRequest());
+    const payload = await response.json();
+
+    assert.equal(response.status, 502);
+    assert.equal(payload.code, "PROVIDER_PROPOSAL_EMPTY");
+    assert.match(payload.error, /没有返回任何可执行修改|单页|单个元素/u);
+    assert.equal(calls, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 test("OpenAI reasoning settings are strict and map to stable Responses API fields", () => {

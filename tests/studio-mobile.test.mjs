@@ -58,3 +58,25 @@ test("save feedback is embedded, collapsible, actionable and never a fixed edito
   assert.match(mobile, /\.studio-save-status\.is-expanded \.studio-save-status-message\s*\{[^}]*display:\s*block;/s);
   assert.match(mobile, /\.studio-bottom-status\s*\{[^}]*safe-area-inset-right[^}]*safe-area-inset-left/s);
 });
+
+test("PPT generation exposes responsive, cancellable and honest stage progress", async () => {
+  const [app, wizard, css] = await Promise.all([
+    readFile(new URL("../app/components/ChenguangApp.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/components/CreationWizard.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/globals.css", import.meta.url), "utf8"),
+  ]);
+
+  for (const stage of ["requesting", "parsing", "layout", "assets", "qa", "complete"])
+    assert.match(app, new RegExp(`advanceGenerationProgress\\([\\s\\S]*?current,[\\s\\S]*?"${stage}"`, "u"));
+  assert.match(app, /failGenerationProgress\(current, message\)/u);
+  assert.match(app, /generationAbortRef\.current\?\.abort\(\)/u);
+  assert.match(wizard, /role="progressbar"/u);
+  assert.match(wizard, /aria-valuenow=\{percent\}/u);
+  assert.match(wizard, /使用当前简报重试/u);
+  assert.match(wizard, /返回 AI 设置/u);
+  assert.match(wizard, /只有真正收到 AI\s*响应后才会进入解析与排版/u);
+
+  assert.doesNotMatch(css, /\.generation-run\s*\{[^}]*position:\s*fixed/s);
+  assert.match(css, /@media \(max-width: 720px\)[\s\S]*\.generation-stage-list\s*\{[^}]*grid-template-columns:\s*1fr 1fr;/u);
+  assert.match(css, /@media \(prefers-reduced-motion: reduce\)[\s\S]*\.generation-run-orbit::before/u);
+});

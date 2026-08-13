@@ -35,6 +35,13 @@ import {
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import type { GenerationPipelineReport } from "@/lib/generation-pipeline";
+import {
+  advanceGenerationProgress,
+  failGenerationProgress,
+  IDLE_GENERATION_PROGRESS,
+  startGenerationProgress,
+  type GenerationProgressState,
+} from "@/lib/generation-progress";
 import { buildGenerationSourcePayload } from "@/lib/generation-source-context";
 import { officialProviderHostname } from "@/lib/provider-diagnostics";
 import type { PptxDocumentFidelityReport } from "@/lib/pptx-document-import";
@@ -128,6 +135,20 @@ type PreparedPptxImport = {
   fidelity?: PptxDocumentFidelityReport;
   templateResult?: ImportedTemplateResult;
 };
+
+const waitForGenerationPaint = () =>
+  new Promise<void>((resolve) => {
+    if (typeof window === "undefined" || !window.requestAnimationFrame) {
+      resolve();
+      return;
+    }
+    window.requestAnimationFrame(() => resolve());
+  });
+
+const waitForGenerationCompletion = (reducedMotion: boolean) =>
+  new Promise<void>((resolve) => {
+    window.setTimeout(resolve, reducedMotion ? 120 : 420);
+  });
 
 type ProviderSettings = StudioProviderSettings & {
   timeoutMs: number;
@@ -2267,6 +2288,8 @@ export function ChenguangApp() {
     ...initialProvider,
   });
   const [generating, setGenerating] = useState(false);
+  const [generationProgress, setGenerationProgress] =
+    useState<GenerationProgressState>(IDLE_GENERATION_PROGRESS);
   const [exporting, setExporting] = useState(false);
   const [wizardOpen, setWizardOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
@@ -2536,30 +2559,28 @@ export function ChenguangApp() {
 
   const generate = async (brief: CreationBrief) => {
     if (!selectedTemplate) return;
+    const startedProgress = startGenerationProgress();
+    setGenerationProgress(startedProgress);
+    setGenerating(true);
     const requestedProvider = provider.provider;
     if (requestedProvider !== "local" && provider.privacyMode === "strict") {
-      setToast({
-        title: "AI 生成尚未启动",
-        message:
-          "当前已选择远程模型，但严格隐私模式只允许本地生成。请在设置中关闭严格隐私模式，或明确切换为本地智能模式。",
-        tone: "warning",
-      });
+      const message =
+        "当前已选择远程模型，但严格隐私模式只允许本地生成。请在设置中关闭严格隐私模式，或明确切换为本地智能模式。";
+      setGenerationProgress(failGenerationProgress(startedProgress, message));
+      setGenerating(false);
       return;
     }
     if (requestedProvider !== "local" && !provider.apiKey.trim()) {
-      setToast({
-        title: "AI 生成尚未启动",
-        message:
-          "当前远程模型缺少 API Key。请先在“设置 → AI 与模型”中填写密钥并测试连接；系统不会用本地内容冒充远程 AI 结果。",
-        tone: "error",
-      });
+      const message =
+        "当前远程模型缺少 API Key。请先在“设置 → AI 与模型”中填写密钥并测试连接；系统不会用本地内容冒充远程 AI 结果。";
+      setGenerationProgress(failGenerationProgress(startedProgress, message));
+      setGenerating(false);
       return;
     }
     generationAbortRef.current?.abort();
     const controller = new AbortController();
     generationAbortRef.current = controller;
     const requestEpoch = generationGateRef.current.begin();
-    setGenerating(true);
     try {
       const selectedScenarioCategory = SCENE_CATEGORIES.find(
         (item) => item.id === brief.scenarioId,
@@ -2568,6 +2589,9 @@ export function ChenguangApp() {
       const generationSources = buildGenerationSourcePayload(
         brief.sourceAttachments,
         brief.visualAssets,
+      );
+      setGenerationProgress((current) =>
+        advanceGenerationProgress(current, "requesting"),
       );
       const response = await fetch("/api/generate", {
         method: "POST",
@@ -2618,6 +2642,9 @@ export function ChenguangApp() {
             : {}),
         }),
       });
+      setGenerationProgress((current) =>
+        advanceGenerationProgress(current, "parsing"),
+      );
       const payload = (await response.json()) as
         | (DeckSpec & { pipeline?: GenerationPipelineReport })
         | { deck?: DeckSpec; error?: string };
@@ -2680,6 +2707,15 @@ export function ChenguangApp() {
             (generatedProvider === effectiveProvider
               ? provider.model || undefined
               : undefined);
+      setGenerationProgress((current) =>
+        advanceGenerationProgress(current, "layout"),
+      );
+      await waitForGenerationPaint();
+      if (
+        controller.signal.aborted ||
+        !generationGateRef.current.isCurrent(requestEpoch)
+      )
+        return;
       const styledTemplate = applyStyleFacetToTemplate(
         selectedTemplate,
         brief.styleId,
@@ -2763,6 +2799,15 @@ export function ChenguangApp() {
               : "指定版式未能应用，已保留自动版式。";
         }
       }
+      setGenerationProgress((current) =>
+        advanceGenerationProgress(current, "assets"),
+      );
+      await waitForGenerationPaint();
+      if (
+        controller.signal.aborted ||
+        !generationGateRef.current.isCurrent(requestEpoch)
+      )
+        return;
       if (brief.visualAssets.length) {
         const visualProposal = planVisualAssetPlacements(
           normalized,
@@ -2810,11 +2855,38 @@ export function ChenguangApp() {
         !generationGateRef.current.isCurrent(requestEpoch)
       )
         return;
+      setGenerationProgress((current) =>
+        advanceGenerationProgress(current, "qa"),
+      );
+      await waitForGenerationPaint();
+      const clientQa = runStudioQa(normalized);
+      const clientQaWarning = clientQa.issues.find(
+        (issue) => issue.severity === "error" || issue.severity === "warning",
+      )?.message;
+      setGenerationProgress((current) =>
+        advanceGenerationProgress(
+          current,
+          "complete",
+          Date.now(),
+          `${normalized.slides.length} 页已生成；质量检查 ${clientQa.score} 分。`,
+        ),
+      );
+      await waitForGenerationCompletion(provider.reducedMotion);
+      if (
+        controller.signal.aborted ||
+        !generationGateRef.current.isCurrent(requestEpoch)
+      )
+        return;
       markDocumentChanged(normalized);
       setWizardOpen(false);
+      setGenerationProgress(IDLE_GENERATION_PROGRESS);
       setView("editor");
       const generationWarning =
-        recipeWarning || visualAssetWarning || pipeline?.warnings[0] || "";
+        recipeWarning ||
+        visualAssetWarning ||
+        pipeline?.warnings[0] ||
+        clientQaWarning ||
+        "";
       const generationNotice = visualAssetNotice
         ? `；${visualAssetNotice}`
         : "";
@@ -2838,14 +2910,13 @@ export function ChenguangApp() {
         (error instanceof DOMException && error.name === "AbortError")
       )
         return;
-      setToast({
-        title: "这次生成没有完成",
-        message:
-          error instanceof Error
-            ? error.message
-            : "你的创作简报已保留，请稍后重试。",
-        tone: "error",
-      });
+      const message =
+        error instanceof Error
+          ? error.message
+          : "你的创作简报已保留，请稍后重试。";
+      setGenerationProgress((current) =>
+        failGenerationProgress(current, message),
+      );
     } finally {
       if (generationGateRef.current.isCurrent(requestEpoch)) {
         generationAbortRef.current = null;
@@ -2859,7 +2930,18 @@ export function ChenguangApp() {
     generationAbortRef.current = null;
     generationGateRef.current.cancel();
     setGenerating(false);
+    setGenerationProgress(IDLE_GENERATION_PROGRESS);
     setWizardOpen(false);
+  };
+
+  const openGenerationSettings = () => {
+    generationAbortRef.current?.abort();
+    generationAbortRef.current = null;
+    generationGateRef.current.cancel();
+    setGenerating(false);
+    setGenerationProgress(IDLE_GENERATION_PROGRESS);
+    setWizardOpen(false);
+    setView("settings");
   };
 
   const exportDeck = async () => {
@@ -3444,7 +3526,9 @@ export function ChenguangApp() {
           templateName={selectedTemplate.name}
           onClose={cancelGeneration}
           onCreate={generate}
+          onOpenSettings={openGenerationSettings}
           generating={generating}
+          generationProgress={generationProgress}
         />
       ) : null}
       {importOpen ? (

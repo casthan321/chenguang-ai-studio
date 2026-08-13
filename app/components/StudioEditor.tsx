@@ -592,6 +592,42 @@ function selectionTarget(selection: LocatedSelection): StudioTarget {
   return { kind: selection.kind, id: selection.id };
 }
 
+class StudioAiResponseError extends Error {
+  readonly code?: string;
+  readonly retryable: boolean;
+
+  constructor(message: string, code?: string, retryable = false) {
+    super(message);
+    this.name = "StudioAiResponseError";
+    this.code = code;
+    this.retryable = retryable;
+  }
+}
+
+function studioAiRecoveryMessage(error: unknown): string {
+  if (!(error instanceof StudioAiResponseError)) {
+    return error instanceof Error ? error.message : "请稍后重试。";
+  }
+  const advice: Record<string, string> = {
+    PROVIDER_API_KEY_MISSING: "请到“设置 → AI 与模型”填写密钥并测试连接。",
+    PROVIDER_AUTH_FAILED: "请检查 API Key 是否正确、有效且属于当前服务商。",
+    PROVIDER_BALANCE_INSUFFICIENT: "请先补充账户余额，或切换到仍有额度的模型。",
+    PROVIDER_RATE_LIMITED: "服务正在限流，请稍后手动重试；本次不会自动再次扣费。",
+    PROVIDER_TIMEOUT: "服务响应超时，请缩小到单页或单个元素后手动重试。",
+    PROVIDER_UNAVAILABLE: "模型服务暂时不可用，请稍后手动重试。",
+    PROVIDER_NETWORK_ERROR: "无法连接模型服务，请检查网络和服务地址。",
+    PROVIDER_OUTPUT_TRUNCATED: "请缩小作用范围或缩短指令后手动重试。",
+    PROVIDER_PROPOSAL_EMPTY: "请明确要修改的页面或元素，并说明期望结果。",
+    PROVIDER_TARGET_MISMATCH: "AI 试图修改当前选择之外的对象；请重新选择目标后再试。",
+    PROVIDER_SCOPE_MISMATCH: "AI 试图超出当前作用范围；请缩小范围后再试。",
+    PROVIDER_SCHEMA_MISMATCH: "模型结果未能安全转换为修改提案；请手动重试当前请求。",
+  };
+  const recovery = error.code ? advice[error.code] : undefined;
+  return recovery && !error.message.includes(recovery)
+    ? `${error.message} ${recovery}`
+    : error.message;
+}
+
 async function requestStudioAiProposal({
   document,
   target,
@@ -684,9 +720,15 @@ async function requestStudioAiProposal({
     proposal?: StudioProposal;
     provider?: string;
     error?: string;
+    code?: string;
+    retryable?: boolean;
   };
   if (!response.ok || !payload.proposal)
-    throw new Error(payload.error || "AI 没有返回有效提案");
+    throw new StudioAiResponseError(
+      payload.error || "AI 没有返回有效提案",
+      payload.code,
+      Boolean(payload.retryable),
+    );
   const boundary = { scope, selection: context.selection };
   const reconciled = adaptStudioProposal(
     document,
@@ -3278,16 +3320,22 @@ function AiPanel({
         setInstruction("");
       } catch (error) {
         if (controller.signal.aborted) return;
-        const message = error instanceof Error ? error.message : "请稍后重试。";
+        const message = studioAiRecoveryMessage(error);
         updateMessage(pendingMessage.id, {
           content: `没有生成提案：${message}`,
           status: "failed",
         });
-        onNotify({
-          title: "AI 提案没有完成",
-          message,
-          tone: "error",
-        });
+        // Provider failures already have a durable inline error and a retry
+        // action in the chat thread. Avoid showing the same failure again as
+        // a transient global toast; reserve that surface for unexpected UI
+        // faults that do not carry a structured route error.
+        if (!(error instanceof StudioAiResponseError)) {
+          onNotify({
+            title: "AI 对话遇到意外错误",
+            message,
+            tone: "error",
+          });
+        }
       } finally {
         if (requestRef.current.id === requestId) {
           requestRef.current = { id: requestId };

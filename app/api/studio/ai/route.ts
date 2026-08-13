@@ -4,6 +4,8 @@ import {
   createLocalStudioProposal,
   normalizeStudioProposal,
   openAiReasoningForRequest,
+  StudioProposalNormalizationError,
+  studioProposalTargetIds,
   studioAiRequestSchema,
   studioProposalJsonSchema,
   type StudioAiRequest,
@@ -306,6 +308,19 @@ function parseJsonText(text: string): unknown {
 function proposalCandidate(value: unknown): unknown {
   if (!value || typeof value !== "object") return value;
   if ("proposal" in value) return (value as { proposal: unknown }).proposal;
+  for (const alias of ["studioProposal", "studio_proposal", "result", "data"] as const) {
+    if (alias in value) {
+      const candidate = (value as Record<string, unknown>)[alias];
+      if (
+        candidate &&
+        typeof candidate === "object" &&
+        ["operations", "edits", "actions", "changes", "proposal"].some(
+          (key) => key in candidate,
+        )
+      )
+        return proposalCandidate(candidate);
+    }
+  }
   return value;
 }
 
@@ -393,25 +408,61 @@ function chatProposal(payload: unknown, context: StudioProviderContext): unknown
 function validateProposal(value: unknown, input: StudioAiRequest): StudioProposal {
   let proposal: StudioProposal;
   try {
-    proposal = normalizeStudioProposal(value);
+    proposal = normalizeStudioProposal(value, {
+      expectedScope: input.scope,
+      expectedIntent: input.intent,
+      allowedTargetIds: studioProposalTargetIds(input),
+    });
   } catch (error) {
-    throw new StudioRouteError("AI 返回的提案结构不完整或字段无效，请重试。", 502, {
-      code: "PROVIDER_SCHEMA_MISMATCH",
-      details: {
-        reason:
-          sanitizeProviderDiagnostic(
-            error instanceof Error ? error.message : "schema mismatch",
-            180,
-          ) ?? "schema mismatch",
+    const reason =
+      sanitizeProviderDiagnostic(
+        error instanceof Error ? error.message : "schema mismatch",
+        180,
+      ) ?? "schema mismatch";
+    if (error instanceof StudioProposalNormalizationError) {
+      if (error.code === "EMPTY") {
+        throw new StudioRouteError(
+          "AI 没有返回任何可执行修改。请缩小到单页或单个元素，并明确说明要改成什么后重新发送。",
+          502,
+          {
+            code: "PROVIDER_PROPOSAL_EMPTY",
+            details: { reason },
+            retryable: true,
+          },
+        );
+      }
+      if (error.code === "TARGET") {
+        throw new StudioRouteError(
+          "AI 尝试修改当前选择之外的内容，本次已安全阻止。请重新选中目标后再发送。",
+          502,
+          {
+            code: "PROVIDER_TARGET_MISMATCH",
+            details: { reason },
+            retryable: true,
+          },
+        );
+      }
+      if (error.code === "SCOPE" || error.code === "INTENT") {
+        throw new StudioRouteError(
+          "AI 提案改变了请求的编辑范围或任务类型，本次已安全阻止。请保持当前选择并重新发送。",
+          502,
+          {
+            code: "PROVIDER_SCOPE_MISMATCH",
+            details: { reason },
+            retryable: true,
+          },
+        );
+      }
+    }
+    throw new StudioRouteError(
+      "AI 提案仍缺少可执行字段。请把指令写成“将当前内容改为……”，或缩小到单页/单个元素后重新发送。",
+      502,
+      {
+        code: "PROVIDER_SCHEMA_MISMATCH",
+        details: { reason },
+        retryable: true,
       },
-      retryable: true,
-    });
-  }
-  if (proposal.scope !== input.scope || proposal.intent !== input.intent) {
-    throw new StudioRouteError("AI 返回的提案超出了请求的编辑范围。", 502, {
-      code: "PROVIDER_SCOPE_MISMATCH",
-      retryable: true,
-    });
+    );
   }
   return proposal;
 }

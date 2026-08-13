@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import {
@@ -147,4 +148,18 @@ test("chat history is validated, capped and compacted before entering AI context
   assert.match(context, /有界对话记忆/u);
   assert.doesNotMatch(context, /不要发送/u);
   assert.doesNotMatch(context, /也不要发送/u);
+});
+
+test("structured AI failures stay in the chat and do not also open a duplicate toast", () => {
+  const editor = readFileSync(
+    new URL("../app/components/StudioEditor.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(editor, /class StudioAiResponseError extends Error/u);
+  assert.match(editor, /content: `没有生成提案：\$\{message\}`/u);
+  assert.match(
+    editor,
+    /if \(!\(error instanceof StudioAiResponseError\)\) \{[\s\S]*?AI 对话遇到意外错误/u,
+  );
+  assert.doesNotMatch(editor, /title: "AI 提案没有完成"/u);
 });

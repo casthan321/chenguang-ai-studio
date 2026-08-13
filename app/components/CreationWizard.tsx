@@ -5,18 +5,29 @@ import {
   ArrowRight,
   Check,
   ChevronDown,
+  CircleAlert,
   Clock3,
   FileText,
   Gauge,
   LoaderCircle,
   Paperclip,
+  RotateCcw,
+  Settings2,
   Sparkles,
   Target,
   Trash2,
   Users,
   X,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+
+import {
+  displayedGenerationPercent,
+  formatGenerationElapsed,
+  GENERATION_PROGRESS_STAGES,
+  generationStageDefinition,
+  type GenerationProgressState,
+} from "@/lib/generation-progress";
 
 import {
   GENERATION_PROFILES,
@@ -71,7 +82,9 @@ export interface CreationWizardProps {
   templateName: string;
   onClose: () => void;
   onCreate: (brief: CreationBrief) => void;
+  onOpenSettings: () => void;
   generating: boolean;
+  generationProgress: GenerationProgressState;
 }
 
 const DEFAULT_BRIEF: CreationBrief = {
@@ -105,6 +118,126 @@ const PROFILE_EFFECTS: Record<GenerationProfileId, string> = {
   "high-fidelity": "最深内容 · 可访问视觉与深度备注",
 };
 
+function GenerationProgressPanel({
+  progress,
+  onRetry,
+  onOpenSettings,
+}: {
+  progress: GenerationProgressState;
+  onRetry: () => void;
+  onOpenSettings: () => void;
+}) {
+  const [clockNow, setClockNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (progress.status !== "running") return;
+    const timer = window.setInterval(() => setClockNow(Date.now()), 1_000);
+    return () => window.clearInterval(timer);
+  }, [progress.status, progress.stage, progress.updatedAt]);
+
+  const stage = generationStageDefinition(progress.stage);
+  const percent = displayedGenerationPercent(progress, clockNow);
+  const elapsed = formatGenerationElapsed(progress.startedAt, clockNow);
+  const failed = progress.status === "failed";
+  const succeeded = progress.status === "succeeded";
+  const activeIndex = GENERATION_PROGRESS_STAGES.findIndex(
+    (item) => item.id === progress.stage,
+  );
+
+  return (
+    <div
+      className={`generation-run generation-run-${progress.status}`}
+      role={failed ? "alert" : "status"}
+      aria-live={failed ? "assertive" : "polite"}
+    >
+      <div className="generation-run-orbit" aria-hidden="true">
+        {failed ? (
+          <CircleAlert size={28} />
+        ) : succeeded ? (
+          <Check size={28} />
+        ) : (
+          <Sparkles size={28} />
+        )}
+      </div>
+      <span className="generation-run-eyebrow">
+        {failed ? "生成已安全停止" : succeeded ? "生成完成" : "AI 正在制作演示文稿"}
+      </span>
+      <h2>{failed ? "这次生成没有完成" : stage.label}</h2>
+      <p className="generation-run-detail">
+        {failed
+          ? "创作简报和已上传资料仍保留在当前向导中，你可以修正设置后重试。"
+          : progress.detail || stage.detail}
+      </p>
+
+      <div className="generation-meter-heading">
+        <span>{failed ? "停止位置" : "整体进度"}</span>
+        <b>{percent}%</b>
+      </div>
+      <div
+        className="generation-meter"
+        role="progressbar"
+        aria-label="PPT 生成进度"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={percent}
+        aria-valuetext={`${stage.label}，${percent}%`}
+      >
+        <span style={{ width: `${percent}%` }} />
+      </div>
+      <div className="generation-run-meta">
+        <span>
+          <Clock3 size={15} /> 已用时 {elapsed}
+        </span>
+        <span>{progress.responseReceived ? "已收到 AI 响应" : "等待服务响应"}</span>
+      </div>
+
+      {progress.status === "running" && progress.stage === "requesting" ? (
+        <p className="generation-estimate-note">
+          当前等待阶段的百分比按用时平滑估算，并在 58% 停留；只有真正收到 AI
+          响应后才会进入解析与排版。
+        </p>
+      ) : null}
+
+      <ol className="generation-stage-list" aria-label="生成阶段">
+        {GENERATION_PROGRESS_STAGES.map((item, index) => {
+          const complete = succeeded || index < activeIndex;
+          const active = index === activeIndex && !complete;
+          return (
+            <li
+              key={item.id}
+              className={complete ? "is-complete" : active ? "is-active" : ""}
+            >
+              <span>{complete ? <Check size={12} /> : index + 1}</span>
+              <b>{item.label}</b>
+            </li>
+          );
+        })}
+      </ol>
+
+      {failed ? (
+        <div className="generation-failure-card">
+          <div>
+            <CircleAlert size={18} />
+            <span>
+              <b>失败原因</b>
+              <p>{progress.error || "生成服务暂时不可用，请稍后重试。"}</p>
+            </span>
+          </div>
+          <div className="generation-failure-actions">
+            <button type="button" onClick={onRetry}>
+              <RotateCcw size={16} />
+              使用当前简报重试
+            </button>
+            <button type="button" onClick={onOpenSettings}>
+              <Settings2 size={16} />
+              返回 AI 设置
+            </button>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 export function CreationWizard({
   initialTopic,
   initialScenarioId,
@@ -114,7 +247,9 @@ export function CreationWizard({
   templateName,
   onClose,
   onCreate,
+  onOpenSettings,
   generating,
+  generationProgress,
 }: CreationWizardProps) {
   const [step, setStep] = useState(0);
   const [brief, setBrief] = useState<CreationBrief>(() => ({
@@ -230,7 +365,14 @@ export function CreationWizard({
           ))}
         </div>
         <section className="wizard-body">
-          {step === 0 ? (
+          {generationProgress.status !== "idle" ? (
+            <GenerationProgressPanel
+              progress={generationProgress}
+              onRetry={() => onCreate(brief)}
+              onOpenSettings={onOpenSettings}
+            />
+          ) : null}
+          {generationProgress.status === "idle" && step === 0 ? (
             <>
               <div className="wizard-intro">
                 <div>
@@ -469,7 +611,7 @@ export function CreationWizard({
               </div>
             </>
           ) : null}
-          {step === 1 ? (
+          {generationProgress.status === "idle" && step === 1 ? (
             <>
               <div className="wizard-intro">
                 <div>
@@ -569,7 +711,7 @@ export function CreationWizard({
               </div>
             </>
           ) : null}
-          {step === 2 ? (
+          {generationProgress.status === "idle" && step === 2 ? (
             <>
               <div className="wizard-intro">
                 <div>
@@ -807,36 +949,64 @@ export function CreationWizard({
           ) : null}
         </section>
         <footer className="wizard-footer">
-          <button
-            className="wizard-back-button"
-            onClick={generating ? onClose : step === 0 ? onClose : back}
-          >
-            {generating || step === 0 ? (
-              <X size={16} />
-            ) : (
-              <ArrowLeft size={16} />
-            )}
-            {generating ? "取消生成" : step === 0 ? "取消" : "上一步"}
-          </button>
-          <span>步骤 {step + 1} / 3</span>
-          {step < 2 ? (
-            <button
-              className="wizard-next"
-              disabled={step === 0 && brief.topic.trim().length < 2}
-              onClick={next}
-            >
-              继续
-              <ArrowRight size={16} />
-            </button>
+          {generationProgress.status !== "idle" ? (
+            <>
+              <button className="wizard-back-button" onClick={onClose}>
+                <X size={16} />
+                {generating ? "取消生成" : "关闭"}
+              </button>
+              <span>
+                {generationProgress.status === "failed"
+                  ? "简报已保留"
+                  : generationProgress.status === "succeeded"
+                    ? "即将进入编辑器"
+                    : generationStageDefinition(generationProgress.stage).label}
+              </span>
+              <div className="wizard-generation-state" aria-hidden="true">
+                {generationProgress.status === "running" ? (
+                  <LoaderCircle className="spin" size={16} />
+                ) : generationProgress.status === "succeeded" ? (
+                  <Check size={16} />
+                ) : (
+                  <CircleAlert size={16} />
+                )}
+                {generationProgress.status === "failed"
+                  ? "等待处理"
+                  : generationProgress.status === "succeeded"
+                    ? "100%"
+                    : "生成中"}
+              </div>
+            </>
           ) : (
-            <button
-              className="wizard-next"
-              disabled={generating || brief.topic.trim().length < 2}
-              onClick={() => onCreate(brief)}
-            >
-              {generating ? "正在构建故事线…" : "生成专业演示"}
-              <Sparkles size={16} />
-            </button>
+            <>
+              <button
+                className="wizard-back-button"
+                onClick={step === 0 ? onClose : back}
+              >
+                {step === 0 ? <X size={16} /> : <ArrowLeft size={16} />}
+                {step === 0 ? "取消" : "上一步"}
+              </button>
+              <span>步骤 {step + 1} / 3</span>
+              {step < 2 ? (
+                <button
+                  className="wizard-next"
+                  disabled={step === 0 && brief.topic.trim().length < 2}
+                  onClick={next}
+                >
+                  继续
+                  <ArrowRight size={16} />
+                </button>
+              ) : (
+                <button
+                  className="wizard-next"
+                  disabled={brief.topic.trim().length < 2}
+                  onClick={() => onCreate(brief)}
+                >
+                  生成专业演示
+                  <Sparkles size={16} />
+                </button>
+              )}
+            </>
           )}
         </footer>
       </div>
