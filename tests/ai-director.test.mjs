@@ -201,7 +201,10 @@ test("studio route keeps provider calls hardened and responses wrapped", async (
   assert.match(route, /PROVIDER_API_KEY_MISSING/);
   assert.match(route, /thinking:\s*\{\s*type:\s*"disabled"/);
   assert.match(route, /x-studio-provenance/);
-  assert.match(route, /maximumAttempts = provider === "deepseek" \? 2 : 1/);
+  assert.match(route, /PROVIDER_HOST_MISMATCH/);
+  assert.match(route, /x-studio-provider-host/);
+  assert.match(route, /onAttempt\?\.\(1\)/);
+  assert.doesNotMatch(route, /RETRY CORRECTION|maximumAttempts/);
   assert.match(route, /const reasoning = openAiReasoningForRequest\(settings\)/);
   assert.match(route, /\.\.\.\(reasoning \? \{ reasoning \} : \{\}\)/);
   assert.doesNotMatch(route, /console\.(?:log|error).*apiKey/);

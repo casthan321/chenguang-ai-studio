@@ -117,7 +117,7 @@ function deepSeekRouteRequest() {
       language: "zh",
       provider: "deepseek",
       providerConfig: {
-        baseUrl: "https://93.184.216.34/v1",
+        baseUrl: "https://api.deepseek.com/v1",
         model: "deepseek-v4-flash",
       },
       profileId: "professional",
@@ -516,7 +516,7 @@ test("DeepSeek structured generation disables thinking and exposes provider fail
           language: "zh",
           provider: "deepseek",
           providerConfig: {
-            baseUrl: "https://93.184.216.34/v1",
+            baseUrl: "https://api.deepseek.com/v1",
             model: "deepseek-v4-flash",
           },
         }),
@@ -532,6 +532,37 @@ test("DeepSeek structured generation disables thinking and exposes provider fail
     assert.equal("pipeline" in payload, false);
     assert.equal(typeof payload.error, "string");
     assert.ok(payload.error.length > 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("DeepSeek branding rejects a custom host before any provider call", async () => {
+  const { POST } = await import("../app/api/generate/route.ts");
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls += 1;
+    throw new Error("must not be called");
+  };
+  try {
+    const body = JSON.parse(await deepSeekRouteRequest().text());
+    body.providerConfig.baseUrl = "https://93.184.216.34/v1";
+    const response = await POST(
+      new Request("http://localhost/api/generate", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-ai-api-key": "test-only-not-a-real-key",
+        },
+        body: JSON.stringify(body),
+      }),
+    );
+    const payload = await response.json();
+    assert.equal(response.status, 400);
+    assert.equal(payload.code, "PROVIDER_HOST_MISMATCH");
+    assert.equal(payload.details.expectedHost, "api.deepseek.com");
+    assert.equal(calls, 0);
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -557,7 +588,7 @@ test("a DeepSeek-shaped provider response completes DeckSpec to QA-clean editabl
 
     assert.equal(response.status, 200);
     assert.equal(calls, 1, "one deck must consume exactly one provider request");
-    assert.equal(outboundUrl, "https://93.184.216.34/v1/chat/completions");
+    assert.equal(outboundUrl, "https://api.deepseek.com/v1/chat/completions");
     assert.equal(outboundHeaders.get("authorization"), "Bearer test-only-not-a-real-key");
     assert.equal(outboundBody.model, "deepseek-v4-flash");
     assert.deepEqual(outboundBody.thinking, { type: "disabled" });
@@ -566,6 +597,7 @@ test("a DeepSeek-shaped provider response completes DeckSpec to QA-clean editabl
     assert.equal(response.headers.get("x-deck-provider"), "deepseek");
     assert.equal(response.headers.get("x-deck-model"), "deepseek-v4-flash");
     assert.equal(response.headers.get("x-deck-provenance"), "remote-ai");
+    assert.equal(response.headers.get("x-deck-provider-host"), "api.deepseek.com");
     assert.equal(response.headers.get("x-deck-provider-attempts"), "1");
     assert.equal(payload.pipeline.requestedProvider, "deepseek");
     assert.equal(payload.pipeline.effectiveProvider, "deepseek");
@@ -621,13 +653,13 @@ for (const failure of [
   {
     name: "empty provider content",
     code: "PROVIDER_EMPTY_CONTENT",
-    calls: 2,
+    calls: 1,
     response: () => deepSeekChatCompletion(""),
   },
   {
     name: "schema-invalid provider deck",
     code: "PROVIDER_SLIDE_COUNT_MISMATCH",
-    calls: 2,
+    calls: 1,
     response: () =>
       deepSeekChatCompletion(
         JSON.stringify({
@@ -682,6 +714,8 @@ test("generation UI blocks silent local substitution and records effective provi
   assert.match(source, /系统不会用本地内容冒充远程 AI 结果/);
   assert.match(source, /response\.headers\.get\("x-deck-provider"\)/);
   assert.match(source, /response\.headers\.get\("x-deck-model"\)/);
+  assert.match(source, /x-deck-provider-host/);
+  assert.match(source, /providerHost: responseProviderHost/);
   assert.match(
     source,
     /pipeline\?\.effectiveProvider \|\| responseProvider \|\| effectiveProvider/,

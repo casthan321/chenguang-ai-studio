@@ -463,6 +463,7 @@ export interface StudioGenerationSettings {
   };
   provider?: string;
   model?: string;
+  providerHost?: string;
   skills: string[];
   customInstructions?: string;
 }

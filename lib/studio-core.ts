@@ -3125,6 +3125,10 @@ export function normalizeStudioDocument(value: unknown): StudioDocument {
         generationRaw.model === undefined
           ? undefined
           : safeString(generationRaw.model, "", 160),
+      providerHost:
+        generationRaw.providerHost === undefined
+          ? undefined
+          : safeString(generationRaw.providerHost, "", 253),
       skills: Array.isArray(generationRaw.skills)
         ? generationRaw.skills
             .slice(0, 200)

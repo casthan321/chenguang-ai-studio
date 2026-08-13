@@ -44,7 +44,7 @@ test("remote connection test never follows redirects and reports model availabil
         },
         body: JSON.stringify({
           provider: "deepseek",
-          baseUrl: "https://93.184.216.34/v1",
+          baseUrl: "https://api.deepseek.com/v1",
           model: "deepseek-v4-flash",
         }),
       }),
@@ -69,6 +69,37 @@ test("remote connection test rejects missing credentials before network access",
   );
   assert.equal(response.status, 400);
   assert.match((await response.json()).error, /API Key/);
+});
+
+test("a branded provider cannot claim a custom compatible host", async () => {
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls += 1;
+    throw new Error("must not be called");
+  };
+  try {
+    const response = await POST(
+      new Request("http://localhost/api/providers/test", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-ai-api-key": "test-only",
+        },
+        body: JSON.stringify({
+          provider: "deepseek",
+          baseUrl: "https://93.184.216.34/v1",
+        }),
+      }),
+    );
+    const payload = await response.json();
+    assert.equal(response.status, 400);
+    assert.equal(payload.code, "PROVIDER_HOST_MISMATCH");
+    assert.equal(payload.details.expectedHost, "api.deepseek.com");
+    assert.equal(calls, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 test("DeepSeek generation probe makes one bounded JSON completion after the model check", async () => {
@@ -101,7 +132,7 @@ test("DeepSeek generation probe makes one bounded JSON completion after the mode
         },
         body: JSON.stringify({
           provider: "deepseek",
-          baseUrl: "https://93.184.216.34/v1",
+          baseUrl: "https://api.deepseek.com/v1",
           model: "deepseek-v4-flash",
           probe: true,
         }),
@@ -110,8 +141,8 @@ test("DeepSeek generation probe makes one bounded JSON completion after the mode
     const payload = await response.json();
     assert.equal(response.status, 200);
     assert.equal(calls.length, 2);
-    assert.equal(calls[0].url, "https://93.184.216.34/v1/models");
-    assert.equal(calls[1].url, "https://93.184.216.34/v1/chat/completions");
+    assert.equal(calls[0].url, "https://api.deepseek.com/v1/models");
+    assert.equal(calls[1].url, "https://api.deepseek.com/v1/chat/completions");
     const probeBody = JSON.parse(String(calls[1].init?.body || "{}"));
     assert.equal(probeBody.model, "deepseek-v4-flash");
     assert.deepEqual(probeBody.thinking, { type: "disabled" });
@@ -159,7 +190,7 @@ test("generation probe failure is non-2xx, diagnostic, and never leaks the key",
         },
         body: JSON.stringify({
           provider: "deepseek",
-          baseUrl: "https://93.184.216.34/v1",
+          baseUrl: "https://api.deepseek.com/v1",
           probe: true,
         }),
       }),
@@ -206,7 +237,7 @@ test("model-list failures are classified and sanitized before a probe is attempt
         },
         body: JSON.stringify({
           provider: "deepseek",
-          baseUrl: "https://93.184.216.34/v1",
+          baseUrl: "https://api.deepseek.com/v1",
           probe: true,
         }),
       }),

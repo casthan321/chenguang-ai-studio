@@ -4,6 +4,25 @@ export const DEEPSEEK_RECOMMENDED_MODELS = [
   "deepseek-v4-pro",
 ] as const;
 
+export type BrandedProvider = "deepseek" | "openai";
+
+const OFFICIAL_PROVIDER_HOSTS: Record<BrandedProvider, string> = {
+  deepseek: "api.deepseek.com",
+  openai: "api.openai.com",
+};
+
+export function officialProviderHostname(provider: BrandedProvider): string {
+  return OFFICIAL_PROVIDER_HOSTS[provider];
+}
+
+/** Branded provenance is valid only for the provider's official API host. */
+export function usesOfficialProviderHost(
+  provider: BrandedProvider,
+  url: URL,
+): boolean {
+  return url.hostname.toLowerCase() === OFFICIAL_PROVIDER_HOSTS[provider];
+}
+
 export interface ProviderDiagnostic {
   providerCode?: string;
   providerType?: string;

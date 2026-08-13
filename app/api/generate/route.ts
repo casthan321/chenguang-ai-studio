@@ -22,8 +22,10 @@ import {
 } from "@/lib/provider-security";
 import {
   DEEPSEEK_DEFAULT_MODEL,
+  officialProviderHostname,
   providerDiagnosticFromText,
   sanitizeProviderDiagnostic,
+  usesOfficialProviderHost,
   type ProviderDiagnostic,
 } from "@/lib/provider-diagnostics";
 
@@ -689,76 +691,59 @@ async function generateWithChatCompletions(
     provider,
     model: settings.model ?? defaultModel,
   };
-  const maximumAttempts = provider === "deepseek" ? 2 : 1;
-  let lastError: unknown;
-  for (let attempt = 1; attempt <= maximumAttempts; attempt += 1) {
-    onAttempt?.(attempt);
-    try {
-      const repairInstruction =
-        attempt === 1
-          ? ""
-          : "\n\nRETRY CORRECTION: The previous response was empty, truncated, invalid JSON, or did not satisfy the required deck schema. Return one complete JSON object only, with the exact requested slide count and no extra keys or prose.";
-      const response = await fetchWithTimeout(
-        endpointUrl(baseUrl, "chat/completions"),
-        {
-          method: "POST",
-          headers: {
-            authorization: `Bearer ${apiKey}`,
-            "content-type": "application/json",
-          },
-          body: JSON.stringify({
-            model: context.model,
-            ...(provider === "deepseek"
-              ? { thinking: { type: "disabled" as const } }
-              : {}),
-            messages: [
-              {
-                role: "system",
-                content: `${systemPrompt(input.pageCount, language)}\n\nGeneration pipeline policy:\n${generationPipelineInstructions(input)}${repairInstruction}`,
-              },
-              { role: "user", content: createGenerationUserPrompt(input, language) },
-            ],
-            response_format: { type: "json_object" },
-            max_tokens:
-              provider === "deepseek"
-                ? deepSeekMaxTokens(input.pageCount)
-                : 8_000,
-            stream: false,
-          }),
+  // Never spend a second paid request without an explicit user action. Output
+  // errors remain retryable so the UI can offer a deliberate manual retry.
+  onAttempt?.(1);
+  try {
+    const response = await fetchWithTimeout(
+      endpointUrl(baseUrl, "chat/completions"),
+      {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${apiKey}`,
+          "content-type": "application/json",
         },
-        settings.timeoutMs ?? DEFAULT_TIMEOUT_MS,
-        request.signal,
-        context,
-      );
-      return validateDeck(
-        chatCompletionContent(await readJsonResponse(response, context), context),
-        input.pageCount,
-      );
-    } catch (error) {
-      lastError = error;
-      const shouldStop =
-        provider !== "deepseek" ||
-        attempt >= maximumAttempts ||
-        !(error instanceof RouteError) ||
-        !error.retryable;
-      if (shouldStop) {
-        if (error instanceof RouteError) {
-          throw new RouteError(error.message, error.status, {
-            code: error.code,
-            retryable: error.retryable,
-            details: {
-              provider: context.provider,
-              model: context.model,
-              attempts: attempt,
-              ...(error.details ?? {}),
+        body: JSON.stringify({
+          model: context.model,
+          ...(provider === "deepseek"
+            ? { thinking: { type: "disabled" as const } }
+            : {}),
+          messages: [
+            {
+              role: "system",
+              content: `${systemPrompt(input.pageCount, language)}\n\nGeneration pipeline policy:\n${generationPipelineInstructions(input)}`,
             },
-          });
-        }
-        throw error;
-      }
+            { role: "user", content: createGenerationUserPrompt(input, language) },
+          ],
+          response_format: { type: "json_object" },
+          max_tokens:
+            provider === "deepseek" ? deepSeekMaxTokens(input.pageCount) : 8_000,
+          stream: false,
+        }),
+      },
+      settings.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      request.signal,
+      context,
+    );
+    return validateDeck(
+      chatCompletionContent(await readJsonResponse(response, context), context),
+      input.pageCount,
+    );
+  } catch (error) {
+    if (error instanceof RouteError) {
+      throw new RouteError(error.message, error.status, {
+        code: error.code,
+        retryable: error.retryable,
+        details: {
+          provider: context.provider,
+          model: context.model,
+          attempts: 1,
+          ...(error.details ?? {}),
+        },
+      });
     }
+    throw error;
   }
-  throw lastError;
 }
 
 function localResponse(
@@ -836,6 +821,23 @@ export async function POST(request: Request) {
       validateBaseUrl(settings.baseUrl ?? defaultBaseUrl(provider), provider),
       provider,
     );
+    if (
+      (provider === "deepseek" || provider === "openai") &&
+      !usesOfficialProviderHost(provider, baseUrl)
+    ) {
+      throw new RouteError(
+        `${provider === "deepseek" ? "DeepSeek" : "OpenAI"} 只能使用官方 API 主机；自定义服务地址请切换为“兼容接口”。`,
+        400,
+        {
+          code: "PROVIDER_HOST_MISMATCH",
+          details: {
+            provider,
+            expectedHost: officialProviderHostname(provider),
+            actualHost: baseUrl.hostname.toLowerCase(),
+          },
+        },
+      );
+    }
     try {
       await assertSafeOutboundUrl(baseUrl, {
         allowLoopback: provider === "codex-bridge",
@@ -900,6 +902,7 @@ export async function POST(request: Request) {
         "x-deck-provider": provider,
         "x-deck-model": resolvedModel,
         "x-deck-provenance": "remote-ai",
+        "x-deck-provider-host": baseUrl.hostname.toLowerCase(),
         "x-deck-provider-attempts": String(remoteAttempts || 1),
       },
     });

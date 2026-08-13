@@ -17,8 +17,10 @@ import {
 } from "@/lib/provider-security";
 import {
   DEEPSEEK_DEFAULT_MODEL,
+  officialProviderHostname,
   providerDiagnosticFromText,
   sanitizeProviderDiagnostic,
+  usesOfficialProviderHost,
   type ProviderDiagnostic,
 } from "@/lib/provider-diagnostics";
 
@@ -291,7 +293,7 @@ function parseJsonText(text: string): unknown {
       try {
         return JSON.parse(stripped.slice(start, end + 1)) as unknown;
       } catch {
-        // Fall through to a bounded DeepSeek retry.
+        // Fall through to an explicit retryable output error.
       }
     }
     throw new StudioRouteError("AI 返回的提案不是有效 JSON。", 502, {
@@ -476,67 +478,52 @@ async function providerProposal(
     provider,
     model: settings.model ?? defaultModel,
   };
-  const maximumAttempts = provider === "deepseek" ? 2 : 1;
-  let lastError: unknown;
-  for (let attempt = 1; attempt <= maximumAttempts; attempt += 1) {
-    onAttempt?.(attempt);
-    try {
-      const repairInstruction =
-        attempt === 1
-          ? ""
-          : "\nRETRY CORRECTION: The previous response was empty, truncated, invalid JSON, or outside the requested schema. Return one complete JSON object only and preserve the exact requested scope and intent.";
-      const response = await fetchWithDeadline(
-        request,
-        endpointUrl(baseUrl, "chat/completions"),
-        {
-          method: "POST",
-          headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
-          body: JSON.stringify({
-            model: context.model,
-            ...(provider === "deepseek"
-              ? { thinking: { type: "disabled" as const } }
-              : {}),
-            messages: [
-              { role: "system", content: `${prompt.system}${repairInstruction}` },
-              { role: "user", content: `${prompt.task}\n${prompt.context}` },
-            ],
-            response_format: { type: "json_object" },
-            max_tokens: 10_000,
-            stream: false,
-          }),
+  // A malformed paid response is surfaced as retryable; only the user may
+  // authorize another provider call.
+  onAttempt?.(1);
+  try {
+    const response = await fetchWithDeadline(
+      request,
+      endpointUrl(baseUrl, "chat/completions"),
+      {
+        method: "POST",
+        headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          model: context.model,
+          ...(provider === "deepseek"
+            ? { thinking: { type: "disabled" as const } }
+            : {}),
+          messages: [
+            { role: "system", content: prompt.system },
+            { role: "user", content: `${prompt.task}\n${prompt.context}` },
+          ],
+          response_format: { type: "json_object" },
+          max_tokens: 10_000,
+          stream: false,
+        }),
+      },
+      timeoutMs,
+      context,
+    );
+    return validateProposal(
+      chatProposal(await readProviderJson(response, context), context),
+      input,
+    );
+  } catch (error) {
+    if (error instanceof StudioRouteError) {
+      throw new StudioRouteError(error.message, error.status, {
+        code: error.code,
+        retryable: error.retryable,
+        details: {
+          provider: context.provider,
+          model: context.model,
+          attempts: 1,
+          ...(error.details ?? {}),
         },
-        timeoutMs,
-        context,
-      );
-      return validateProposal(
-        chatProposal(await readProviderJson(response, context), context),
-        input,
-      );
-    } catch (error) {
-      lastError = error;
-      const shouldStop =
-        provider !== "deepseek" ||
-        attempt >= maximumAttempts ||
-        !(error instanceof StudioRouteError) ||
-        !error.retryable;
-      if (shouldStop) {
-        if (error instanceof StudioRouteError) {
-          throw new StudioRouteError(error.message, error.status, {
-            code: error.code,
-            retryable: error.retryable,
-            details: {
-              provider: context.provider,
-              model: context.model,
-              attempts: attempt,
-              ...(error.details ?? {}),
-            },
-          });
-        }
-        throw error;
-      }
+      });
     }
+    throw error;
   }
-  throw lastError;
 }
 
 function response(
@@ -544,6 +531,7 @@ function response(
   provider: StudioProvider,
   model: string,
   attempts = 1,
+  providerHost?: string,
 ): Response {
   return Response.json(
     { proposal, provider },
@@ -553,6 +541,7 @@ function response(
         "x-studio-provider": provider,
         "x-studio-model": model,
         "x-studio-provenance": provider === "local" ? "deterministic-local" : "remote-ai",
+        ...(providerHost ? { "x-studio-provider-host": providerHost } : {}),
         "x-studio-provider-attempts": String(attempts),
       },
     },
@@ -616,6 +605,23 @@ export async function POST(request: Request) {
       settings.baseUrl ?? defaultBaseUrl(input.provider),
       input.provider,
     );
+    if (
+      (input.provider === "deepseek" || input.provider === "openai") &&
+      !usesOfficialProviderHost(input.provider, baseUrl)
+    ) {
+      throw new StudioRouteError(
+        `${input.provider === "deepseek" ? "DeepSeek" : "OpenAI"} 只能使用官方 API 主机；自定义服务地址请切换为“兼容接口”。`,
+        400,
+        {
+          code: "PROVIDER_HOST_MISMATCH",
+          details: {
+            provider: input.provider,
+            expectedHost: officialProviderHostname(input.provider),
+            actualHost: baseUrl.hostname.toLowerCase(),
+          },
+        },
+      );
+    }
     try {
       await assertSafeOutboundUrl(baseUrl, {
         allowLoopback: input.provider === "codex-bridge",
@@ -657,7 +663,13 @@ export async function POST(request: Request) {
         attempts = attempt;
       },
     );
-    return response(proposal, input.provider, resolvedModel, attempts || 1);
+    return response(
+      proposal,
+      input.provider,
+      resolvedModel,
+      attempts || 1,
+      baseUrl.hostname.toLowerCase(),
+    );
   } catch (error) {
     if (error instanceof StudioRouteError) {
       return Response.json(

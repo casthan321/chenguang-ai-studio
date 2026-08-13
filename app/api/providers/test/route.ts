@@ -7,8 +7,10 @@ import {
 } from "@/lib/provider-security";
 import {
   DEEPSEEK_DEFAULT_MODEL,
+  officialProviderHostname,
   providerDiagnosticFromText,
   sanitizeProviderDiagnostic,
+  usesOfficialProviderHost,
 } from "@/lib/provider-diagnostics";
 
 const MAX_REQUEST_BYTES = 12 * 1024;
@@ -444,6 +446,23 @@ export async function POST(request: Request) {
               : undefined,
         signal: request.signal,
       });
+      if (
+        (input.provider === "deepseek" || input.provider === "openai") &&
+        !usesOfficialProviderHost(input.provider, base)
+      ) {
+        throw new ProviderTestError(
+          `${input.provider === "deepseek" ? "DeepSeek" : "OpenAI"} 只能测试官方 API 主机；自定义服务地址请切换为“兼容接口”。`,
+          400,
+          {
+            code: "PROVIDER_HOST_MISMATCH",
+            details: {
+              provider: input.provider,
+              expectedHost: officialProviderHostname(input.provider),
+              actualHost: base.hostname.toLowerCase(),
+            },
+          },
+        );
+      }
     } catch (error) {
       if (error instanceof OutboundUrlError)
         throw new ProviderTestError("服务地址未通过公网安全校验。", 400);
@@ -478,6 +497,7 @@ export async function POST(request: Request) {
       return Response.json({
         ok: true,
         provider: input.provider,
+        providerHost: base.hostname.toLowerCase(),
         models,
         modelAvailable: !requestedModel || models.length === 0 || models.includes(requestedModel),
         latencyMs: Math.max(0, Date.now() - started),

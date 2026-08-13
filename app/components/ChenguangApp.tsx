@@ -36,6 +36,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 import type { GenerationPipelineReport } from "@/lib/generation-pipeline";
 import { buildGenerationSourcePayload } from "@/lib/generation-source-context";
+import { officialProviderHostname } from "@/lib/provider-diagnostics";
 import type { PptxDocumentFidelityReport } from "@/lib/pptx-document-import";
 import {
   createProjectStore,
@@ -1010,6 +1011,7 @@ function SettingsView({
         models?: string[];
         modelAvailable?: boolean;
         latencyMs?: number;
+        providerHost?: string;
         generationProbe?: {
           performed: true;
           ok: true;
@@ -2637,6 +2639,10 @@ export function ChenguangApp() {
       const pipeline = "pipeline" in payload ? payload.pipeline : undefined;
       const responseProvider = response.headers.get("x-deck-provider")?.trim();
       const responseModel = response.headers.get("x-deck-model")?.trim();
+      const responseProviderHost = response.headers
+        .get("x-deck-provider-host")
+        ?.trim()
+        .toLowerCase();
       const generatedProvider =
         pipeline?.effectiveProvider || responseProvider || effectiveProvider;
       if (
@@ -2654,6 +2660,17 @@ export function ChenguangApp() {
       ) {
         throw new Error(
           `请求的 ${effectiveProvider} 没有完成生成；服务实际返回 ${generatedProvider}。系统已阻止把回退内容标记为 AI 成果。`,
+        );
+      }
+      if (effectiveProvider !== "local" && !responseProviderHost) {
+        throw new Error("生成服务没有返回可验证的服务主机，结果未写入项目。");
+      }
+      if (
+        (generatedProvider === "deepseek" || generatedProvider === "openai") &&
+        responseProviderHost !== officialProviderHostname(generatedProvider)
+      ) {
+        throw new Error(
+          `${generatedProvider} 的服务主机与官方来源不一致，结果未写入项目。`,
         );
       }
       const generatedModel =
@@ -2696,6 +2713,7 @@ export function ChenguangApp() {
         },
         provider: generatedProvider,
         model: generatedModel,
+        providerHost: responseProviderHost,
         skills: [
           ...new Set([
             ...studio.generation.skills,

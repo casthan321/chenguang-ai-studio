@@ -119,6 +119,8 @@ test("AI route defaults DeepSeek to the UI model and rejects manual redirects", 
   assert.match(route, /thinking:\s*\{\s*type:\s*"disabled"/);
   assert.match(route, /PROVIDER_API_KEY_MISSING/);
   assert.match(route, /PROVIDER_BALANCE_INSUFFICIENT/);
+  assert.match(route, /PROVIDER_HOST_MISMATCH/);
+  assert.match(route, /x-deck-provider-host/);
   assert.match(route, /redirect:\s*"manual"/);
   assert.match(route, /response\.status >= 300 && response\.status < 400/);
   assert.match(route, /assertSafeOutboundUrl/);
