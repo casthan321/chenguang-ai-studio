@@ -45,8 +45,8 @@
     "desktop:dev": "pnpm run build && pnpm run desktop:start",
     "desktop:smoke": "pnpm run build && node --test tests/desktop-runtime.test.mjs && node scripts/smoke-desktop-runtime.mjs",
     "desktop:audit:asar": "node scripts/audit-desktop-asar.mjs",
-    "desktop:pack": "pnpm run build && pnpm run desktop:icons && electron-builder --win --dir && pnpm run desktop:audit:asar",
-    "desktop:dist": "pnpm run build && pnpm run desktop:icons && electron-builder --win nsis portable && pnpm run desktop:audit:asar",
+    "desktop:pack": "pnpm run build && pnpm run desktop:icons && electron-builder --win --dir --publish never && pnpm run desktop:audit:asar",
+    "desktop:dist": "pnpm run build && pnpm run desktop:icons && electron-builder --win nsis portable --publish never && pnpm run desktop:audit:asar",
     "desktop:smoke:exe": "node scripts/smoke-desktop-exe.mjs"
   },
   "dependencies": {
