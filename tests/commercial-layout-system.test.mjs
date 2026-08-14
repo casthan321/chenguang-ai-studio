@@ -101,3 +101,23 @@ test("section pages discard stacked content and ordinary pages use one flat comp
     .find((block) => block.metadata?.commercialLayout === "narrative-split");
   assert.equal(commercialBlock?.metadata?.omittedPointCount, 0);
 });
+
+test("qualitative risk prompts use an evidence-safe diagnostic instead of an empty matrix", () => {
+  const slide = {
+    id: "risk-without-axes",
+    type: "data",
+    title: "真正的阻力来自根因，而非表面症状",
+    content: ["梳理主要阻力", "区分症状与根因", "找到优先撬动点"],
+    visualHint: "风险诊断矩阵，不预填数值",
+  };
+  const plan = planCommercialLayout(slide, 3, canvas, "aurora", []);
+  assert.equal(plan.kind, "diagnostic");
+  assert.equal(plan.visiblePoints.length, 3);
+  const document = createStudioDocument(
+    { title: "风险诊断", language: "zh-CN", slides: [slide] },
+    BUILT_IN_TEMPLATES[0],
+  );
+  const elements = document.slides[0].elements;
+  assert.ok(elements.some((element) => element.metadata?.visualIntent === "diagnostic"));
+  assert.equal(elements.some((element) => element.name.includes("matrix-zone")), false);
+});

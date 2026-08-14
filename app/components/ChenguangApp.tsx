@@ -84,7 +84,10 @@ import type {
   ImportedTemplateResult,
   Template,
 } from "@/lib/types";
-import { enrichDeckWithSourceBackedVisuals } from "@/lib/visual-composer";
+import {
+  enrichDeckWithSourceBackedVisuals,
+  hydratePremiumMedia,
+} from "@/lib/visual-composer";
 import { planVisualAssetPlacements } from "@/lib/visual-assets";
 import {
   CLEAN_SAVE_STATE,
@@ -2763,7 +2766,9 @@ export function ChenguangApp() {
         generationSources.sourceContext,
         generationSources.sourceNames,
       );
-      const studio = createStudioDocument(sourceEnrichedDeck, styledTemplate);
+      const studio = await hydratePremiumMedia(
+        createStudioDocument(sourceEnrichedDeck, styledTemplate),
+      );
       studio.generation = {
         ...studio.generation,
         audience: brief.audience,
@@ -2814,7 +2819,10 @@ export function ChenguangApp() {
       let normalized = normalizeStudioDocument(studio);
       let recipeWarning = "";
       let visualAssetNotice = "";
-      let visualAssetWarning = "";
+      let visualAssetWarning =
+        typeof normalized.theme.metadata?.premiumMediaWarning === "string"
+          ? normalized.theme.metadata.premiumMediaWarning
+          : "";
       const recipe = brief.recipeId
         ? LAYOUT_RECIPES.find((item) => item.id === brief.recipeId)
         : undefined;

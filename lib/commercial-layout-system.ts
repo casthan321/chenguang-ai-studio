@@ -12,6 +12,7 @@ export type CommercialLayoutKind =
   | "statement"
   | "narrative-split"
   | "image-narrative"
+  | "diagnostic"
   | "comparison"
   | "process"
   | "timeline"
@@ -71,7 +72,8 @@ const TIMELINE_RE = /(?:timeline|chronolog|history|时间线|历程|沿革|阶�
 const ROADMAP_RE = /(?:roadmap|milestone|rollout|plan|路线图|里程碑|落地计划|推进计划|实施路径)/iu;
 const CASE_RE = /(?:case study|customer story|example|案例|客户故事|实践|复盘)/iu;
 const STATEMENT_RE = /(?:statement|key message|thesis|claim|big idea|核心判断|关键结论|一句话|主张)/iu;
-const MATRIX_RE = /(?:matrix|quadrant|risk|矩阵|象限|风险)/iu;
+const QUADRANT_RE = /(?:four[- ]?quadrant|2\s*[×x]\s*2|quadrant|四象限|二维象限)/iu;
+const DIAGNOSTIC_RE = /(?:diagnostic|root cause|constraint|risk|诊断|根因|约束|阻力|风险|矩阵)/iu;
 const PILLAR_RE = /(?:pillar|pyramid|concentric|hierarchy|支柱|金字塔|同心|层级)/iu;
 
 function scaleFrame(width: number, height: number, frame: StudioFrame): StudioFrame {
@@ -121,7 +123,11 @@ function layoutKind(slide: DeckSlide): CommercialLayoutKind {
   if (ROADMAP_RE.test(hint)) return "roadmap";
   if (TIMELINE_RE.test(hint)) return "timeline";
   if (PROCESS_RE.test(hint)) return "process";
-  if (MATRIX_RE.test(hint)) return "comparison";
+  // A generic request for a “matrix” or “risk view” does not provide the two
+  // axes or a defensible item-to-quadrant mapping.  Treat it as a qualitative
+  // diagnostic instead of drawing an authoritative-looking but empty 2×2.
+  if (QUADRANT_RE.test(hint) && (slide.content ?? slide.bullets ?? []).length >= 4) return "comparison";
+  if (DIAGNOSTIC_RE.test(hint)) return "diagnostic";
   if (PILLAR_RE.test(hint)) return "case-study";
   if (COMPARE_RE.test(hint)) return "comparison";
   if (CASE_RE.test(hint)) return "case-study";
@@ -138,7 +144,7 @@ function silhouetteFor(kind: CommercialLayoutKind, index: number): CommercialSil
   if (kind === "statement" || kind === "quote" || kind === "hero-metric") return "centered";
   if (kind === "process" || kind === "timeline" || kind === "roadmap") return "horizontal-flow";
   if (kind === "data-chart" || kind === "data-table") return "data-focus";
-  if (kind === "comparison") return "full-width";
+  if (kind === "comparison" || kind === "diagnostic") return "full-width";
   return index % 2 === 0 ? "left-heavy" : "right-heavy";
 }
 
@@ -162,6 +168,8 @@ function budgetFor(kind: CommercialLayoutKind): ContentBudget {
       return { maxPoints: 1, maxCharsPerPoint: 110, bodyFontSize: 30, supportingFontSize: 18, titleFontSize: 38 };
     case "comparison":
       return { maxPoints: 2, maxCharsPerPoint: 110, bodyFontSize: 22, supportingFontSize: 17, titleFontSize: 36 };
+    case "diagnostic":
+      return { maxPoints: 4, maxCharsPerPoint: 76, bodyFontSize: 20, supportingFontSize: 17, titleFontSize: 36 };
     case "process":
     case "timeline":
       return { maxPoints: 5, maxCharsPerPoint: 58, bodyFontSize: 18, supportingFontSize: 16, titleFontSize: 36 };

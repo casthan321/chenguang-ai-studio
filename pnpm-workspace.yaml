@@ -1,4 +1,16 @@
 allowBuilds:
+  electron-winstaller: false
   esbuild: true
   sharp: true
   workerd: true
+
+overrides:
+  "undici@7": 7.29.0
+
+audit:
+  level: high
+  # Upstream has no patched release as of 2026-08-14. Both call paths are
+  # unreachable from user uploads; see SECURITY.md for the complete analysis.
+  ignore:
+    - GHSA-w3rx-r6r6-pgpr
+    - GHSA-5p2g-fcmc-qvqq

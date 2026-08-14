@@ -1,0 +1,87 @@
+name: Windows desktop release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.19.0
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Audit high and critical dependencies
+        run: pnpm run security:audit
+
+      - name: Lint and type-check
+        run: |
+          pnpm run lint
+          pnpm run typecheck
+
+      - name: Validate templates
+        run: pnpm run validate:templates
+
+      - name: Test application
+        run: pnpm test
+
+      - name: Build Windows installer and portable executable
+        run: pnpm run desktop:dist
+
+      - name: Audit packaged application archive
+        run: pnpm run desktop:audit:asar
+
+      - name: Smoke-test packaged application
+        run: pnpm run desktop:smoke:exe
+
+      - name: Create checksums
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem release -File -Filter *.exe
+          $lines = foreach ($file in $files) {
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $file.FullName).Hash.ToLowerInvariant()
+            "$hash  $($file.Name)"
+          }
+          $lines | Out-File -Encoding utf8 release/SHA256SUMS.txt
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: chenguang-ai-studio-windows
+          path: |
+            release/*.exe
+            release/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release assets
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          gh release view "${{ github.ref_name }}" *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create "${{ github.ref_name }}" --title "呈光 AI Studio ${{ github.ref_name }}" --generate-notes
+          }
+          gh release upload "${{ github.ref_name }}" release/*.exe release/SHA256SUMS.txt --clobber

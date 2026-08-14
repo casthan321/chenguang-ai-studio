@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 import { importPptxDocument } from "../lib/pptx-document-import.ts";
@@ -9,7 +10,17 @@ import {
 import { runStudioQa } from "../lib/studio-core.ts";
 import { studioGroupMemberIds } from "../lib/studio-interactions.ts";
 import { exportStudioPptxBlob } from "../lib/studio-presentation.ts";
+import { hydratePremiumMedia } from "../lib/visual-composer.ts";
 import { buildProfessionalEditorAcceptanceFixture } from "./helpers/professional-editor-fixture.mjs";
+
+async function fetchBundledPremiumMedia(path) {
+  const pathname = String(path);
+  const bytes = await readFile(`public${pathname}`);
+  return new Response(bytes, {
+    status: 200,
+    headers: { "content-type": "image/png" },
+  });
+}
 
 function element(document, slideId, elementId) {
   return document.slides
@@ -22,7 +33,10 @@ test(
   { timeout: 60_000 },
   async () => {
     const fixture = buildProfessionalEditorAcceptanceFixture();
-    const { document, generated, targetSlideId } = fixture;
+    const document = await hydratePremiumMedia(fixture.document, {
+      fetcher: fetchBundledPremiumMedia,
+    });
+    const { generated, targetSlideId } = fixture;
 
     assert.equal(generated.deck.slides.length, 6);
     assert.equal(generated.pipeline.quality.passed, true);
@@ -145,6 +159,15 @@ test(
       "QA should disclose the editor/native-table preview boundary",
     );
 
+    const embeddedImageCount = document.slides
+      .flatMap((slide) => slide.elements)
+      .filter(
+        (candidate) =>
+          candidate.type === "image" &&
+          candidate.visible &&
+          candidate.source?.startsWith("data:image/"),
+      ).length;
+
     const blob = await exportStudioPptxBlob(document);
     assert.ok(blob.size > 20_000, "the export should be a real OOXML package");
     const validation = await validatePptxPackage(blob, {
@@ -165,7 +188,7 @@ test(
     );
     assert.equal(validation.chartCount, 1);
     assert.equal(validation.chartWorkbookCount, 1);
-    assert.equal(validation.mediaCount, 1);
+    assert.equal(validation.mediaCount, embeddedImageCount);
     assert.equal(validation.externalHyperlinks.length, 0);
     assert.equal(validation.safeChartWorkbookPaths.length, 1);
 
@@ -204,7 +227,7 @@ test(
     );
     assert.equal(imported.document.slides.length, document.slides.length);
     assert.ok(imported.fidelity.editableObjects.text >= 1);
-    assert.equal(imported.fidelity.editableObjects.image, 1);
+    assert.equal(imported.fidelity.editableObjects.image, embeddedImageCount);
     assert.equal(imported.fidelity.editableObjects.chart, 1);
     assert.equal(imported.fidelity.editableObjects.table, 1);
     assert.ok(

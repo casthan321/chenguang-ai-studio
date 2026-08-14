@@ -27,6 +27,7 @@ import {
 } from "./pptx-package-validator";
 import { resolveStudioSlideScene } from "./studio-scene";
 import { resolveStudioElementTokens } from "./studio-tokens";
+import { hydratePremiumMedia } from "./visual-composer";
 
 const PPTX_MIME =
   "application/vnd.openxmlformats-officedocument.presentationml.presentation";
@@ -628,11 +629,11 @@ function renderChart(
       : "#,##0",
     catAxisLabelColor: hexColor(context.document.theme.colors.muted),
     catAxisLabelFontFace: context.document.theme.fonts.body,
-    catAxisLabelFontSize: 10,
+    catAxisLabelFontSize: 14,
     catAxisLineShow: false,
     valAxisLabelColor: hexColor(context.document.theme.colors.muted),
     valAxisLabelFontFace: context.document.theme.fonts.body,
-    valAxisLabelFontSize: 9,
+    valAxisLabelFontSize: 13,
     valAxisLineShow: false,
     valGridLine: {
       color: hexColor(context.document.theme.colors.muted),
@@ -984,39 +985,30 @@ function renderHorizontalTimeline(
   const itemCount = Math.max(1, element.items.length);
   const inset = Math.min(0.35, frame.w * 0.05);
   const usableWidth = Math.max(0.1, frame.w - inset * 2);
-  const baselineY = frame.y + frame.h * 0.38;
+  const slotWidth = usableWidth / itemCount;
+  const baselineY = frame.y + frame.h * 0.32;
   context.slide.addShape(context.pptx.ShapeType.line, {
-    x: frame.x + inset,
+    x: frame.x + inset + slotWidth / 2,
     y: baselineY,
-    w: usableWidth,
+    w: Math.max(0.1, usableWidth - slotWidth),
     h: 0,
     objectName: `${element.id}-rule`,
     line: {
       color: hexColor(context.document.theme.colors.muted),
       transparency: elementTransparency(element.opacity, 0.42),
-      width: 1.2,
+      width: 1.8,
     },
   });
   element.items.forEach((item, index) => {
-    const centerX =
-      frame.x +
-      inset +
-      (itemCount === 1
-        ? usableWidth / 2
-        : (usableWidth * index) / (itemCount - 1));
-    const slotWidth = usableWidth / itemCount;
-    const textX = clamp(
-      centerX - slotWidth * 0.46,
-      frame.x,
-      frame.x + frame.w - slotWidth * 0.92,
-    );
-    const markerSize = Math.min(0.14, Math.max(0.07, frame.h * 0.08));
+    const centerX = frame.x + inset + slotWidth * (index + 0.5);
+    const textX = frame.x + inset + slotWidth * index + Math.min(0.1, slotWidth * 0.05);
+    const textWidth = Math.max(0.1, slotWidth - Math.min(0.2, slotWidth * 0.1));
+    const markerSize = Math.min(0.22, Math.max(0.14, frame.h * 0.1));
     const itemColor = timelineColor(item.status, context.document);
     const upperY = frame.y;
     const upperH = Math.max(0.1, baselineY - frame.y - markerSize * 0.85);
     const lowerY = baselineY + markerSize * 0.85;
     const lowerH = Math.max(0.1, frame.y + frame.h - lowerY);
-    const alternate = index % 2 === 1;
     context.slide.addShape(context.pptx.ShapeType.ellipse, {
       x: centerX - markerSize / 2,
       y: baselineY - markerSize / 2,
@@ -1036,18 +1028,18 @@ function renderHorizontalTimeline(
     });
     context.slide.addText(item.date || item.label, {
       x: textX,
-      y: alternate ? lowerY : upperY,
-      w: slotWidth * 0.92,
-      h: alternate ? lowerH : upperH,
+      y: upperY,
+      w: textWidth,
+      h: upperH,
       objectName: `${element.id}-${item.id}-date`,
       hyperlink: hyperlinkProps(element, context),
       fontFace: context.document.theme.fonts.heading,
-      fontSize: 18,
+      fontSize: 20,
       bold: item.status === "current",
       color: hexColor(context.document.theme.colors.text),
       transparency: elementTransparency(element.opacity),
       align: "center",
-      valign: alternate ? "top" : "bottom",
+      valign: "bottom",
       margin: 0,
       fit: "shrink",
     });
@@ -1057,17 +1049,17 @@ function renderHorizontalTimeline(
     if (detail) {
       context.slide.addText(detail, {
         x: textX,
-        y: alternate ? upperY : lowerY,
-        w: slotWidth * 0.92,
-        h: alternate ? upperH : lowerH,
+        y: lowerY,
+        w: textWidth,
+        h: lowerH,
         objectName: `${element.id}-${item.id}-detail`,
         hyperlink: hyperlinkProps(element, context),
         fontFace: context.document.theme.fonts.body,
-        fontSize: 18,
-        color: hexColor(context.document.theme.colors.muted),
+        fontSize: 20,
+        color: hexColor(context.document.theme.colors.text),
         transparency: elementTransparency(element.opacity),
         align: "center",
-        valign: alternate ? "bottom" : "top",
+        valign: "top",
         margin: 0,
         fit: "shrink",
       });
@@ -1292,7 +1284,8 @@ export async function exportStudioPptxBlob(
   document: StudioDocument,
   options: GeneratePptxOptions = {},
 ): Promise<Blob> {
-  const output = await buildStudioPresentation(document, options).write({
+  const exportDocument = await hydratePremiumMedia(document);
+  const output = await buildStudioPresentation(exportDocument, options).write({
     outputType: "blob",
     compression: true,
   });
@@ -1310,12 +1303,12 @@ export async function exportStudioPptxBlob(
     allowExternalHyperlinks: true,
     allowSafeChartWorkbooks: true,
     expectations: {
-      slideCount: document.slides.length,
+      slideCount: exportDocument.slides.length,
       notesCount:
-        options.includeSpeakerNotes === false ? undefined : document.slides.length,
-      hiddenSlideCount: document.slides.filter((slide) => slide.hidden).length,
-      widthInches: document.canvas.width,
-      heightInches: document.canvas.height,
+        options.includeSpeakerNotes === false ? undefined : exportDocument.slides.length,
+      hiddenSlideCount: exportDocument.slides.filter((slide) => slide.hidden).length,
+      widthInches: exportDocument.canvas.width,
+      heightInches: exportDocument.canvas.height,
     },
   });
   if (!report.valid) throw new StudioPptxPackageValidationError(report);
@@ -1328,13 +1321,14 @@ export async function generateStudioPptx(
   options: GeneratePptxOptions = {},
 ): Promise<void> {
   if (!document.title.trim()) throw new Error("演示文稿标题不能为空。");
-  const pptx = buildStudioPresentation(document, options);
-  const fileName = safeFileName(options.fileName ?? document.title);
+  const exportDocument = await hydratePremiumMedia(document);
+  const pptx = buildStudioPresentation(exportDocument, options);
+  const fileName = safeFileName(options.fileName ?? exportDocument.title);
   if (
     typeof window !== "undefined" &&
     typeof globalThis.document !== "undefined"
   ) {
-    const blob = await exportStudioPptxBlob(document, options);
+    const blob = await exportStudioPptxBlob(exportDocument, options);
     const url = URL.createObjectURL(blob);
     const anchor = globalThis.document.createElement("a");
     anchor.href = url;
@@ -1346,6 +1340,6 @@ export async function generateStudioPptx(
     window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
     return;
   }
-  await exportStudioPptxBlob(document, options);
+  await exportStudioPptxBlob(exportDocument, options);
   await pptx.writeFile({ fileName, compression: true });
 }

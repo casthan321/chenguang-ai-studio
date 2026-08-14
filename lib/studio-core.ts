@@ -2683,10 +2683,10 @@ function requiredTextHeight(element: StudioTextElement): number {
  */
 function fitComposedText(document: StudioDocument): StudioDocument {
   if (
-    document.theme.metadata?.visualComposer !==
-    "commercial-layout-system-v2"
-  )
-    return document;
+    !["commercial-layout-system-v2", "commercial-layout-system-v3"].includes(
+      String(document.theme.metadata?.visualComposer ?? ""),
+    )
+  ) return document;
   const bottomLimit = document.canvas.height * 0.93;
   for (const slide of document.slides) {
     const elements = composedSlideElements(slide);
@@ -2717,6 +2717,7 @@ function fitComposedText(document: StudioDocument): StudioDocument {
       for (const element of elements) {
         if (
           element.id === title.id ||
+          element.metadata?.commercialSourceProxy === true ||
           element.role === "decorative" ||
           element.role === "background" ||
           element.role === "caption" ||

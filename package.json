@@ -1,7 +1,29 @@
 {
-  "name": "chenguang-ai",
-  "version": "0.1.0",
+  "name": "chenguang-ai-studio",
+  "productName": "呈光 AI Studio",
+  "version": "1.0.0",
+  "description": "本地优先、对象级可编辑的 AI PowerPoint 创作工作台",
+  "author": "Chenguang AI Studio Contributors",
+  "license": "MIT",
+  "homepage": "https://github.com/casthan321/chenguang-ai-studio#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/casthan321/chenguang-ai-studio.git"
+  },
+  "bugs": {
+    "url": "https://github.com/casthan321/chenguang-ai-studio/issues"
+  },
+  "keywords": [
+    "ai",
+    "powerpoint",
+    "pptx",
+    "presentation",
+    "deepseek",
+    "electron"
+  ],
+  "main": "electron/main.cjs",
   "private": true,
+  "packageManager": "pnpm@11.19.0",
   "engines": {
     "node": ">=22.13.0"
   },
@@ -9,28 +31,40 @@
     "dev": "vinext dev",
     "build": "vinext build",
     "start": "vinext start",
-    "test": "pnpm run build && node --test tests/rendered-html.test.mjs tests/template-registry.test.mjs tests/pptx-engine.test.mjs tests/ai-backend.test.mjs && node --import tsx --test tests/studio-core.test.mjs tests/commercial-qa-gates.test.mjs tests/studio-catalog.test.mjs tests/ai-director.test.mjs tests/ai-studio-adapter.test.mjs tests/ai-chat-adversarial.test.mjs tests/source-attachments.test.mjs tests/ai-design-contract.test.mjs tests/generation-pipeline.test.mjs tests/generation-source-context.test.mjs tests/source-visual-enrichment.test.mjs tests/provider-connection.test.mjs tests/pptx-import.test.mjs tests/pptx-document-import.test.mjs tests/studio-image-layout.test.mjs tests/visual-assets.test.mjs tests/visual-composer.test.mjs tests/commercial-layout-system.test.mjs tests/studio-presentation.test.mjs tests/studio-template.test.mjs tests/studio-editing.test.mjs tests/studio-interactions.test.mjs tests/studio-motion.test.mjs tests/studio-chat.test.mjs tests/studio-chat-visual-assets.test.mjs tests/studio-mobile.test.mjs tests/studio-ui-labels.test.mjs tests/one-click-creation.test.mjs tests/project-store.test.mjs tests/ux-reliability.test.mjs tests/professional-editor-acceptance.test.mjs tests/template-import-workbench.test.mjs tests/template-extraction-acceptance.test.mjs tests/template-style-intelligence.test.mjs tests/workbook-core.test.mjs tests/workbook-xlsx.test.mjs tests/workbook-studio-ui.test.mjs",
+    "test": "pnpm run build && node --test tests/rendered-html.test.mjs tests/template-registry.test.mjs tests/pptx-engine.test.mjs tests/ai-backend.test.mjs tests/desktop-runtime.test.mjs && node --import tsx --test tests/studio-core.test.mjs tests/commercial-qa-gates.test.mjs tests/studio-catalog.test.mjs tests/ai-director.test.mjs tests/ai-studio-adapter.test.mjs tests/ai-chat-adversarial.test.mjs tests/source-attachments.test.mjs tests/ai-design-contract.test.mjs tests/generation-pipeline.test.mjs tests/generation-source-context.test.mjs tests/source-visual-enrichment.test.mjs tests/provider-connection.test.mjs tests/pptx-import.test.mjs tests/pptx-document-import.test.mjs tests/studio-image-layout.test.mjs tests/visual-assets.test.mjs tests/visual-composer.test.mjs tests/commercial-layout-system.test.mjs tests/studio-presentation.test.mjs tests/studio-template.test.mjs tests/studio-editing.test.mjs tests/studio-interactions.test.mjs tests/studio-motion.test.mjs tests/studio-chat.test.mjs tests/studio-chat-visual-assets.test.mjs tests/studio-mobile.test.mjs tests/studio-ui-labels.test.mjs tests/one-click-creation.test.mjs tests/project-store.test.mjs tests/ux-reliability.test.mjs tests/professional-editor-acceptance.test.mjs tests/template-import-workbench.test.mjs tests/template-extraction-acceptance.test.mjs tests/template-style-intelligence.test.mjs tests/workbook-core.test.mjs tests/workbook-xlsx.test.mjs tests/workbook-studio-ui.test.mjs",
     "test:visual-composer": "node --import tsx --test tests/visual-composer.test.mjs tests/commercial-layout-system.test.mjs",
     "test:pptx": "node --test tests/pptx-engine.test.mjs",
     "smoke:pptx": "tsx scripts/smoke-pptx.ts",
     "validate:templates": "node scripts/validate-templates.mjs",
     "lint": "eslint . --ignore-pattern dist --ignore-pattern .next",
-    "db:generate": "drizzle-kit generate"
+    "typecheck": "tsc --noEmit",
+    "security:audit": "pnpm audit --audit-level high",
+    "db:generate": "drizzle-kit generate",
+    "desktop:icons": "node scripts/build-desktop-icons.mjs",
+    "desktop:start": "electron .",
+    "desktop:dev": "pnpm run build && pnpm run desktop:start",
+    "desktop:smoke": "pnpm run build && node --test tests/desktop-runtime.test.mjs && node scripts/smoke-desktop-runtime.mjs",
+    "desktop:audit:asar": "node scripts/audit-desktop-asar.mjs",
+    "desktop:pack": "pnpm run build && pnpm run desktop:icons && electron-builder --win --dir && pnpm run desktop:audit:asar",
+    "desktop:dist": "pnpm run build && pnpm run desktop:icons && electron-builder --win nsis portable && pnpm run desktop:audit:asar",
+    "desktop:smoke:exe": "node scripts/smoke-desktop-exe.mjs"
   },
   "dependencies": {
     "drizzle-orm": "0.45.2",
-    "fast-xml-parser": "5.3.0",
+    "fast-xml-parser": "5.10.1",
     "jszip": "3.10.1",
     "lucide-react": "0.468.0",
     "pptxgenjs": "4.0.1",
-    "react": "19.2.6",
-    "react-dom": "19.2.6",
+    "react": "19.2.8",
+    "react-dom": "19.2.8",
+    "scheduler": "0.27.0",
     "zod": "4.1.12"
   },
   "devDependencies": {
-    "@cloudflare/vite-plugin": "1.37.1",
+    "@cloudflare/vite-plugin": "1.47.0",
     "@eslint/js": "9.39.4",
     "@next/eslint-plugin-next": "16.2.6",
+    "@resvg/resvg-js": "2.6.2",
     "@tailwindcss/postcss": "4.2.1",
     "@types/node": "22.19.19",
     "@types/react": "19.2.14",
@@ -38,19 +72,110 @@
     "@vitejs/plugin-react": "6.0.2",
     "@vitejs/plugin-rsc": "0.5.26",
     "drizzle-kit": "0.31.10",
+    "electron": "43.4.0",
+    "electron-builder": "26.15.3",
     "eslint": "9.39.4",
     "eslint-plugin-jsx-a11y": "6.10.2",
     "eslint-plugin-react": "7.37.5",
     "eslint-plugin-react-hooks": "7.1.1",
     "globals": "16.4.0",
-    "react-server-dom-webpack": "19.2.6",
+    "png-to-ico": "3.0.2",
+    "react-server-dom-webpack": "19.2.8",
     "tailwindcss": "4.2.1",
-    "typescript": "5.9.3",
     "tsx": "4.20.6",
+    "typescript": "5.9.3",
     "typescript-eslint": "8.59.3",
     "vinext": "1.0.0-beta.2",
-    "vite": "8.0.13",
-    "wrangler": "4.92.0"
+    "vite": "8.0.16",
+    "wrangler": "4.114.0"
   },
-  "type": "module"
+  "type": "module",
+  "build": {
+    "appId": "com.chenguang.aistudio",
+    "productName": "呈光 AI Studio",
+    "copyright": "Copyright © 2026 Chenguang AI Studio Contributors",
+    "asar": true,
+    "compression": "maximum",
+    "directories": {
+      "output": "release",
+      "buildResources": "electron/assets"
+    },
+    "files": [
+      "electron/**/*",
+      "package.json",
+      "!node_modules/**/*"
+    ],
+    "extraResources": [
+      {
+        "from": "dist",
+        "to": "dist",
+        "filter": [
+          "**/*"
+        ]
+      },
+      {
+        "from": "node_modules/vinext",
+        "to": "vinext",
+        "filter": [
+          "package.json",
+          "dist/**/*"
+        ]
+      },
+      {
+        "from": "node_modules/react",
+        "to": "node_modules/react",
+        "filter": [
+          "**/*"
+        ]
+      },
+      {
+        "from": "node_modules/react-dom",
+        "to": "node_modules/react-dom",
+        "filter": [
+          "**/*"
+        ]
+      },
+      {
+        "from": "node_modules/scheduler",
+        "to": "node_modules/scheduler",
+        "filter": [
+          "**/*"
+        ]
+      }
+    ],
+    "win": {
+      "icon": "electron/assets/icon.ico",
+      "executableName": "ChenguangAIStudio",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "artifactName": "Chenguang-AI-Studio-${version}-Setup-${arch}.${ext}",
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": "always",
+      "createStartMenuShortcut": true,
+      "shortcutName": "呈光 AI Studio",
+      "installerLanguages": [
+        "zh_CN"
+      ],
+      "language": "2052",
+      "unicode": true
+    },
+    "portable": {
+      "artifactName": "Chenguang-AI-Studio-${version}-Portable-${arch}.${ext}"
+    }
+  }
 }

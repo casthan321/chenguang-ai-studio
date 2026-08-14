@@ -14,6 +14,16 @@ import { createStudioDocument, runStudioQa } from "../lib/studio-core.ts";
 import { exportStudioPptxBlob } from "../lib/studio-presentation.ts";
 import { validatePptxPackage } from "../lib/pptx-package-validator.ts";
 import { BUILT_IN_TEMPLATES } from "../lib/templates.ts";
+import { hydratePremiumMedia } from "../lib/visual-composer.ts";
+
+async function fetchBundledPremiumMedia(path) {
+  const pathname = String(path);
+  const bytes = await readFile(`public${pathname}`);
+  return new Response(bytes, {
+    status: 200,
+    headers: { "content-type": "image/png" },
+  });
+}
 
 function request(overrides = {}) {
   return generateRequestSchema.parse({
@@ -606,7 +616,10 @@ test("a DeepSeek-shaped provider response completes DeckSpec to QA-clean editabl
 
     const template = BUILT_IN_TEMPLATES[0];
     assert.ok(template, "a built-in template is required for generation acceptance");
-    const studio = createStudioDocument(payload, template);
+    const studio = await hydratePremiumMedia(
+      createStudioDocument(payload, template),
+      { fetcher: fetchBundledPremiumMedia },
+    );
     studio.generation = {
       ...studio.generation,
       provider: payload.pipeline.effectiveProvider,

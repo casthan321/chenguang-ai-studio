@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 import JSZip from "jszip";
@@ -8,6 +9,7 @@ import { runLocalGenerationPipeline } from "../lib/generation-pipeline.ts";
 import { createStudioDocument, runStudioQa } from "../lib/studio-core.ts";
 import { exportStudioPptxBlob } from "../lib/studio-presentation.ts";
 import { BUILT_IN_TEMPLATES } from "../lib/templates.ts";
+import { hydratePremiumMedia } from "../lib/visual-composer.ts";
 
 function localRequest() {
   return generateRequestSchema.parse({
@@ -238,4 +240,48 @@ test("narrative relationships map to native metric, process, comparison, chart, 
   ).join("\n");
   assert.match(slideXml, /<a:tbl>/u, "native table markup should remain editable");
   assert.match(slideXml, /visual-timeline/u, "timeline/process components should export as named native editable objects");
+});
+
+test("premium cover media is consumed, embedded and never exported as a placeholder", async () => {
+  const generated = runLocalGenerationPipeline(localRequest());
+  const document = createStudioDocument(generated.deck, BUILT_IN_TEMPLATES[0]);
+  const before = document.slides[0].elements.find(
+    (element) => element.type === "image" && element.metadata?.premiumBundledMedia === true,
+  );
+  assert.equal(before?.source, "/premium-media/aurora-cover-v1.png");
+
+  const hydrated = await hydratePremiumMedia(document, {
+    fetcher: async (path) => {
+      const bytes = await readFile(`public${String(path)}`);
+      return new Response(bytes, {
+        status: 200,
+        headers: { "content-type": "image/png" },
+      });
+    },
+  });
+  const premiumImages = hydrated.slides.flatMap((slide) =>
+    slide.elements.filter(
+      (element) => element.type === "image" && element.metadata?.premiumBundledMedia === true,
+    ),
+  );
+  assert.ok(premiumImages.length >= 2, "cover and section should use the bundled visual sparingly");
+  assert.ok(premiumImages.every((element) => element.source?.startsWith("data:image/png;base64,")));
+  assert.equal(hydrated.theme.metadata?.premiumMediaHydration, "embedded");
+  assert.equal(
+    runStudioQa(hydrated).issues.some((issue) => issue.code === "EXTERNAL_IMAGE_NOT_EMBEDDED"),
+    false,
+  );
+
+  const blob = await exportStudioPptxBlob(hydrated);
+  const zip = await JSZip.loadAsync(new Uint8Array(await blob.arrayBuffer()), { checkCRC32: true });
+  const mediaParts = Object.keys(zip.files).filter((name) => /^ppt\/media\/image[^/]*\.png$/u.test(name));
+  assert.ok(mediaParts.length >= 1, "the generated PPTX must contain a real PNG media part");
+  const slideXml = (
+    await Promise.all(
+      Object.keys(zip.files)
+        .filter((name) => /^ppt\/slides\/slide\d+\.xml$/u.test(name))
+        .map((name) => zip.files[name].async("string")),
+    )
+  ).join("\n");
+  assert.doesNotMatch(slideXml, /-placeholder(?:-label)?/u);
 });

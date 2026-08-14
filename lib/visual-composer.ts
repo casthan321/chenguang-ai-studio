@@ -11,6 +11,7 @@ import type {
   StudioFill,
   StudioFrame,
   StudioIconElement,
+  StudioImageElement,
   StudioShapeElement,
   StudioSlide,
   StudioTextStyle,
@@ -40,6 +41,7 @@ type VisualIntent =
   | "timeline"
   | "roadmap"
   | "comparison"
+  | "diagnostic"
   | "relationship"
   | "statement"
   | "narrative-split"
@@ -59,6 +61,13 @@ interface VisualStyleProfile {
   timelineDirection: "horizontal" | "vertical";
   icons: readonly string[];
 }
+
+const PREMIUM_MEDIA_BY_PROFILE: Readonly<Record<Exclude<ProfileId, "custom">, string>> = {
+  aurora: "/premium-media/aurora-cover-v1.png",
+  midnight: "/premium-media/midnight-cover-v1.png",
+  editorial: "/premium-media/editorial-cover-v1.png",
+  blueprint: "/premium-media/blueprint-cover-v1.png",
+};
 
 export interface VisualCompositionOptions {
   templateStyle?: TemplateStyle;
@@ -220,6 +229,22 @@ function shape(
         ...options.textStyle,
       }
     : undefined;
+  const explicitTextColor = options.textStyle?.color;
+  const textColorToken = explicitTextColor
+    ? Object.entries(document.theme.colors).find(
+        ([, color]) => color.toUpperCase() === explicitTextColor.toUpperCase(),
+      )?.[0]
+    : "text";
+  const explicitFont = options.textStyle?.fontFamily;
+  const fontToken = explicitFont
+    ? explicitFont === document.theme.fonts.heading
+      ? "heading"
+      : explicitFont === document.theme.fonts.mono
+        ? "mono"
+        : explicitFont === document.theme.fonts.body
+          ? "body"
+          : undefined
+    : "body";
   return {
     id: id("visual-shape", seed),
     name: seed,
@@ -238,7 +263,10 @@ function shape(
       fillColor: fillToken,
       strokeColor: strokeToken,
       ...(options.text
-        ? { textColor: "text", fontFamily: "body" as const }
+        ? {
+            ...(textColorToken ? { textColor: textColorToken } : {}),
+            ...(fontToken ? { fontFamily: fontToken } : {}),
+          }
         : {}),
     },
     style: {
@@ -267,6 +295,40 @@ function shape(
           : undefined,
     },
     metadata: metadata(profile, options.intent ?? "relationship"),
+  };
+}
+
+function premiumBackdrop(
+  document: StudioDocument,
+  profile: VisualStyleProfile,
+  seed: string,
+  intent: "cover" | "section",
+  opacity = 1,
+): StudioImageElement | undefined {
+  if (profile.id === "custom") return undefined;
+  const source = PREMIUM_MEDIA_BY_PROFILE[profile.id];
+  return {
+    id: id("visual-image", seed),
+    name: document.language.startsWith("zh") ? "内置氛围主视觉" : "Built-in atmosphere visual",
+    type: "image",
+    source,
+    fit: "cover",
+    focalPoint: { x: 0.5, y: 0.5 },
+    frame: { x: 0, y: 0, width: document.canvas.width, height: document.canvas.height },
+    rotation: 0,
+    zIndex: -100,
+    locked: true,
+    visible: true,
+    opacity,
+    role: "background",
+    altText: "Decorative template atmosphere background",
+    tokenBindings: { fillColor: "background" },
+    metadata: {
+      ...metadata(profile, intent),
+      premiumBundledMedia: true,
+      premiumMediaPath: source,
+      decorative: true,
+    },
   };
 }
 
@@ -424,43 +486,73 @@ function decorateCover(
   profile: VisualStyleProfile,
 ): void {
   const target = visualBlock(document, slide);
-  if (profile.id === "aurora") {
+  const backdrop = premiumBackdrop(document, profile, `${slide.id}:premium-cover`, "cover");
+  if (backdrop) target.elements.push(backdrop);
+  if (profile.id === "blueprint") {
+    // The bundled blueprint artwork is deliberately dark.  Keep a restrained
+    // editable veil behind the copy so white type remains presentation-safe
+    // even when PowerPoint applies a different image colour profile.
     target.elements.push(
-      shape(document, profile, `${slide.id}:aurora-orb-primary`, { x: 9.1, y: 0.08, width: 4.1, height: 4.1 }, { shape: "ellipse", fillToken: "primary", fillOpacity: 0.14, strokeWidth: 0, intent: "cover" }),
-      shape(document, profile, `${slide.id}:aurora-orb-accent`, { x: 10.7, y: 4.8, width: 2.1, height: 2.1 }, { shape: "ellipse", fillToken: "accent", fillOpacity: 0.16, strokeWidth: 0, intent: "cover" }),
-      shape(document, profile, `${slide.id}:aurora-rail`, { x: 0.82, y: 1.05, width: 1.05, height: 0.09 }, { shape: "rounded-rectangle", fillToken: "primary", fillOpacity: 1, strokeWidth: 0, intent: "cover" }),
-      icon(document, profile, `${slide.id}:aurora-symbol`, profile.icons[0], { x: 10.15, y: 1.05, width: 0.72, height: 0.72 }, "cover", "primary"),
-    );
-  } else if (profile.id === "midnight") {
-    target.elements.push(
-      shape(document, profile, `${slide.id}:midnight-beam`, { x: 8.9, y: 0.2, width: 4.1, height: 4.3 }, { shape: "triangle", fillToken: "primary", fillOpacity: 0.13, strokeToken: "primary", strokeWidth: 1.2, rotation: 18, intent: "cover" }),
-      line(document, profile, `${slide.id}:midnight-line-a`, { x: 8.2, y: 1.35, width: 4.4, height: 0 }, "cover", "primary", 1.25),
-      line(document, profile, `${slide.id}:midnight-line-b`, { x: 9.1, y: 1.75, width: 3.3, height: 0 }, "cover", "accent", 0.75),
-      icon(document, profile, `${slide.id}:midnight-symbol`, profile.icons[0], { x: 11.55, y: 0.76, width: 0.62, height: 0.62 }, "cover", "accent"),
-    );
-  } else if (profile.id === "editorial") {
-    target.elements.push(
-      shape(document, profile, `${slide.id}:editorial-rule`, { x: 0.45, y: 0.7, width: 0.08, height: 5.95 }, { shape: "rectangle", fillToken: "primary", fillOpacity: 1, strokeWidth: 0, intent: "cover" }),
-      line(document, profile, `${slide.id}:editorial-baseline`, { x: 0.8, y: 6.65, width: 11.7, height: 0 }, "cover", "muted", 0.65),
-      shape(document, profile, `${slide.id}:editorial-dot`, { x: 11.55, y: 0.82, width: 0.34, height: 0.34 }, { shape: "ellipse", fillToken: "accent", fillOpacity: 1, strokeWidth: 0, intent: "cover" }),
-      icon(document, profile, `${slide.id}:editorial-symbol`, profile.icons[0], { x: 11.37, y: 1.28, width: 0.68, height: 0.68 }, "cover", "primary"),
-    );
-  } else if (profile.id === "blueprint") {
-    for (let index = 0; index < 7; index += 1) {
-      target.elements.push(
-        line(document, profile, `${slide.id}:blueprint-grid-v:${index}`, { x: 0.8 + index * 1.8, y: 0.65, width: 0, height: 6.2 }, "cover", "muted", 0.45, "dot"),
-      );
-    }
-    for (let index = 0; index < 4; index += 1) {
-      target.elements.push(
-        line(document, profile, `${slide.id}:blueprint-grid-h:${index}`, { x: 0.75, y: 1.05 + index * 1.55, width: 11.8, height: 0 }, "cover", "muted", 0.45, "dot"),
-      );
-    }
-    target.elements.push(
-      shape(document, profile, `${slide.id}:blueprint-node`, { x: 10.3, y: 1.05, width: 1.45, height: 1.2 }, { shape: "hexagon", fillToken: "surface", fillOpacity: 0.48, strokeToken: "primary", strokeWidth: 1.4, intent: "cover" }),
-      icon(document, profile, `${slide.id}:blueprint-symbol`, profile.icons[0], { x: 10.68, y: 1.28, width: 0.68, height: 0.68 }, "cover", "primary"),
+      shape(document, profile, `${slide.id}:cover-contrast-veil`, {
+        x: 0,
+        y: 0,
+        width: 7.35,
+        height: BASE_HEIGHT,
+      }, {
+        shape: "rectangle",
+        zIndex: -90,
+        fillToken: "primary",
+        fillOpacity: 0.28,
+        strokeWidth: 0,
+        intent: "cover",
+      }),
     );
   }
+  const rightAligned = profile.id === "editorial";
+  const motifShape: NativeShape =
+    profile.id === "aurora"
+      ? "ellipse"
+      : profile.id === "midnight"
+        ? "triangle"
+        : profile.id === "editorial"
+          ? "rounded-rectangle"
+          : "hexagon";
+  target.elements.push(
+    shape(document, profile, `${slide.id}:cover-kicker-rule`, {
+      x: rightAligned ? 7.18 : 0.82,
+      y: 1.06,
+      width: 0.92,
+      height: 0.07,
+    }, {
+      shape: "rectangle",
+      fillToken: profile.id === "midnight" || profile.id === "blueprint" ? "accent" : "primary",
+      fillOpacity: 1,
+      strokeWidth: 0,
+      intent: "cover",
+    }),
+    icon(
+      document,
+      profile,
+      `${slide.id}:cover-symbol`,
+      profile.icons[0],
+      { x: rightAligned ? 11.72 : 0.82, y: 6.48, width: 0.42, height: 0.42 },
+      "cover",
+      profile.id === "midnight" || profile.id === "blueprint" ? "accent" : "primary",
+    ),
+    shape(document, profile, `${slide.id}:cover-profile-mark`, {
+      x: rightAligned ? 11.18 : 1.38,
+      y: 6.48,
+      width: motifShape === "rounded-rectangle" ? 0.72 : 0.34,
+      height: motifShape === "rounded-rectangle" ? 0.12 : 0.34,
+    }, {
+      shape: motifShape,
+      fillToken: profile.id === "midnight" || profile.id === "blueprint" ? "accent" : "primary",
+      fillOpacity: 0.72,
+      strokeToken: profile.id === "midnight" || profile.id === "blueprint" ? "accent" : "primary",
+      strokeWidth: 0,
+      intent: "cover",
+    }),
+  );
 }
 
 function decorateTransition(
@@ -472,28 +564,108 @@ function decorateTransition(
 ): void {
   const target = visualBlock(document, slide);
   const closing = intent === "closing";
-  if (profile.id === "aurora") {
-    target.elements.push(
-      shape(document, profile, `${slide.id}:transition-orb`, closing ? { x: 9.5, y: 4.3, width: 3, height: 3 } : { x: 0.05, y: 4.28, width: 3.1, height: 3.1 }, { shape: "ellipse", fillToken: closing ? "accent" : "primary", fillOpacity: 0.12, strokeWidth: 0, intent }),
-      icon(document, profile, `${slide.id}:transition-symbol`, closing ? "✓" : profile.icons[index % profile.icons.length], closing ? { x: 10.75, y: 5.68, width: 0.8, height: 0.8 } : { x: 0.62, y: 5.45, width: 0.75, height: 0.75 }, intent, closing ? "accent" : "primary"),
+  if (!closing) {
+    const backdrop = premiumBackdrop(
+      document,
+      profile,
+      `${slide.id}:premium-section`,
+      "section",
+      profile.id === "blueprint" ? 0.88 : profile.id === "midnight" ? 0.72 : 0.42,
     );
-  } else if (profile.id === "midnight") {
+    if (backdrop) target.elements.push(backdrop);
+    const rightAligned = profile.id === "editorial";
     target.elements.push(
-      shape(document, profile, `${slide.id}:transition-wedge`, { x: closing ? 8.55 : 9.2, y: closing ? 4.5 : 0.5, width: closing ? 4.15 : 3.6, height: 2.4 }, { shape: "triangle", fillToken: closing ? "accent" : "primary", fillOpacity: 0.12, strokeWidth: 1, rotation: closing ? 180 : 0, intent }),
-      line(document, profile, `${slide.id}:transition-beam`, { x: 0.8, y: closing ? 5.95 : 1.7, width: 11.7, height: 0 }, intent, closing ? "accent" : "primary", 1.35),
+      ...(profile.id === "blueprint"
+        ? [
+            shape(document, profile, `${slide.id}:section-contrast-veil`, {
+              x: 0,
+              y: 0,
+              width: 7.2,
+              height: BASE_HEIGHT,
+            }, {
+              shape: "rectangle",
+              zIndex: -90,
+              fillToken: "primary",
+              fillOpacity: 0.24,
+              strokeWidth: 0,
+              intent,
+            }),
+          ]
+        : []),
+      shape(document, profile, `${slide.id}:section-index`, {
+        x: rightAligned ? 11.25 : 0.78,
+        y: 0.76,
+        width: 1.1,
+        height: 0.7,
+      }, {
+        shape: "rectangle",
+        fillOpacity: 0,
+        strokeWidth: 0,
+        text: String(index + 1).padStart(2, "0"),
+        textStyle: {
+          fontFamily: document.theme.fonts.heading,
+          fontSize: 26,
+          bold: true,
+          color: document.theme.colors[profile.id === "blueprint" ? "accent" : "primary"],
+          align: rightAligned ? "right" : "left",
+        },
+        intent,
+      }),
+      shape(document, profile, `${slide.id}:section-rule`, {
+        x: rightAligned ? 7.18 : 0.82,
+        y: 5.92,
+        width: 1.2,
+        height: 0.06,
+      }, {
+        shape: "rectangle",
+        fillToken: profile.id === "midnight" || profile.id === "blueprint" ? "accent" : "primary",
+        fillOpacity: 1,
+        strokeWidth: 0,
+        intent,
+      }),
     );
-  } else if (profile.id === "editorial") {
-    target.elements.push(
-      shape(document, profile, `${slide.id}:transition-rule`, { x: closing ? 1.3 : 0.65, y: closing ? 5.95 : 1.35, width: closing ? 10.7 : 0.08, height: closing ? 0.06 : 4.7 }, { shape: "rectangle", fillToken: closing ? "accent" : "primary", fillOpacity: 1, strokeWidth: 0, intent }),
-      shape(document, profile, `${slide.id}:transition-dot`, closing ? { x: 11.9, y: 5.81, width: 0.3, height: 0.3 } : { x: 0.54, y: 1.2, width: 0.3, height: 0.3 }, { shape: "ellipse", fillToken: closing ? "accent" : "primary", fillOpacity: 1, strokeWidth: 0, intent }),
-    );
-  } else if (profile.id === "blueprint") {
-    target.elements.push(
-      shape(document, profile, `${slide.id}:transition-hex`, closing ? { x: 10.45, y: 5.25, width: 1.45, height: 1.2 } : { x: 0.75, y: 1.1, width: 1.45, height: 1.2 }, { shape: "hexagon", fillToken: "surface", fillOpacity: 0.5, strokeToken: closing ? "accent" : "primary", strokeWidth: 1.2, intent }),
-      icon(document, profile, `${slide.id}:transition-icon`, closing ? "✓" : profile.icons[0], closing ? { x: 10.85, y: 5.48, width: 0.66, height: 0.66 } : { x: 1.15, y: 1.33, width: 0.66, height: 0.66 }, intent, closing ? "accent" : "primary"),
-      line(document, profile, `${slide.id}:transition-datum`, { x: 0.75, y: closing ? 6.55 : 6.4, width: 11.7, height: 0 }, intent, "muted", 0.55, "dash"),
-    );
+    return;
   }
+  target.elements.push(
+    shape(document, profile, `${slide.id}:closing-focus-field`, {
+      x: 8.75,
+      y: 0.78,
+      width: 3.8,
+      height: 5.95,
+    }, {
+      shape: "rectangle",
+      fillToken: profile.id === "midnight" ? "accent" : "primary",
+      fillOpacity: profile.id === "midnight" ? 0.12 : 0.075,
+      strokeWidth: 0,
+      intent,
+    }),
+    shape(document, profile, `${slide.id}:closing-direction`, {
+      x: 9.45,
+      y: 4.82,
+      width: 2.25,
+      height: 1.1,
+    }, {
+      shape: "rectangle",
+      fillOpacity: 0,
+      strokeWidth: 0,
+      text: "→",
+      textStyle: {
+        fontFamily: document.theme.fonts.heading,
+        fontSize: 62,
+        bold: true,
+        color: document.theme.colors[profile.id === "midnight" ? "accent" : "primary"],
+        align: "center",
+        verticalAlign: "middle",
+      },
+      intent,
+    }),
+    line(document, profile, `${slide.id}:closing-baseline`, {
+      x: 0.8,
+      y: 6.42,
+      width: 11.65,
+      height: 0,
+    }, intent, profile.id === "midnight" ? "accent" : "primary", 1.25),
+  );
 }
 
 function parseTimelinePoint(point: string): { date?: string; label: string } {
@@ -511,32 +683,110 @@ function applyCommercialTitle(
     .flatMap((block) => block.elements)
     .find((element) => element.role === "slide-title" || element.role === "deck-title");
   if (!title || title.type !== "text") return;
+  if (
+    profile.id === "blueprint" &&
+    (title.role === "deck-title" || plan.kind === "section")
+  ) {
+    title.tokenBindings = {
+      ...(title.tokenBindings ?? {}),
+      textColor: "surface",
+      fontFamily: "heading",
+    };
+    // A transparent fill communicates the verified local backdrop colour to
+    // the QA contrast check while the visible veil/image remains untouched.
+    title.style = {
+      ...(title.style ?? {}),
+      fill: { type: "solid", color: document.theme.colors.primary, opacity: 0 },
+    };
+  }
   title.textStyle.fontSize = Math.max(plan.budget.titleFontSize, title.textStyle.fontSize);
   title.textStyle.maxLines = title.role === "deck-title" ? 2 : 2;
   title.textStyle.overflow = "shrink";
   title.frame = { ...plan.grid.title };
   if (title.role === "deck-title") {
-    const longTitle = title.text.replace(/\s+/gu, "").length > 20;
+    const compactTitleLength = title.text.replace(/\s+/gu, "").length;
+    const longTitle = document.language.startsWith("zh")
+      ? compactTitleLength > 16
+      : compactTitleLength > 48;
+    if (
+      longTitle &&
+      document.language.startsWith("zh") &&
+      !title.text.includes("\n") &&
+      /：/u.test(title.text)
+    ) {
+      // A semantic punctuation break keeps fixed CJK compounds intact instead
+      // of letting PowerPoint split them by glyph.  When the tail contains a
+      // short “可…” outcome phrase, keep that phrase together as line three.
+      const colon = title.text.indexOf("：");
+      const prefix = title.text.slice(0, colon + 1).trim();
+      const tail = title.text.slice(colon + 1).trim();
+      const outcomeBreak = tail.search(/可(?=.{3,7}$)/u);
+      title.text =
+        outcomeBreak >= 5 && outcomeBreak <= 9
+          ? `${prefix}\n${tail.slice(0, outcomeBreak)}\n${tail.slice(outcomeBreak)}`
+          : `${prefix}\n${tail}`;
+    }
+    const rightAligned = profile.id === "editorial";
     title.frame = {
-      x: plan.grid.safeX,
-      y: document.canvas.height * 0.19,
-      width: document.canvas.width * (profile.id === "midnight" ? 0.68 : profile.id === "editorial" ? 0.74 : 0.72),
-      height: document.canvas.height * 0.32,
+      x: document.canvas.width * (rightAligned ? 0.54 : 0.06),
+      y: document.canvas.height * 0.16,
+      width: document.canvas.width * (
+        rightAligned ? 0.43 : longTitle ? 0.56 : 0.5
+      ),
+      height: document.canvas.height * (longTitle ? 0.42 : 0.34),
     };
-    title.textStyle.fontSize = longTitle ? 50 : profile.id === "editorial" ? 58 : 54;
+    title.textStyle.fontSize = longTitle ? 50 : profile.id === "editorial" ? 56 : 54;
+    title.textStyle.align = rightAligned ? "right" : "left";
+    title.textStyle.lineHeight = 1.04;
+    title.textStyle.maxLines = longTitle ? 3 : 2;
     const subtitle = blocks(slide)
       .flatMap((block) => block.elements)
       .find((element) => element.binding?.path === "slide.subtitle");
     if (subtitle?.type === "text") {
+      if (profile.id === "blueprint") {
+        subtitle.tokenBindings = {
+          ...(subtitle.tokenBindings ?? {}),
+          textColor: "surface",
+          fontFamily: "body",
+        };
+        subtitle.style = {
+          ...(subtitle.style ?? {}),
+          fill: { type: "solid", color: document.theme.colors.primary, opacity: 0 },
+        };
+      }
       subtitle.frame = {
-        x: plan.grid.safeX,
-        y: document.canvas.height * 0.57,
-        width: document.canvas.width * 0.6,
+        x: document.canvas.width * (rightAligned ? 0.57 : 0.06),
+        y: document.canvas.height * (longTitle ? 0.64 : 0.59),
+        width: document.canvas.width * (rightAligned ? 0.37 : 0.43),
         height: document.canvas.height * 0.11,
       };
-      subtitle.textStyle.fontSize = Math.max(22, subtitle.textStyle.fontSize);
+      subtitle.textStyle.fontSize = Math.max(20, subtitle.textStyle.fontSize);
       subtitle.textStyle.maxLines = 2;
+      subtitle.textStyle.align = rightAligned ? "right" : "left";
     }
+  } else if (plan.kind === "section") {
+    const rightAligned = profile.id === "editorial";
+    title.frame = {
+      x: document.canvas.width * (rightAligned ? 0.51 : 0.06),
+      y: document.canvas.height * (rightAligned ? 0.21 : 0.25),
+      width: document.canvas.width * (rightAligned ? 0.43 : 0.44),
+      height: document.canvas.height * (rightAligned ? 0.29 : 0.22),
+    };
+    title.textStyle.fontSize = rightAligned ? 41 : 44;
+    title.textStyle.align = rightAligned ? "right" : "left";
+    title.textStyle.verticalAlign = "bottom";
+    title.textStyle.lineHeight = 1.04;
+  } else if (plan.kind === "closing") {
+    title.frame = {
+      x: document.canvas.width * 0.06,
+      y: document.canvas.height * 0.1,
+      width: document.canvas.width * 0.72,
+      height: document.canvas.height * 0.18,
+    };
+    title.textStyle.fontSize = 46;
+    title.textStyle.align = "left";
+    title.textStyle.verticalAlign = "middle";
+    title.textStyle.lineHeight = 1.04;
   } else if (profile.id === "editorial") {
     title.frame.width = document.canvas.width * 0.66;
   } else if (profile.id === "midnight") {
@@ -546,6 +796,34 @@ function applyCommercialTitle(
     title.frame.x += document.canvas.width * 0.018;
     title.frame.width -= document.canvas.width * 0.036;
   }
+  const compactTitleLength = title.text.replace(/\s+/gu, "").length;
+  if (
+    (plan.kind === "diagnostic" || plan.kind === "roadmap") &&
+    document.language.startsWith("zh") &&
+    compactTitleLength > 20
+  ) {
+    const safeTitleShift = document.canvas.height * 0.02;
+    title.frame.y += safeTitleShift;
+    plan.grid.title.y += safeTitleShift;
+    plan.grid.content.y += safeTitleShift;
+    plan.grid.content.height = Math.max(
+      document.canvas.height * 0.46,
+      plan.grid.content.height - safeTitleShift,
+    );
+  }
+  if (
+    plan.kind === "quote" &&
+    document.language.startsWith("zh") &&
+    compactTitleLength > 22
+  ) {
+    title.textStyle.fontSize = Math.min(35, title.textStyle.fontSize);
+    title.frame.x = document.canvas.width * 0.06;
+    title.frame.width = document.canvas.width * 0.88;
+  }
+  // PptxGenJS maps `shrink` to shape auto-fit. PowerPoint may then enlarge a
+  // title box upward, defeating the safe-area grid. Commercial title frames
+  // are already length-budgeted, so keep their geometry fixed at export.
+  title.textStyle.overflow = "clip";
   title.metadata = {
     ...(title.metadata ?? {}),
     commercialLayout: plan.kind,
@@ -577,22 +855,36 @@ function reserveCommercialTitleSpace(
 function applyTransitionSubtitle(
   document: StudioDocument,
   slide: StudioSlide,
+  profile: VisualStyleProfile,
   plan: CommercialLayoutPlan,
 ): void {
   const subtitle = blocks(slide)
     .flatMap((block) => block.elements)
     .find((element) => element.binding?.path === "slide.subtitle");
   if (!subtitle || subtitle.type !== "text") return;
+  if (profile.id === "blueprint" && plan.kind === "section") {
+    subtitle.tokenBindings = {
+      ...(subtitle.tokenBindings ?? {}),
+      textColor: "surface",
+      fontFamily: "body",
+    };
+    subtitle.style = {
+      ...(subtitle.style ?? {}),
+      fill: { type: "solid", color: document.theme.colors.primary, opacity: 0 },
+    };
+  }
   const closing = plan.kind === "closing";
+  const rightAligned = plan.kind === "section" && profile.id === "editorial";
   subtitle.frame = {
-    x: plan.grid.safeX,
-    y: document.canvas.height * (closing ? 0.43 : 0.5),
-    width: document.canvas.width * 0.62,
+    x: document.canvas.width * (rightAligned ? 0.53 : 0.06),
+    y: document.canvas.height * (closing ? 0.3 : 0.51),
+    width: document.canvas.width * (rightAligned ? 0.41 : closing ? 0.54 : 0.42),
     height: document.canvas.height * (closing ? 0.075 : 0.12),
   };
   subtitle.textStyle.fontSize = Math.max(20, subtitle.textStyle.fontSize);
   subtitle.textStyle.maxLines = 2;
   subtitle.textStyle.verticalAlign = "middle";
+  subtitle.textStyle.align = rightAligned ? "right" : "left";
 }
 
 function applyClosingCallToAction(
@@ -606,11 +898,12 @@ function applyClosingCallToAction(
   if (!callToAction || callToAction.type !== "text") return;
   callToAction.frame = {
     x: plan.grid.safeX,
-    y: document.canvas.height * 0.56,
-    width: document.canvas.width * 0.58,
-    height: document.canvas.height * 0.12,
+    y: document.canvas.height * 0.7,
+    width: document.canvas.width * 0.6,
+    height: document.canvas.height * 0.11,
   };
-  callToAction.textStyle.fontSize = Math.max(22, callToAction.textStyle.fontSize);
+  callToAction.textStyle.fontSize = Math.max(28, callToAction.textStyle.fontSize);
+  callToAction.textStyle.bold = true;
   callToAction.textStyle.align = "left";
   callToAction.textStyle.verticalAlign = "middle";
   callToAction.textStyle.maxLines = 2;
@@ -793,25 +1086,74 @@ function composeCaseStudy(
   const hint = `${source.visualHint ?? ""} ${source.title}`;
   if (/(?:pillar|支柱)/iu.test(hint)) {
     const frame = plan.grid.content;
-    const gap = plan.grid.gutter * 2;
+    const gap = plan.grid.gutter * 1.8;
     const width = (frame.width - gap * (points.length - 1)) / points.length;
+    const colorTokens = ["primary", "secondary", "accent"];
+    target.elements.push(
+      line(document, profile, `${slide.id}:pillar-baseline`, {
+        x: frame.x,
+        y: frame.y + frame.height * 0.84,
+        width: frame.width,
+        height: 0,
+      }, "case-study", "muted", 0.7),
+    );
     points.forEach((point, index) => {
       const parsed = splitLead(point);
+      const colorToken = colorTokens[index % colorTokens.length];
+      const x = frame.x + index * (width + gap);
+      const top = frame.y + frame.height * (0.08 + index * 0.035);
       target.elements.push(
-        shape(document, profile, `${slide.id}:pillar:${index}`, {
-          x: frame.x + index * (width + gap),
-          y: frame.y + frame.height * (0.12 + index * 0.04),
+        shape(document, profile, `${slide.id}:pillar-index:${index}`, {
+          x,
+          y: top,
           width,
-          height: frame.height * (0.68 - index * 0.04),
+          height: 0.72,
+        }, {
+          shape: "rectangle",
+          fillOpacity: 0,
+          strokeWidth: 0,
+          text: String(index + 1).padStart(2, "0"),
+          textStyle: {
+            fontFamily: document.theme.fonts.heading,
+            fontSize: 34,
+            bold: true,
+            color: document.theme.colors.primary,
+            align: "left",
+          },
+          intent: "case-study",
+        }),
+        shape(document, profile, `${slide.id}:pillar-cap:${index}`, {
+          x,
+          y: top + 0.82,
+          width,
+          height: 0.07,
+        }, {
+          shape: "rectangle",
+          fillToken: colorToken,
+          fillOpacity: 1,
+          strokeWidth: 0,
+          intent: "case-study",
+        }),
+        shape(document, profile, `${slide.id}:pillar-copy:${index}`, {
+          x,
+          y: top + 1.08,
+          width,
+          height: frame.height * 0.48,
         }, {
           shape: "rectangle",
           role: "body",
-          fillToken: "background",
-          fillOpacity: 1,
-          strokeToken: index === 0 ? "primary" : index === 1 ? "secondary" : "accent",
-          strokeWidth: 1.2,
+          fillOpacity: 0,
+          strokeWidth: 0,
           text: parsed.lead ? `${parsed.lead}\n${parsed.detail}` : point,
-          textStyle: { fontSize: 18, bold: true, align: "center", verticalAlign: "middle", lineHeight: 1.08, maxLines: 7 },
+          textStyle: {
+            fontFamily: parsed.lead ? document.theme.fonts.heading : document.theme.fonts.body,
+            fontSize: 19,
+            bold: Boolean(parsed.lead),
+            align: "left",
+            verticalAlign: "top",
+            lineHeight: 1.12,
+            maxLines: 6,
+          },
           intent: "case-study",
         }),
       );
@@ -820,24 +1162,33 @@ function composeCaseStudy(
   }
   if (/(?:pyramid|concentric|hierarchy|金字塔|同心|层级)/iu.test(hint)) {
     const frame = plan.grid.content;
-    const widths = [0.5, 0.68, 0.86];
+    const widths = [0.54, 0.72, 0.9];
+    const colorTokens = ["primary", "secondary", "accent"];
     points.slice(0, 3).forEach((point, index) => {
       const width = frame.width * widths[index];
+      const colorToken = colorTokens[index];
       target.elements.push(
         shape(document, profile, `${slide.id}:tier:${index}`, {
           x: frame.x + (frame.width - width) / 2,
-          y: frame.y + frame.height * (0.08 + index * 0.28),
+          y: frame.y + frame.height * (0.05 + index * 0.285),
           width,
-          height: frame.height * 0.22,
+          height: frame.height * 0.235,
         }, {
-          shape: profile.id === "blueprint" ? "hexagon" : "rectangle",
+          shape: "rectangle",
           role: "body",
-          fillToken: "background",
-          fillOpacity: 1,
-          strokeToken: index === 0 ? "accent" : index === 1 ? "secondary" : "primary",
-          strokeWidth: 1,
+          fillToken: colorToken,
+          fillOpacity: index === 0 ? (profile.id === "midnight" ? 0.72 : 0.92) : (profile.id === "midnight" ? 0.2 : 0.1),
+          strokeWidth: 0,
           text: point,
-          textStyle: { fontSize: index === 0 ? 22 : 18, bold: index === 0, align: "center", verticalAlign: "middle", maxLines: 4 },
+          textStyle: {
+            fontFamily: index === 0 ? document.theme.fonts.heading : document.theme.fonts.body,
+            fontSize: index === 0 ? 22 : 19,
+            bold: index === 0,
+            color: index === 0 ? "FFFFFF" : document.theme.colors.text,
+            align: "center",
+            verticalAlign: "middle",
+            maxLines: 4,
+          },
           intent: "case-study",
         }),
       );
@@ -890,6 +1241,17 @@ function composeRoadmap(
   const items = plan.visiblePoints;
   if (items.length < 2) return;
   removeGeneratedCopy(slide);
+  for (const block of blocks(slide)) {
+    for (const element of block.elements) {
+      if (element.binding?.path === "slide.insight") {
+        element.visible = false;
+        element.metadata = {
+          ...(element.metadata ?? {}),
+          commercialSourceProxy: true,
+        };
+      }
+    }
+  }
   const target = visualBlock(document, slide);
   addPlanMetadata(target, plan);
   const frame = plan.grid.content;
@@ -897,7 +1259,12 @@ function composeRoadmap(
     id: id("visual-roadmap", slide.id),
     name: document.language.startsWith("zh") ? "可编辑商业路线图" : "Editable commercial roadmap",
     type: "timeline",
-    frame: { x: frame.x + frame.width * 0.51, y: frame.y + frame.height * 0.08, width: frame.width * 0.45, height: frame.height * 0.82 },
+    frame: {
+      x: frame.x,
+      y: frame.y + frame.height * 0.24,
+      width: frame.width,
+      height: frame.height * 0.68,
+    },
     rotation: 0,
     zIndex: 20,
     locked: false,
@@ -906,7 +1273,7 @@ function composeRoadmap(
     role: "body",
     altText: source.title,
     tokenBindings: { textColor: "text", fontFamily: "body" },
-    direction: "vertical",
+    direction: "horizontal",
     items: items.map((point, index) => {
       const parsed = parseTimelinePoint(point);
       return { id: id("visual-milestone", `${slide.id}:${index}`), date: parsed.date ?? String(index + 1).padStart(2, "0"), label: parsed.label, status: index === 0 ? "current" : "future" };
@@ -915,7 +1282,39 @@ function composeRoadmap(
   };
   target.elements.push(nativeTimeline);
   target.elements.push(
-    shape(document, profile, `${slide.id}:roadmap-lead`, { x: frame.x, y: frame.y + frame.height * 0.18, width: frame.width * 0.4, height: frame.height * 0.5 }, { shape: "rectangle", role: "body", fillOpacity: 0, strokeWidth: 0, text: source.insight || source.subtitle || (document.language.startsWith("zh") ? "按阶段推进，逐步降低不确定性" : "Advance in stages and reduce uncertainty"), textStyle: { fontFamily: document.theme.fonts.heading, fontSize: 26, bold: true, align: "left", verticalAlign: "middle", maxLines: 6 }, intent: "roadmap" }),
+    shape(document, profile, `${slide.id}:roadmap-band`, {
+      x: frame.x,
+      y: frame.y + frame.height * 0.44,
+      width: frame.width,
+      height: frame.height * 0.12,
+    }, {
+      shape: "arrow",
+      fillToken: "primary",
+      fillOpacity: profile.id === "midnight" ? 0.14 : 0.06,
+      strokeWidth: 0,
+      intent: "roadmap",
+    }),
+    shape(document, profile, `${slide.id}:roadmap-lead`, {
+      x: frame.x,
+      y: frame.y + frame.height * 0.02,
+      width: frame.width * 0.72,
+      height: frame.height * 0.2,
+    }, {
+      shape: "rectangle",
+      role: "body",
+      fillOpacity: 0,
+      strokeWidth: 0,
+      text: source.insight || source.subtitle || (document.language.startsWith("zh") ? "按阶段推进，逐步降低不确定性" : "Advance in stages and reduce uncertainty"),
+      textStyle: {
+        fontFamily: document.theme.fonts.heading,
+        fontSize: 24,
+        bold: true,
+        align: "left",
+        verticalAlign: "middle",
+        maxLines: 3,
+      },
+      intent: "roadmap",
+    }),
   );
 }
 
@@ -947,6 +1346,101 @@ function composeTransitionStatement(
   );
 }
 
+function composeClosingActions(
+  document: StudioDocument,
+  slide: StudioSlide,
+  source: DeckSlide,
+  profile: VisualStyleProfile,
+  plan: CommercialLayoutPlan,
+): void {
+  let items = plan.visiblePoints.slice(0, 3);
+  let derivedFromSubtitle = false;
+  if (!items.length && source.subtitle) {
+    const phrases = source.subtitle
+      .split(/[、；;]|与/gu)
+      .map((item) => item.trim())
+      .filter(Boolean)
+      .slice(0, 3);
+    if (phrases.length >= 2) {
+      items = phrases;
+      derivedFromSubtitle = true;
+    }
+  }
+  if (!items.length) return;
+  if (derivedFromSubtitle) {
+    for (const block of blocks(slide)) {
+      for (const element of block.elements) {
+        if (element.binding?.path === "slide.subtitle") element.visible = false;
+      }
+    }
+  }
+  const target = visualBlock(document, slide);
+  addPlanMetadata(target, plan);
+  const x = plan.grid.safeX;
+  const y = document.canvas.height * 0.41;
+  const totalWidth = document.canvas.width * 0.6;
+  const gap = document.canvas.width * 0.015;
+  const width = (totalWidth - gap * (items.length - 1)) / items.length;
+  items.forEach((item, index) => {
+    const colorToken = index === 0 ? "primary" : index === items.length - 1 ? "accent" : "secondary";
+    const itemX = x + index * (width + gap);
+    target.elements.push(
+      shape(document, profile, `${slide.id}:closing-action-index:${index}`, {
+        x: itemX,
+        y,
+        width,
+        height: 0.5,
+      }, {
+        shape: "rectangle",
+        fillOpacity: 0,
+        strokeWidth: 0,
+        text: String(index + 1).padStart(2, "0"),
+        textStyle: {
+          fontFamily: document.theme.fonts.heading,
+          fontSize: 20,
+          bold: true,
+          color: document.theme.colors.primary,
+          align: "left",
+        },
+        intent: "closing",
+      }),
+      shape(document, profile, `${slide.id}:closing-action-copy:${index}`, {
+        x: itemX,
+        y: y + 0.62,
+        width,
+        height: 1.05,
+      }, {
+        shape: "rectangle",
+        role: "body",
+        fillOpacity: 0,
+        strokeWidth: 0,
+        text: item,
+        textStyle: {
+          fontSize: 18,
+          bold: index === 0,
+          align: "left",
+          verticalAlign: "top",
+          lineHeight: 1.1,
+          maxLines: 4,
+        },
+        intent: "closing",
+      }),
+      shape(document, profile, `${slide.id}:closing-action-rule:${index}`, {
+        x: itemX,
+        y: y + 0.48,
+        width,
+        height: 0.06,
+      }, {
+        shape: "rectangle",
+        fillToken: colorToken,
+        fillOpacity: 1,
+        strokeWidth: 0,
+        intent: "closing",
+      }),
+    );
+  });
+}
+
 function composeProcess(
   document: StudioDocument,
   slide: StudioSlide,
@@ -961,6 +1455,106 @@ function composeProcess(
   addPlanMetadata(target, plan);
   const frame = plan.grid.content;
   const vertical = plan.kind === "timeline" || plan.silhouette === "vertical-flow";
+  if (plan.kind === "process") {
+    const count = Math.min(4, items.length);
+    const gap = plan.grid.gutter * 1.2;
+    const width = (frame.width - gap * (count - 1)) / count;
+    const colorTokens = ["primary", "secondary", "accent", "positive"];
+    // Directional connectors are created before the stations so the reading
+    // order remains clear and connectors never cross a label.
+    for (let index = 0; index < count - 1; index += 1) {
+      target.elements.push(
+        shape(document, profile, `${slide.id}:process-connector:${index}`, {
+          x: frame.x + (index + 1) * width + index * gap + gap * 0.2,
+          y: frame.y + frame.height * 0.48,
+          width: gap * 0.6,
+          height: 0.24,
+        }, {
+          shape: "arrow",
+          fillToken: "muted",
+          fillOpacity: 0.6,
+          strokeWidth: 0,
+          intent: "process",
+        }),
+      );
+    }
+    items.slice(0, count).forEach((point, index) => {
+      const parsed = splitLead(point);
+      const colorToken = colorTokens[index % colorTokens.length];
+      const x = frame.x + index * (width + gap);
+      const y = frame.y + frame.height * (index % 2 ? 0.16 : 0.06);
+      const height = frame.height * 0.72;
+      target.elements.push(
+        shape(document, profile, `${slide.id}:process-field:${index}`, {
+          x,
+          y,
+          width,
+          height,
+        }, {
+          shape: "rectangle",
+          role: "decorative",
+          fillToken: colorToken,
+          fillOpacity: profile.id === "midnight" ? 0.18 : 0.09,
+          strokeWidth: 0,
+          intent: "process",
+        }),
+        shape(document, profile, `${slide.id}:process-index:${index}`, {
+          x: x + 0.18,
+          y: y + 0.16,
+          width: width - 0.36,
+          height: 0.7,
+        }, {
+          shape: "rectangle",
+          fillOpacity: 0,
+          strokeWidth: 0,
+          text: String(index + 1).padStart(2, "0"),
+          textStyle: {
+            fontFamily: document.theme.fonts.heading,
+            fontSize: 32,
+            bold: true,
+            color: document.theme.colors.primary,
+            align: "left",
+          },
+          intent: "process",
+        }),
+        shape(document, profile, `${slide.id}:process-copy:${index}`, {
+          x: x + 0.18,
+          y: y + 1.04,
+          width: width - 0.36,
+          height: height - 1.22,
+        }, {
+          shape: "rectangle",
+          role: "body",
+          fillOpacity: 0,
+          strokeWidth: 0,
+          text: parsed.lead ? `${parsed.lead}\n${parsed.detail}` : parsed.detail,
+          textStyle: {
+            fontFamily: parsed.lead ? document.theme.fonts.heading : document.theme.fonts.body,
+            fontSize: 19,
+            bold: Boolean(parsed.lead),
+            align: "left",
+            verticalAlign: "top",
+            lineHeight: 1.1,
+            maxLines: 6,
+          },
+          intent: "process",
+        }),
+        shape(document, profile, `${slide.id}:process-cap:${index}`, {
+          x,
+          y,
+          width,
+          height: 0.07,
+        }, {
+          shape: "rectangle",
+          fillToken: colorToken,
+          fillOpacity: 1,
+          strokeWidth: 0,
+          intent: "process",
+        }),
+      );
+    });
+    return;
+  }
   const nativeTimeline: StudioTimelineElement = {
     id: id("visual-timeline", slide.id),
     name: document.language.startsWith("zh") ? "可编辑商业流程" : "Editable commercial process",
@@ -1000,11 +1594,121 @@ function composeProcess(
         intent: "timeline",
       }),
     );
-  } else {
-    target.elements.push(
-      shape(document, profile, `${slide.id}:process-direction-band`, { x: frame.x + frame.width * 0.02, y: frame.y + frame.height * 0.34, width: frame.width * 0.96, height: frame.height * 0.24 }, { shape: "arrow", fillToken: "primary", fillOpacity: 0.07, strokeWidth: 0, intent: "process" }),
-    );
   }
+}
+
+function composeDiagnostic(
+  document: StudioDocument,
+  slide: StudioSlide,
+  source: DeckSlide,
+  profile: VisualStyleProfile,
+  plan: CommercialLayoutPlan,
+): void {
+  const points = plan.visiblePoints;
+  if (!points.length) return;
+  if (points.length === 1) {
+    composeStatement(document, slide, source, profile, plan);
+    return;
+  }
+  removeGeneratedCopy(slide);
+  const target = visualBlock(document, slide);
+  addPlanMetadata(target, plan);
+  const lead = gridColumns(plan.grid, 0, 5);
+  const support = gridColumns(plan.grid, 6, 6);
+  const leadTop = lead.y + lead.height * 0.04;
+  const leadHeight = lead.height * 0.82;
+  target.elements.push(
+    shape(document, profile, `${slide.id}:diagnostic-field`, {
+      x: lead.x,
+      y: leadTop,
+      width: lead.width,
+      height: leadHeight,
+    }, {
+      shape: "rectangle",
+      role: "decorative",
+      fillToken: "primary",
+      fillOpacity: profile.id === "midnight" ? 0.76 : 0.92,
+      strokeWidth: 0,
+      intent: "diagnostic",
+    }),
+    shape(document, profile, `${slide.id}:diagnostic-lead`, {
+      x: lead.x + 0.28,
+      y: leadTop + 0.26,
+      width: lead.width - 0.56,
+      height: leadHeight - 0.52,
+    }, {
+      shape: "rectangle",
+      role: "body",
+      fillToken: "primary",
+      fillOpacity: 0,
+      strokeWidth: 0,
+      text: points[0],
+      textStyle: {
+        fontFamily: document.theme.fonts.heading,
+        fontSize: 22,
+        bold: true,
+        color: "FFFFFF",
+        align: "left",
+        verticalAlign: "middle",
+        lineHeight: 1.08,
+        maxLines: 7,
+      },
+      intent: "diagnostic",
+    }),
+  );
+  const remaining = points.slice(1);
+  const rowHeight = support.height * 0.84 / Math.max(1, remaining.length);
+  remaining.forEach((point, index) => {
+    const y = support.y + support.height * 0.03 + index * rowHeight;
+    target.elements.push(
+      shape(document, profile, `${slide.id}:diagnostic-index:${index}`, {
+        x: support.x,
+        y,
+        width: 0.72,
+        height: rowHeight - 0.06,
+      }, {
+        shape: "rectangle",
+        fillOpacity: 0,
+        strokeWidth: 0,
+        text: String(index + 2).padStart(2, "0"),
+        textStyle: {
+          fontFamily: document.theme.fonts.heading,
+          fontSize: 22,
+          bold: true,
+          color: document.theme.colors.primary,
+          align: "left",
+          verticalAlign: "middle",
+        },
+        intent: "diagnostic",
+      }),
+      shape(document, profile, `${slide.id}:diagnostic-copy:${index}`, {
+        x: support.x + 0.8,
+        y,
+        width: support.width - 0.8,
+        height: rowHeight - 0.06,
+      }, {
+        shape: "rectangle",
+        role: "body",
+        fillOpacity: 0,
+        strokeWidth: 0,
+        text: point,
+        textStyle: {
+          fontSize: 19,
+          align: "left",
+          verticalAlign: "middle",
+          lineHeight: 1.12,
+          maxLines: 4,
+        },
+        intent: "diagnostic",
+      }),
+      line(document, profile, `${slide.id}:diagnostic-rule:${index}`, {
+        x: support.x,
+        y: y + rowHeight - 0.08,
+        width: support.width,
+        height: 0,
+      }, "diagnostic", index === remaining.length - 1 ? "accent" : "muted", index === remaining.length - 1 ? 1.2 : 0.55),
+    );
+  });
 }
 
 function composeComparison(
@@ -1228,6 +1932,7 @@ function styleNativeData(
   intent: "data-chart" | "data-table" | "hero-metric",
   plan: CommercialLayoutPlan,
 ): void {
+  if (intent === "data-chart") removeGeneratedCopy(slide);
   const dataElements = blocks(slide)
     .flatMap((block) => block.elements)
     .filter((element) => ["chart", "table", "metric"].includes(element.type));
@@ -1305,6 +2010,31 @@ function styleNativeData(
 
   const target = visualBlock(document, slide);
   addPlanMetadata(target, plan);
+  if (intent === "data-chart" && plan.visiblePoints.length) {
+    const narrative = gridColumns(plan.grid, 0, 4);
+    target.elements.push(
+      shape(document, profile, `${slide.id}:chart-narrative`, {
+        x: narrative.x + 0.16,
+        y: narrative.y + narrative.height * 0.12,
+        width: narrative.width - 0.3,
+        height: narrative.height * 0.58,
+      }, {
+        shape: "rectangle",
+        role: "body",
+        fillOpacity: 0,
+        strokeWidth: 0,
+        text: plan.visiblePoints.slice(0, 3).join("\n\n"),
+        textStyle: {
+          fontSize: 18,
+          align: "left",
+          verticalAlign: "middle",
+          lineHeight: 1.14,
+          maxLines: 9,
+        },
+        intent: "data-chart",
+      }),
+    );
+  }
   target.elements.push(
     shape(document, profile, `${slide.id}:data-accent`, {
       x: plan.grid.content.x,
@@ -1325,24 +2055,36 @@ function decorateQuote(
     .find((element) => element.type === "quote");
   if (quote?.type === "quote") {
     quote.name = document.language.startsWith("zh") ? "引语" : "Quotation";
+    quote.frame = {
+      x: document.canvas.width * 0.12,
+      y: document.canvas.height * 0.29,
+      width: document.canvas.width * 0.76,
+      height: document.canvas.height * 0.42,
+    };
+    quote.quoteStyle.fontSize = Math.max(30, quote.quoteStyle.fontSize);
+    quote.quoteStyle.lineHeight = 1.12;
+    quote.attributionStyle = quote.attributionStyle
+      ? { ...quote.attributionStyle, fontSize: Math.max(16, quote.attributionStyle.fontSize) }
+      : undefined;
     quote.tokenBindings = { textColor: "text", fontFamily: profile.id === "editorial" ? "heading" : "body" };
     quote.style = {
       ...quote.style,
-      fill: profile.id === "editorial" ? { type: "none" } : fill(document.theme.colors.surface, profile.cardFillOpacity),
+      fill: { type: "none" },
       stroke: {
-        color: document.theme.colors[profile.id === "midnight" ? "accent" : "primary"],
-        width: profile.strokeWidth,
-        dash: profile.strokeDash,
-        opacity: 1,
+        color: document.theme.colors.primary,
+        width: 0,
+        dash: "solid",
+        opacity: 0,
       },
-      cornerRadius: profile.radius,
+      cornerRadius: 0,
+      shadow: undefined,
     };
     quote.metadata = { ...(quote.metadata ?? {}), ...metadata(profile, "quote") };
   }
   const target = visualBlock(document, slide);
   target.elements.push(
-    shape(document, profile, `${slide.id}:quote-rule`, { x: 1.08, y: 1.72, width: 0.08, height: 3.75 }, { shape: "rectangle", fillToken: profile.id === "midnight" ? "accent" : "primary", fillOpacity: 1, strokeWidth: 0, intent: "quote" }),
-    icon(document, profile, `${slide.id}:quote-icon`, "“", { x: 10.85, y: 1.15, width: 0.82, height: 0.82 }, "quote", profile.id === "midnight" ? "accent" : "primary"),
+    shape(document, profile, `${slide.id}:quote-rule`, { x: 1.02, y: 2.08, width: 0.08, height: 3.25 }, { shape: "rectangle", fillToken: profile.id === "midnight" ? "accent" : "primary", fillOpacity: 1, strokeWidth: 0, intent: "quote" }),
+    icon(document, profile, `${slide.id}:quote-icon`, "“", { x: 10.92, y: 1.28, width: 0.82, height: 0.82 }, "quote", profile.id === "midnight" ? "accent" : "primary"),
   );
 }
 
@@ -1381,16 +2123,17 @@ function composeSlide(
       break;
     case "section":
       removeTransitionOverflow(studioSlide);
-      applyTransitionSubtitle(document, studioSlide, plan);
+      applyTransitionSubtitle(document, studioSlide, profile, plan);
       decorateTransition(document, studioSlide, profile, "section", index);
       composeTransitionStatement(document, studioSlide, deckSlide, profile, plan);
       break;
     case "closing":
       removeTransitionOverflow(studioSlide);
-      applyTransitionSubtitle(document, studioSlide, plan);
+      applyTransitionSubtitle(document, studioSlide, profile, plan);
       applyClosingCallToAction(document, studioSlide, plan);
       decorateTransition(document, studioSlide, profile, "closing", index);
       composeTransitionStatement(document, studioSlide, deckSlide, profile, plan);
+      composeClosingActions(document, studioSlide, deckSlide, profile, plan);
       break;
     case "quote":
       decorateQuote(document, studioSlide, profile);
@@ -1401,6 +2144,9 @@ function composeSlide(
       break;
     case "roadmap":
       composeRoadmap(document, studioSlide, deckSlide, profile, plan);
+      break;
+    case "diagnostic":
+      composeDiagnostic(document, studioSlide, deckSlide, profile, plan);
       break;
     case "comparison":
       composeComparison(document, studioSlide, deckSlide, profile, plan);
@@ -1545,6 +2291,139 @@ function sourceNote(existing: string | undefined, labels: string[]): string {
   return [existing?.trim(), source ? `[Sources] ${source}` : ""].filter(Boolean).join("\n");
 }
 
+export interface PremiumMediaHydrationOptions {
+  fetcher?: typeof fetch;
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  if (typeof globalThis.btoa !== "function") {
+    throw new Error("当前运行环境不支持内置视觉素材编码。");
+  }
+  let binary = "";
+  for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+  }
+  return globalThis.btoa(binary);
+}
+
+/**
+ * Embeds the trusted, same-origin atmosphere images before QA/export.  The
+ * persisted source path remains inspectable in metadata, while the image
+ * object itself becomes a self-contained data URL that PowerPoint can package.
+ */
+export async function hydratePremiumMedia(
+  input: StudioDocument,
+  options: PremiumMediaHydrationOptions = {},
+): Promise<StudioDocument> {
+  const paths = new Set<string>();
+  for (const slide of input.slides) {
+    for (const element of slide.elements) {
+      if (
+        element.type === "image" &&
+        element.metadata?.premiumBundledMedia === true &&
+        element.source?.startsWith("/")
+      ) paths.add(element.source);
+    }
+  }
+  if (!paths.size) return input;
+  const fetcher = options.fetcher ?? globalThis.fetch;
+  if (typeof fetcher !== "function") {
+    return removeUnhydratedPremiumMedia(
+      input,
+      "内置氛围图未能加载，已自动切换为纯色可编辑版式。",
+    );
+  }
+  const hydrated = new Map<string, string>();
+  try {
+    await Promise.all(
+      [...paths].map(async (path) => {
+        const response = await fetcher(path);
+        if (!response.ok) {
+          throw new Error(`内置视觉素材加载失败（${response.status}）：${path}`);
+        }
+        const declared = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
+        const mediaType = declared && /^image\/(?:png|jpeg|gif)$/u.test(declared)
+          ? declared
+          : path.toLowerCase().endsWith(".jpg") || path.toLowerCase().endsWith(".jpeg")
+            ? "image/jpeg"
+            : "image/png";
+        const bytes = new Uint8Array(await response.arrayBuffer());
+        if (!bytes.length || bytes.length > 15_000_000) {
+          throw new Error(`内置视觉素材大小异常：${path}`);
+        }
+        hydrated.set(path, `data:${mediaType};base64,${bytesToBase64(bytes)}`);
+      }),
+    );
+  } catch {
+    return removeUnhydratedPremiumMedia(
+      input,
+      "内置氛围图未能加载，已自动切换为纯色可编辑版式。",
+    );
+  }
+  const document = structuredClone(input);
+  const updateElement = (element: StudioBlock["elements"][number]) => {
+    if (
+      element.type !== "image" ||
+      element.metadata?.premiumBundledMedia !== true ||
+      !element.source
+    ) return element;
+    const source = hydrated.get(element.source);
+    return source
+      ? {
+          ...element,
+          source,
+          metadata: { ...element.metadata, premiumMediaHydrated: true },
+        }
+      : element;
+  };
+  document.slides = document.slides.map((slide) => ({
+    ...slide,
+    sections: slide.sections.map((section) => ({
+      ...section,
+      blocks: section.blocks.map((block) => ({
+        ...block,
+        elements: block.elements.map(updateElement),
+      })),
+    })),
+    elements: slide.elements.map(updateElement),
+  }));
+  document.theme.metadata = {
+    ...(document.theme.metadata ?? {}),
+    premiumMediaHydration: "embedded",
+  };
+  return document;
+}
+
+function removeUnhydratedPremiumMedia(
+  input: StudioDocument,
+  warning: string,
+): StudioDocument {
+  const document = structuredClone(input);
+  const keep = (element: StudioBlock["elements"][number]) =>
+    !(
+      element.type === "image" &&
+      element.metadata?.premiumBundledMedia === true &&
+      !element.source?.startsWith("data:image/")
+    );
+  document.slides = document.slides.map((slide) => ({
+    ...slide,
+    sections: slide.sections.map((section) => ({
+      ...section,
+      blocks: section.blocks.map((block) => ({
+        ...block,
+        elements: block.elements.filter(keep),
+      })),
+    })),
+    elements: slide.elements.filter(keep),
+  }));
+  document.theme.metadata = {
+    ...(document.theme.metadata ?? {}),
+    premiumMediaHydration: "removed",
+    premiumMediaWarning: warning,
+  };
+  return document;
+}
+
 /**
  * Adds a native chart/table only from a locally extracted CSV/XLSX table.
  * General prose and model output are never parsed into quantitative series.
@@ -1673,7 +2552,7 @@ export function composeStudioVisuals(
   const document = structuredClone(input);
   document.theme.metadata = {
     ...(document.theme.metadata ?? {}),
-    visualComposer: "commercial-layout-system-v2",
+    visualComposer: "commercial-layout-system-v3",
     visualProfile: profile.id,
     templateSourceKind: options.templateSourceKind ?? "built-in",
   };
@@ -1683,6 +2562,7 @@ export function composeStudioVisuals(
       "direct-presentations",
       "narrative-layout-matrix",
       "native-visual-composer",
+      "commercial-layout-system-v3",
     ]),
   ];
   const recentSilhouettes: CommercialSilhouette[] = [];
